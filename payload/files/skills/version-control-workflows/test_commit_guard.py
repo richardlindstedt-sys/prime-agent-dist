@@ -421,6 +421,55 @@ class ReviewTests(Base):
             self.blocked(*verify, "--review-exception", "user accepts"),
         )
 
+    def test_the_user_can_skip_the_review(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+
+        def skip():
+            tree = git(self.repo, "write-tree").strip()
+            said = ("--verdict", "skipped", "--summary", "ship it, I looked myself")
+            return self.ok("review", "--tree", tree, "--reviewer", "user", *said)
+
+        self.assertIn("only the user can decide to skip it", self.blocked(*verify))
+        self.assertIn("this was not reviewed", skip())
+        out = self.ok(*verify)
+        self.assertIn('NOT REVIEWED, because the user decided so: "ship it', out)
+        self.assertNotIn("Approved", out)
+        # It is about this code only.
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.assertNotIn("already reviewed", self.ok("record", "reviewed"))
+        self.assertIn("staged code has no review verdict", self.blocked(*verify))
+        # Findings are not forgotten when only some of them were fixed.
+        self.review("changes-requested")
+        write(self.repo / "app.py", "print(3)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        self.ok("record", "reviewed")
+        skip()
+        self.assertIn("without a new look after the findings of", self.ok(*verify))
+        # The user can also want the commit despite the findings.
+        self.review("changes-requested")
+        self.assertIn("unresolved review findings", self.blocked(*verify))
+        skip()
+        out = self.ok(*verify)
+        self.assertIn("NOT REVIEWED", out)
+        self.assertIn("unresolved review findings", out)
+        # Once somebody looks at it after all, their verdict counts.
+        self.review()
+        self.assertNotIn("NOT REVIEWED", self.ok(*verify))
+        skip()
+        self.ok(*verify)
+        self.commit()
+        self.ok("check-commit", "reviewed")
+        ((commit, words),) = commit_guard.skipped_commits(self.repo).items()
+        self.assertEqual(commit, git(self.repo, "rev-parse", "HEAD").strip())
+        self.assertEqual(words, '"ship it, I looked myself"')
+        # A review of the commit itself ends that.
+        self.ok("record", "reviewed")
+        self.review()
+        self.cli("check-commit", "reviewed")
+        self.assertEqual(commit_guard.skipped_commits(self.repo), {})
+
     def test_follow_ups_do_not_block_and_are_not_forgotten(self):
         tree = git(self.repo, "write-tree").strip()
         by = ("--reviewer", "qa", "--summary", "s")

@@ -76,7 +76,9 @@ GATE_HINT = (
 )
 LIST_MAX = 50
 TEXT_MAX = 300
-VERDICTS = ("approved", "changes-requested")
+# "skipped" is the decision of the user, whose words are the summary.
+VERDICTS = ("approved", "changes-requested", "skipped")
+SKIPPED_FILE = "prime-agent-skipped.json"  # in the Git directory
 # After this many rounds of fixes, more patching rarely ends the review.
 MAX_FIX_ROUNDS = 2
 # Everything else counts as code. `.txt` does too: requirements.txt, CMakeLists.txt.
@@ -509,7 +511,7 @@ def _verdicts(
         found = {
             reviewer: review
             for reviewer, review in record.get("reviews", {}).items()
-            if review.get("verdict") != "approved"
+            if review.get("verdict") == "changes-requested"
         }
         if found and label not in named:
             reviews[label] = found
@@ -618,9 +620,62 @@ def _snapshot(root: Path, head: str | None, temp: Staged | None) -> dict[str, An
     }
 
 
+def _skipped(*records: dict[str, Any]) -> list[str]:
+    """The words with which the user decided to go on without an approval."""
+    found = []
+    for record in records:
+        still = _findings(record)
+        for review in record.get("reviews", {}).values():
+            if review.get("verdict") == "skipped":
+                words = f'"{review.get("summary")}"'
+                if still:
+                    words += f", despite the findings of {'; '.join(still)}"
+                elif before := review.get("findings"):
+                    words += f", without a new look after the findings of {before}"
+                found.append(words)
+    return found
+
+
+def _findings(record: dict[str, Any]) -> list[str]:
+    return [
+        f"{reviewer}: {review.get('summary')}"
+        for reviewer, review in record.get("reviews", {}).items()
+        if review.get("verdict") == "changes-requested"
+    ]
+
+
+def _skipped_file(root: Path) -> Path:
+    path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(_out(root, *path)) / SKIPPED_FILE
+
+
+def skipped_commits(root: Path) -> dict[str, str]:
+    """The commits that the user wanted without a review, with their words.
+
+    A record knows only the newest commit, but a merge or documentation can follow.
+    """
+    try:
+        found = json.loads(_skipped_file(root).read_text(encoding="utf-8"))
+        return {str(commit): str(words) for commit, words in found.items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _remember_skipped(root: Path, commit: str, records: list[dict[str, Any]]) -> None:
+    if not any(record.get("reviews") for record in records):
+        return
+    with locked(root):
+        known = skipped_commits(root)
+        words = "; ".join(_skipped(*records))
+        if words != known.pop(commit, ""):
+            new = {**known, commit: words} if words else known
+            _write_json(_skipped_file(root), dict(list(new.items())[-LIST_MAX:]))
+
+
 def _open_findings(record: dict[str, Any]) -> bool:
     reviews = record.get("reviews", {}).values()
-    return any(review.get("verdict") != "approved" for review in reviews)
+    found = any(review.get("verdict") == "changes-requested" for review in reviews)
+    return found and not _skipped(record)
 
 
 def _last_approval(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -682,6 +737,10 @@ def _approval_lines(
         f"The approval of tree {approved['tree']} still applies: all changed code is "
         "as it was reviewed. No new review is needed."
     ]
+    seen_as = "Reviewed"
+    if _skipped(approved):
+        lines = ["The user skipped the review of this code, which still applies."]
+        seen_as = "Part of that decision"
     files, seen = now["changed"], approved["changed"]
     committed = _files_of(root, now["head"])
     left = [
@@ -691,7 +750,7 @@ def _approval_lines(
     ]
     if left:
         lines.append(
-            f"Reviewed, but not in this snapshot: {_names(left)}. Does the change need "
+            f"{seen_as}, but not in this snapshot: {_names(left)}. Does the change need "
             "it? Then add it and record again."
         )
     other = [
@@ -833,7 +892,7 @@ def _take_over(
         )
     if previous["index_tree"] == tree and same_head and previous.get("reviews"):
         record["reviews"] = previous["reviews"]
-        lines.append("Same snapshot: its review verdicts still apply.")
+        lines.append("Same snapshot: its verdicts still apply.")
     elif approved and _approval_holds(root, label, approved, snapshot):
         record["reviews"] = approved["reviews"]
         lines += _approval_lines(root, approved, snapshot)
@@ -841,7 +900,11 @@ def _take_over(
         for key in ("rounds", "follow_ups"):
             if key in previous:
                 record[key] = previous[key]
-    if same_head and previous.get("reviews") and "reviews" not in record:
+    before = "; ".join(_findings(previous)) or previous.get("findings")
+    if same_head and before and "reviews" not in record:
+        record["findings"] = before  # until a reviewer has looked at the fixes
+    seen = previous.get("reviews") and not _skipped(previous)
+    if same_head and seen and "reviews" not in record:
         lines += _reviewed_before(root, previous, record)
         if _open_findings(previous):
             record["rounds"] = record.get("rounds", 0) + 1
@@ -878,18 +941,30 @@ def cmd_review(
     reviewer = _one_line(reviewer, "--reviewer")
     record.pop("parent", None)
     record.pop("approved", None)  # the reviewer saw this snapshot, not an earlier one
-    record.setdefault("reviews", {})[reviewer] = {
+    if verdict != "skipped" and _skipped(record):  # now somebody did look at it
+        record["reviews"] = {
+            name: said
+            for name, said in record["reviews"].items()
+            if said.get("verdict") != "skipped"
+        }
+    said = {
         "verdict": verdict,
         "summary": _one_line(summary, "--summary"),
         "time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
     }
+    before = record.pop("findings", None)
+    if verdict == "skipped" and before:
+        said["findings"] = before
+    record.setdefault("reviews", {})[reviewer] = said
     noted = [_one_line(text, "--follow-up") for text in follow_ups]
     if noted:
         known = record.get("follow_ups", [])
         record["follow_ups"] = list(dict.fromkeys([*known, *noted]))
     _write_json(_record_path(root, label), record)
     lines = [f"Review of {label!r} tree {tree} by {reviewer}: {verdict}."]
-    if verdict != "approved":
+    if verdict == "skipped":
+        lines.append("Say in the final answer that this was not reviewed.")
+    elif verdict != "approved":
         if record.get("rounds", 0) >= MAX_FIX_ROUNDS:
             lines.append(
                 f"Still open after {record['rounds']} rounds of fixes: stop patching. "
@@ -909,6 +984,9 @@ def _check_review(
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (output lines, errors, warnings) for the verdicts on this tree."""
     lines, errors, warnings = [], [], []
+    for words in _skipped(*({"reviews": found} for found in reviews.values())):
+        warnings.append(f"NOT REVIEWED, because the user decided so: {words}")
+        exception = exception or "to go on without an approval"
     verdicts = [
         (label, reviewer, review)
         for label, by_reviewer in reviews.items()
@@ -918,6 +996,8 @@ def _check_review(
         said = f"{reviewer}: {review.get('summary')}"
         if review.get("verdict") == "approved":
             lines.append(f"Approved in the {label!r} record by {said}")
+        elif review.get("verdict") == "skipped":
+            continue
         elif exception is None:
             errors.append(f"unresolved review findings in {label!r} by {said}")
         else:
@@ -928,7 +1008,8 @@ def _check_review(
     if not reviews:
         errors.append(
             f"{subject} has no review verdict for tree {current}: have a reviewer "
-            "other than the implementer check it, then run `review`"
+            "other than the implementer check it, then run `review`; only the user can "
+            "decide to skip it"
         )
     return lines, errors, warnings
 
@@ -1354,6 +1435,7 @@ def _finish(
         "contracts": contracts,
         "blocked": blocked,
         "follow_ups": follow_ups,
+        "skipped": _skipped(*({"reviews": found} for found in reviews.values())),
         **missing,
         "errors": errors,
         "warnings": warnings,
@@ -1394,11 +1476,13 @@ def cmd_check_commit(root: Path, labels: list[str], rev: str) -> Result:
     lines += missing_lines
     if differing:
         errors.insert(0, f"{BREACH} ({'; '.join(differing)})")
+    else:
+        _remember_skipped(root, commit, records)
     lines += [f"FAILED: {error}" for error in errors]
     if not errors:
         lines.append("OK: the commit is the recorded snapshot.")
     data = {"ok": not errors, "commit": commit, "tree": tree, "errors": errors}
-    data |= {"follow_ups": follow_ups, **missing}
+    data |= {"follow_ups": follow_ups, "skipped": _skipped(*records), **missing}
     return Result(1 if errors else 0, data, lines)
 
 
@@ -1439,7 +1523,12 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("label", nargs="?", default="reviewed")
     review.add_argument("--tree", required=True, help="Tree id the reviewer reported")
     review.add_argument("--reviewer", required=True, help="Not the implementer")
-    review.add_argument("--verdict", required=True, choices=VERDICTS)
+    review.add_argument(
+        "--verdict",
+        required=True,
+        choices=VERDICTS,
+        help="'skipped' only when the user said so, with their words as the summary",
+    )
     review.add_argument("--summary", required=True, help="One line: scope and findings")
     review.add_argument(
         "--follow-up",

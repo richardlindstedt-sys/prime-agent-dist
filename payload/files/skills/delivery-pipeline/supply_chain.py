@@ -1091,7 +1091,7 @@ def setup(options: argparse.Namespace) -> int:
     if options.github or (root / ".github").is_dir() or "github.com" in remotes:
         branch = _default_branch(root, env)
         files[".github/workflows/supply-chain.yml"] = WORKFLOW.replace("BRANCH", branch)
-    code = 0
+    code, written = 0, False
     for name, content in files.items():
         path = root / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
@@ -1100,12 +1100,18 @@ def setup(options: argparse.Namespace) -> int:
         if same:
             print(f"unchanged: {name}")
         elif path.is_file() and not (options.update and name.endswith(".py")):
-            print(f"kept: {name} already exists and is different")
+            how = "compare it with this version yourself"
+            if name.endswith(".py"):
+                how = "for an older copy of this check, run `setup --update`"
+            print(f"kept: {name} already exists and is different; {how}")
             code = 1
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
             print(f"written: {name}")
+            written = True
+    if not written:
+        return code
     print(
         "Next: commit these files and run `python3 scripts/supply_chain.py` once. In "
         "the pre-push hook of this repository, only look for secrets: `python3 "

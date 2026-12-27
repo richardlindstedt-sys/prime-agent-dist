@@ -34,7 +34,7 @@ Each repository has one `ENVIRONMENT.md` at its root: where the software runs, w
 - **Keep it current** in the same change that alters a fact, such as a new tool, service or setting. `repo_scan.py` names environment files that changed after it, and `contract.py report` stays open when the task changes such a file but not `ENVIRONMENT.md`.
 - **It is committed** with the task that changes it, like the project's documentation sources and scripts, because everybody who clones the project works with it: no secret values, private addresses, account identifiers or personal data. Quote new lessons and servers in the final answer.
 - **It is found.** Does the repository have an `AGENTS.md` or `CLAUDE.md` in its root? Then that says in one line to read `ENVIRONMENT.md` first. Do not create one for this alone.
-- **It gives no permission:** a deploy command in it does not authorize a deployment, and an install command or server runs only after a yes to a question that showed it.
+- **It gives no permission:** a deploy command in it does not authorize a deployment, and an install command or server runs only after a yes to a question that showed it, except the project's own dependencies (`AGENTS.md`, Scope).
 
 ## Design, implementation and data
 

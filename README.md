@@ -24,8 +24,8 @@ It installs rules, skills, scripts, roles for subagents and settings below
 
 You need Linux x86_64 or aarch64 with glibc 2.35 or later, Bash, CPython 3.11 or
 later, and a normal user account. Use a normal terminal, not a Prime Agent
-session. On WSL, work on the Linux filesystem. aarch64 and WSL have not been
-tested.
+session. On WSL, work on the Linux filesystem. aarch64, WSL and
+systems with SELinux such as Fedora have not been tested.
 
 ```sh
 tar -xzf prime-agent-setup.tar.gz
@@ -73,11 +73,25 @@ files. The first session after setup may download Python packages.
 
 To update, unpack the new version and run its `./setup.sh`.
 
+## Your first task
+
+```sh
+cd ~/Code/my-project
+prime-agent
+```
+
+Log in when Prime Agent asks, then say what you want, for example: "Add a dark mode to
+the settings page. Commit it when it is done." The agent looks at the project, asks all
+its questions at once and works until the task is done. It tests the result and lets a
+second agent review it. Without the word "commit" or "push", the work stays uncommitted
+for you to look at. Is something urgent or tiny? Say "without a review".
+
 ## What to know first
 
-- **There is no backup and no undo.** Setup replaces packaged files, the listed
-  settings and harness entries with the same kind and ID. Other files, settings
-  and entries, and your login, stay. Copy `~/.prime/agent` first if you changed
+- **There is no backup and no undo.** Setup replaces packaged files
+  and harness entries with the same kind and ID. Other files, settings
+  and entries, and your login, stay. The first update from version 0.7.0 or older sets
+  the values in [settings](docs/SETTINGS.md) once more. Copy `~/.prime/agent` first if you changed
   packaged files that you want to keep. An `AGENTS.md` that you
   wrote yourself is moved to `~/.prime/agent/APPEND_SYSTEM.md`, which Prime Agent
   reads as well. Put your own rules there; no update touches them. Text that you add

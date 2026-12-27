@@ -242,6 +242,7 @@ TYPE_CHECKERS = {
     "Python": r"mypy|(?:based)?pyright(?:config)?|pyre|pyrefly|pytype|ty check|ty(?= ?[=<>~]=)|tool\.ty|ty\.toml",
 }
 RUST_TEST_RE = re.compile(r"#\[(?:\w+::)*test\b")
+HOOK_OFF = "the project's Git hook is off"
 TEST_FILE_RE = re.compile(
     r"tests?\.\w+|test_.+|.+_test\.\w+|.+[.-](?:test|spec|cy)\.\w+|.+_spec\.\w+|.+Tests?\.\w+|.+\.bats"
 )
@@ -582,6 +583,12 @@ def test_dirs(files: list[PurePosixPath]) -> list[str]:
     return sorted(found, key=lambda path: (found[path], path))
 
 
+def tests_of(files: list[PurePosixPath]) -> list[str]:
+    """Where the tests are: their directories, or the files when there is none."""
+    single = (name for name in files if TEST_FILE_RE.fullmatch(name.name))
+    return test_dirs(files) or sorted(name.as_posix() for name in single)
+
+
 def scripts(root: Path) -> list[str]:
     directory = root / "scripts"
     if not inside(root, directory):
@@ -715,7 +722,8 @@ def _table(root: Path, title: str, name_re: re.Pattern[str]) -> list[list[str]] 
         # `\|` is a pipe inside a cell, as in `curl ... \| sh`.
         cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
         cells = [_plain(cell).replace("\\|", "|") for cell in cells]
-        name = cells[0].strip("`*")
+        link = re.fullmatch(r"\[(.+)\]\(.*\)", cells[0].strip("*"))
+        name = (link[1] if link else cells[0]).strip("`*")
         no_row = name.lower() in ("tool", "command", "server", "name", "none")
         if name_re.fullmatch(name) and not no_row and name.strip("-"):
             rows.append([name, *cells[1:], "", "", ""])
@@ -960,9 +968,15 @@ def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
             rows.get(name, {}).get("version", ""),
             ENVIRONMENT_FILE,
         )
-        path = _find_tool(root, name) if _numbers(wanted) else None
+        lowest = _numbers(re.sub(r"<=?\s*v?[\d.]+", "", wanted))  # "<23" sets none
+        path = _find_tool(root, name) if lowest else None
         have = _version(root, name, path) if path else ()
-        if have and have < _numbers(wanted):
+        if name == "java":  # version 8 calls itself 1.8
+            lowest, have = (n[1:] if n[:1] == (1,) else n for n in (lowest, have))
+        if name == "go" and source == "go.mod" and have >= (1, 21):
+            if os.environ.get("GOTOOLCHAIN") != "local":
+                continue  # it gets the version that go.mod asks for by itself
+        if have and have < lowest:
             text = ".".join(map(str, have))
             older.append(
                 {"tool": name, "found": text, "wanted": wanted, "needed_by": source}
@@ -1124,7 +1138,7 @@ def scan(
         "stacks": sorted({item["stack"] for item in found}),
         "manifests": _cap(found, "manifests", omitted, MAX_MANIFESTS),
         "ci": _cap(ci, "ci", omitted),
-        "tests": _cap(test_dirs(files), "tests", omitted),
+        "tests": _cap(tests_of(files), "tests", omitted),
         "scripts": _cap(scripts(root), "scripts", omitted),
         "agent_context": agent_context(root, files),
         "docs_sources": docs_sources(base) if with_docs_sources else None,
@@ -1216,7 +1230,7 @@ def needs(result: dict[str, Any]) -> tuple[list[str], list[str]]:
             agent.append(f"{name}{about}: {item['start']}{needed}")
         user += [f"set {variable} for the {name}" for variable in item["unset"]]
     if result["hook_off"]:
-        agent.append(f"the project's Git hook is off, {result['hook_off']}")
+        agent.append(f"{HOOK_OFF}, {result['hook_off']}")
     return [shorten(need) for need in agent], [shorten(need) for need in user]
 
 
@@ -1311,7 +1325,7 @@ def render(result: dict[str, Any]) -> str:
         suffix = f" ({'; '.join(extra)})" if extra else ""
         lines.append(f"  {item['path']} [{item['kind']}]{suffix}")
     lines.append(f"CI: {_join(result['ci'])}")
-    lines.append(f"Test directories: {_join(result['tests'])}")
+    lines.append(f"Tests: {_join(result['tests'])}")
     lines.append(f"Executable scripts: {_join(result['scripts'])}")
     context = result["agent_context"]
     lines.append(f"Agent context files: {_join(context['files'])}")

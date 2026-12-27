@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import PurePosixPath
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -282,6 +283,21 @@ class ToolTests(Base):
         self.fake(self.bin / "node", "v22.10.0")
         self.assertEqual(self.tools()["older"], [])
 
+    def test_a_version_that_is_enough_is_not_called_too_old(self):
+        self.fake(self.bin / "node", "v22.1.0")
+        self.fake(self.bin / "java", 'openjdk version "1.8.0_402"')
+        self.fake(self.bin / "go", "go version go1.24.1 linux/amd64")
+        write(self.repo / "package.json", '{"engines": {"node": "<23"}}')
+        write(self.repo / ".java-version", "8\n")
+        write(self.repo / "go.mod", "module x\n\ngo 1.25.3\n")
+        self.assertEqual(self.tools()["older"], [])
+        write(self.repo / ".java-version", "17\n")
+        self.fake(self.bin / "go", "go version go1.20 linux/amd64")
+        older = {row["tool"] for row in self.tools()["older"]}
+        self.assertEqual(older, {"java", "go"})
+        write(self.repo / "package.json", '{"engines": {"node": "<24 >=23"}}')
+        self.assertIn("node", {row["tool"] for row in self.tools()["older"]})
+
     def test_a_program_of_the_repository_is_found_but_not_started(self):
         write(self.repo / ".nvmrc", "22\n")
         write(self.repo / "ENVIRONMENT.md", self.TABLE + "| node | 22 | |\n")
@@ -333,10 +349,11 @@ class ArrivalTests(Base):
             self.assertNotIn("geheim", json.dumps(repo_scan.scan(self.repo)))
         write(settings, "[]")
         self.assertEqual(len(self.needs()[0]), 2)
-        rows = "| none | | | |\n| **wiki** | pages | https://w.example/mcp | |\n"
-        write(self.repo / "ENVIRONMENT.md", f"## MCP servers\n\n{rows}")
-        (need,) = self.needs()[0]
-        self.assertIn("MCP server wiki (pages)", need)
+        for name in ("**wiki**", "[wiki](https://w.example)", "[`wiki`](w.md)"):
+            rows = f"| none | | | |\n| {name} | pages | https://w.example/mcp | |\n"
+            write(self.repo / "ENVIRONMENT.md", f"## MCP servers\n\n{rows}")
+            (need,) = self.needs()[0]
+            self.assertIn("MCP server wiki (pages)", need)
         # The text comes from the repository and ends up in a question.
         row = f"| x | a\x1b[2J\u202eb | {'y' * 5000} | |\n"
         write(self.repo / "ENVIRONMENT.md", f"## MCP servers\n\n{row}")
@@ -777,6 +794,8 @@ class ProjectLayoutTests(Base):
         self.assertEqual(by_path["svc/go.mod"]["module"], "example.com/svc")
         self.assertEqual(result["ci"], [".gitlab-ci.yml", ".github/workflows/ci.yml"])
         self.assertEqual(result["tests"], ["tests", "svc/spec"])
+        beside = [PurePosixPath(name) for name in ("app.py", "test_app.py")]
+        self.assertEqual(repo_scan.tests_of(beside), ["test_app.py"])
         self.assertEqual(result["scripts"], ["scripts/check"])
         self.assertEqual(
             result["skipped"], [".venv/", "node_modules/", "third_party/lib/"]

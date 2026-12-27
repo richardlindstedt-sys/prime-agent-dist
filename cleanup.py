@@ -187,7 +187,7 @@ TOOLS = (
 )
 # The record goes last: without it, the others could not be recognized.
 SHELL_FILES = ("rc", "out", "json")
-SERENA_FILES = {"project.yml", "project.local.yml", "left-out.json"}
+SERENA_FILES = {"project.yml", "project.local.yml", "left-out.json", "trusted", "own"}
 
 
 class Unsafe(Exception):
@@ -1031,6 +1031,11 @@ def options_environment(root):
     return root, home, default, tmp, socket
 
 
+def attributes(fd):
+    """Extended attributes, without the label that SELinux puts on every file."""
+    return [name for name in os.listxattr(fd) if name != "security.selinux"]
+
+
 def native_executable(path):
     path = normalize_root(path)
     if path == "/":
@@ -1044,7 +1049,7 @@ def native_executable(path):
             or info.st_mode & 0o7000
             or exposed(info)
             or not info.st_mode & 0o111
-            or os.listxattr(fd)
+            or attributes(fd)
         ):
             raise Unsafe("unsafe prime-agent executable")
         prefix = os.read(fd, 16)
@@ -1064,7 +1069,7 @@ def native_executable(path):
                 or info.st_mode & 0o7000
                 or exposed(info)
                 or not info.st_mode & 0o111
-                or os.listxattr(fd)
+                or attributes(fd)
                 or not os.read(fd, 4) == b"\x7fELF"
             ):
                 raise Unsafe("unsafe native prime-agent executable")

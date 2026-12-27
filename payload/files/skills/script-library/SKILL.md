@@ -56,7 +56,7 @@ When the user asks for it, when a lesson of an earlier task has the same steps (
    <What each parameter means, what comes out, how to check the result, what it does not do.>
    ```
 
-   `scripts/<name>.py`: everything that differs between tasks is a parameter (paths, names, versions, formats); nothing of today's project is written into it. A wrong input gives a clear message and exit code 1 before anything is changed. Prefer the standard library. Another language is fine when the work needs it.
+   `scripts/<name>.py`: everything that differs between tasks is a parameter (paths, names, versions, formats); nothing of today's project is written into it. A wrong input gives a clear message and exit code 1 before anything is changed. Prefer the standard library. Another language is fine when the work needs it. Does it need a Python package? Name it in a `# /// script` header (PEP 723) and start the script with `uv run --script`, in `SKILL.md` and in the test, which then calls it as a command.
 
    `scripts/test_<name>.py`, with `unittest` (or `test_<name>.sh`): it runs the script in a temporary folder with other values than in this task, and with a wrong input. Expected results come from the task, not from the script's output.
 

@@ -474,6 +474,8 @@ class CheckTests(Base):
         code, out = self.run_check("setup")
         self.assertEqual((code, script.read_text()), (1, "mine"))
         self.assertIn("kept: scripts/supply_chain.py already exists", out)
+        self.assertIn("run `setup --update`", out)
+        self.assertNotIn("Next: commit", out)
         self.run_check("setup", "--update")
         self.assertNotEqual(script.read_text(), "mine")
         self.assertEqual(workflow.read_text(), "mine")

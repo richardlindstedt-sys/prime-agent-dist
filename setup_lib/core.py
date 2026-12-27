@@ -15,7 +15,6 @@ from . import version
 PAYLOAD_FILES = (
     "AGENTS.md",
     "ENGINEERING.md",
-    "PORTABLE_CONTEXT.md",
     "prompts/scripts.md",
     "prompts/takeover.md",
     "skills/script-library/SKILL.md",
@@ -85,7 +84,7 @@ def _check_ancestor(fd):
 
 def _check_attributes(fd):
     try:
-        attrs = os.listxattr(fd)
+        attrs = version.attributes(fd)
     except OSError as exc:
         raise SetupError("cannot inspect extended attributes") from exc
     if attrs:

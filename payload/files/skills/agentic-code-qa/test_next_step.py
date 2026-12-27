@@ -131,11 +131,14 @@ class Base(unittest.TestCase):
                 commands = []
             elif step["step"] == "review":
                 verdict = left.pop(0)
+                if verdict == "skipped":
+                    commands = [re.findall(r"`(.+?)`", step["notes"][1])[0]]
                 commands = [
                     commands[-1]
                     .replace("<name>", "qa")
                     .replace("approved|changes-requested", verdict)
                     .replace("<what they checked and found>", "looked at it")
+                    .replace("<their words>", "just ship it")
                 ]
             elif step["step"] == "push":
                 commands = [c for c in commands if c.startswith("git push")]
@@ -196,6 +199,51 @@ class FollowTests(Base):
         self.assertNotIn("Say in the final answer", "\n".join(done["do"]))
         self.assertEqual(self.sh("git log --format=%s"), "Change X\nstart\n")
         self.assertEqual(self.sh("git status --porcelain"), "")
+
+    def test_the_user_can_skip_the_review(self) -> None:
+        self.init()
+        self.new()
+        said = 'no review approved this, because the user decided so: this work ("just ship it").'
+        done = self.follow(verdicts=("skipped",))
+        self.assertEqual(self.seen, ["prove", "record", "review", "done"])
+        self.assertIn(said, "\n".join(done["do"]))
+        # The commit of the same code needs no second decision.
+        self.seen.clear()
+        done = self.follow("--contract", "task", "--until", "commit", verdicts=())
+        self.assertEqual(self.seen, ["stage", "commit", "done"])
+        commit = self.sh("git rev-parse HEAD")[:12]
+        said = f'decided so: commit {commit} ("just ship it").'
+        self.assertIn(said, "\n".join(done["do"]))
+        self.assertEqual(self.sh("git status --porcelain"), "")
+        # Later commits, here a merge and documentation, do not hide that.
+        self.sh("git init -q --bare ../remote && git remote add origin ../remote")
+        self.sh(
+            "git push -q -u origin HEAD~:refs/heads/main && git checkout -qb x HEAD~"
+        )
+        self.sh("git commit -q --allow-empty -m theirs && git checkout -q -")
+        self.sh("git merge -q --no-ff -m merge x")
+        self.write("README.md", "Text\n")
+        self.follow("--no-contract", "--until", "push", files="README.md")
+        (push,) = [step for step in self.steps if step["step"] == "push"]
+        self.assertIn(said, "\n".join(push["notes"]))
+        done = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(done["step"], "done")
+        self.assertIn(said, "\n".join(done["do"]))
+        # Once it is pushed, other work does not name it again, to no remote.
+        self.sh("git remote add other ../other && git checkout -qb new")
+        self.write("README.md", "More\n")
+        self.follow("--no-contract", "--until", "commit", files="README.md")
+        push = self.step("--no-contract", "--until", "push")
+        self.assertEqual(push["step"], "push")
+        self.assertNotIn("no review approved", "\n".join(push["notes"]))
+
+    def test_a_contract_that_git_ignores_does_not_stop_the_commit(self) -> None:
+        self.write(".gitignore", ".prime/\n")
+        self.init()
+        self.new()
+        self.follow("--contract", "task", "--until", "commit")
+        self.assertEqual(self.seen, ["prove", "stage", "review", "commit", "done"])
+        self.assertIn(self.steps[-1]["contract"], self.sh("git ls-files"))
 
     def test_a_push_asks_about_missing_checks_and_looks_for_secrets(self) -> None:
         self.init()
@@ -497,6 +545,18 @@ class StepTests(Base):
                 next_step.main(["--repo", str(self.tmp / name), "--arrive", "--json"])
             self.assertEqual(json.loads(out.getvalue())["step"], steps)
         self.assertIn("(2) once after cloning: `./setup`", out.getvalue())
+        # What turns the hook on is asked once, not as two questions.
+        self.write(".githooks/pre-push", "#!/bin/sh\n")
+        on = "git config --local core.hooksPath .githooks"
+        self.write("ENVIRONMENT.md", f"Once after cloning: `{on}`\n")
+        self.sh("git add -A && git commit -qm hook && git clone -q . ../hooked")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            next_step.main(["--repo", str(self.tmp / "hooked"), "--arrive", "--json"])
+        asked = "\n".join(json.loads(out.getvalue())["do"])
+        self.assertIn(f"once after cloning: `{on}`", asked)
+        self.assertNotIn("Git hook is off", asked)
+        self.sh("git reset -q --hard HEAD~")
         # Another branch needs less; back on this one the answer still counts.
         self.write("ENVIRONMENT.md", table)
         self.assertEqual(look()["step"], "ready")

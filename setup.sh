@@ -398,3 +398,4 @@ fi
 printf '%s%sDone%s\n' "$green" "$bold" "$reset" >&2
 [[ -z $login_for ]] || printf 'To use %s, log out and back in (on WSL, open a new terminal).\n' "$login_for" >&2
 (( ${#hints[@]} == 0 )) || printf '%s\n' "${hints[@]}" >&2
+printf 'Next: go to a project folder and run prime-agent. At the first start it helps you to log in.\n' >&2

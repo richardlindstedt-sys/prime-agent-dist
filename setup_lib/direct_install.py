@@ -13,40 +13,33 @@ from pathlib import Path
 from . import core, harness_install as harness, retired, settings_apply, version
 
 
+# Only what differs from the defaults of Prime Agent 0.10.10. A value that is already
+# there stays, except for the two that keep data on this computer.
 SETTINGS = (
-    ("harnessRefinements", True),
-    ("autoRefine.enabled", True),
-    ("agentInbox.enabled", True),
-    ("agentInbox.mode", "auto"),
-    ("enableBuiltinSkills", True),
-    ("enableSkillCommands", True),
     ("factory.enabled", True),
     ("telemetry.enabled", False),
     ("agentTraces.enabled", False),
     # Wait out provider trouble instead of ending the task: ten retries that
     # double from 2 s last about 34 minutes, and usage limits pause until reset.
-    ("retry.enabled", True),
     ("retry.maxRetries", 10),
-    ("retry.baseDelayMs", 2000),
     ("retry.provider.maxRetryDelayMs", 600000),
-    ("retry.provider.waitForUsage.pauseUntilReset", True),
     # Wait for a command of up to two minutes instead of 30 seconds. The Python
     # cell needs the longer limit, or it goes to the background first.
     ("bashAwaitTimeoutMs", 120000),
     ("pythonCellTimeoutMs", 150000),
     ("rlmMaxDepth", 4),
     ("defaultSubagentEffort", "medium"),
-    ("autoRefine.turnInterval", 25),
-    ("autoRefine.compact", True),
-    ("autoRefine.cooldownMs", 1200000),
-    # A turn is one agent message, so a turn or token limit cuts long tasks
-    # short. Continuations and time still bound a run that makes no progress.
-    # Prime Agent 0.10.10 does not use these yet; see docs/SETTINGS.md.
-    ("autonomous.maxContinuations", 25),
-    ("autonomous.maxTurns", "unlimited"),
-    ("autonomous.maxTokens", "unlimited"),
-    ("autonomous.timeoutMs", 28800000),
 )
+PRIVATE = ("telemetry.enabled", "agentTraces.enabled")
+# Up to version 0.7.0, setup also wrote these, which Prime Agent does not use, and wrote
+# back all its values in each run. So they mark an installation that gets the values
+# above once more.
+UNUSED = {
+    "maxContinuations": (10, 25),
+    "maxTurns": (50, "unlimited"),
+    "maxTokens": (500000, "unlimited"),
+    "timeoutMs": (7200000, 28800000),
+}
 # The shell fills in the home folder, so the entry is the same for every user.
 # The first start can take a while, because Serena downloads language servers.
 SERVERS = {
@@ -124,10 +117,10 @@ def _changed(rows):
 def _retired(root, entries):
     """Find leftovers of older versions; keep every copy that was changed."""
     files = []
-    for path, digest in retired.FILES.items():
+    for path, digests in retired.FILES.items():
         item = core._read_target(root, path) if root is not None else None
         if item is not None:
-            status = "remove" if core._digest(item[0]) == digest else "changed, kept"
+            status = "remove" if core._digest(item[0]) in digests else "changed, kept"
             files.append({"path": path, "status": status})
     rows = []
     for (kind, entry_id), digest in retired.ENTRIES.items():
@@ -162,6 +155,16 @@ def _own_rules(root):
 def _settings(document):
     """Set the selected leaves without exposing old settings in the report."""
     changes = []
+    limits = document.get("autonomous")
+    limits = limits if type(limits) is dict else {}
+    unused = [name for name, values in UNUSED.items() if limits.get(name) in values]
+    for name in unused:
+        del limits[name]
+        changes.append(
+            {"path": f"autonomous.{name}", "value": None, "status": "remove"}
+        )
+    if unused and not limits:
+        del document["autonomous"]
     for path, value in SETTINGS:
         parts = path.split(".")
         node = document
@@ -176,9 +179,12 @@ def _settings(document):
         leaf = parts[-1]
         if leaf in node:
             old = node[leaf]
-            status = (
-                "unchanged" if type(old) is type(value) and old == value else "conflict"
-            )
+            own = not unused and path not in PRIVATE
+            if type(old) is type(value) and (own or old == value):
+                shown = value if old == value else "your own"
+                changes.append({"path": path, "value": shown, "status": "unchanged"})
+                continue
+            status = "conflict"
         changes.append({"path": path, "value": value, "status": status})
         node[leaf] = value
     # Add a server, but keep an entry of that name: it is the user's own or was
@@ -421,7 +427,7 @@ def _remove_target(home, root, path):
     try:
         core._check_parent(root, path, parent)
         item = core._read_target(root, path)
-        if item is None or core._digest(item[0]) != retired.FILES[path]:
+        if item is None or core._digest(item[0]) not in retired.FILES[path]:
             raise core.SetupError("target changed before removal")
         os.unlink(name, dir_fd=parent)
         os.fsync(parent)

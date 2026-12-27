@@ -8,15 +8,19 @@ request when the tool of one language is missing. So this chooses the languages
 again at each start: those in use whose tools are installed.
 
 Serena's settings, caches and language servers stay in its own folder in the home
-directory. Its dashboard, notes and usage reports are off. A project that has its
-own `.serena/project.yml` keeps it.
+directory. Its dashboard, notes and usage reports are off.
+
+Opening a cloned repository must not run its code. Some language servers build the
+project that they load, so they start only where its own build or installation already
+ran, or after `--trust yes`. The same goes for its own `.serena/project.yml`.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -48,6 +52,19 @@ LANGUAGES: dict[str, tuple[set[str], tuple[tuple[str, ...], ...]]] = {
 }
 # These also read the JavaScript and TypeScript files of their project.
 FRAMEWORKS = ("vue", "svelte", "astro")
+# These servers run code of the project while they load it: build scripts, macros, a
+# Gemfile, svelte.config.js. The folders are what its own build or installation makes.
+RUNS_CODE = {
+    "rust": {"target"},
+    "java": {"target", "build", ".gradle"},
+    "csharp": {"obj"},
+    "ruby": {".bundle", "bundle", ".ruby-lsp"},
+    **dict.fromkeys(FRAMEWORKS, {"node_modules"}),
+}
+MADE_HERE = {".venv", "venv", ".serena", "vendor", "deps", "_build", ".build"}
+MADE_HERE = MADE_HERE.union({".dart_tool"}, *RUNS_CODE.values())
+NOT_BUILT = "can run code of the project, which was not built here yet"
+NOT_TRUSTED = "can run code of the project, which the user does not trust"
 SKIP_DIRS = {"node_modules", "vendor", "third_party", "dist", "build", "target"}
 SKIP_DIRS |= {"venv", "__pycache__"}
 MAX_FILES = 50_000
@@ -82,6 +99,24 @@ exec uvx -p "$python" --from "$package" sh -c '
 
 
 def _git(folder: Path, *args: str) -> str | None:
+    return _run_git(folder, *args) if _is_real(folder.resolve()) else None
+
+
+@functools.cache
+def _is_real(folder: Path) -> bool:
+    """Whether the Git directory for this folder cannot have come with a clone.
+
+    A clone can bring a folder that looks like a bare repository, and Git would obey
+    its settings. A real Git directory is called .git or is not above the folder.
+    """
+    found = _run_git(folder, "rev-parse", "--absolute-git-dir")
+    place = Path(found.rstrip("\n")) if found else None
+    return bool(place) and (
+        place.name == ".git" or not folder.is_relative_to(place.resolve())
+    )
+
+
+def _run_git(folder: Path, *args: str) -> str | None:
     try:
         done = subprocess.run(  # noqa: S603 - fixed read-only git command, no shell
             ["git", "-c", "core.fsmonitor=false", *args],  # noqa: S607 - git from PATH
@@ -121,10 +156,78 @@ def count_languages(root: Path) -> Counter[str]:
         if SKIP_DIRS.isdisjoint(path.parts[:-1]):
             suffix = path.suffix.lower()
             counts.update(k for k, (files, _) in LANGUAGES.items() if suffix in files)
-    for name in FRAMEWORKS:
-        if counts[name]:
-            counts[name] += counts.pop("typescript", 0)
     return +counts
+
+
+def _git_folder(root: Path, name: str) -> Path | None:
+    """A path in the Git directory, which all worktrees share and no clone brings."""
+    path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    found = _git(root, *path)
+    return Path(found.rstrip("\n")) / name if found else None
+
+
+def _was_submodule(root: Path, folder: Path) -> bool:
+    """Whether it has files of a submodule: they stay when a pull removes that."""
+    above = folder.relative_to(root).parents
+    if any((root / place / ".git").exists() for place in above if place.name):
+        return True
+    places = (_git(root, "rev-parse", "--git-path", "modules") or "").rstrip("\n")
+    modules = (_git_folder(root, "modules"), root / places if places else None)
+    if not any(place and place.is_dir() for place in modules):
+        return False
+    return any(".git" in (*dirs, *files) for _, dirs, files in os.walk(folder))
+
+
+def _was_committed(root: Path, paths: Iterable[str]) -> bool:
+    """Whether a commit has one of these: Git can leave its files behind untracked."""
+    names = [f":(literal){path.rstrip('/')}" for path in paths]
+    known = ("rev-list", "-1", "--all", "--reflog", "--", *names)
+    return bool(names) and _git(root, *known) != ""
+
+
+@functools.cache  # a long history takes a second
+def made_here(root: Path) -> set[str]:
+    """Which of these folders exist and did not come with the repository.
+
+    What was built in the main worktree counts for the others too.
+    """
+    main = _git_folder(root, "")
+    roots = {root, main.parent if main and main.name == ".git" else root}
+    names = [f":(glob)**/{name}/**" for name in sorted(MADE_HERE)]
+    found = set()
+    for place in roots:
+        listed = _git(place, "ls-files", "-z", "--others", "--directory", "--", *names)
+        folders: dict[str, list[str]] = {}
+        for path in (listed or "").split("\0"):
+            name = PurePosixPath(path).name
+            if not path.endswith("/") or name not in MADE_HERE - found:
+                continue
+            # Serena makes this folder too; only settings in it are the user's work.
+            if name == ".serena" and not (place / path / "project.yml").is_file():
+                continue
+            if len(folders.setdefault(name, [])) < 3:  # each one can cost a second
+                folders[name].append(path)
+        committed = _was_committed(place, sum(folders.values(), []))
+        for name, paths in folders.items():
+            for path in paths:
+                if not _was_submodule(place, place / path) and not (
+                    committed and _was_committed(place, [path])
+                ):
+                    found.add(name)
+                    break
+    return found
+
+
+def _trust_file(root: Path) -> Path:
+    return _git_folder(root, "prime-agent-trusted") or _folder(root) / "trusted"
+
+
+def trusted(root: Path) -> str:
+    """What the user said about the project: yes, no or nothing."""
+    try:
+        return _trust_file(root).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def choose(root: Path) -> tuple[list[str], dict[str, str]]:
@@ -132,6 +235,14 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
     counts = count_languages(root)
     total = sum(counts.values())
     unwanted = _left_out(root)
+    said = trusted(root)
+    folders = set() if said == "no" else made_here(root)
+    not_built = {name for name, made in RUNS_CODE.items() if not made & folders}
+    if said == "yes":
+        not_built = set()
+    for name in FRAMEWORKS:
+        if counts[name] and name not in not_built:
+            counts[name] += counts.pop("typescript", 0)
     chosen: list[str] = []
     others: dict[str, str] = {}
     for name, count in counts.most_common():
@@ -146,6 +257,10 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
             others[name] = f"only {count} of {total} code files"
         elif missing:
             others[name] = f"not installed: {', '.join(missing)}"
+        elif name in not_built:
+            others[name] = NOT_TRUSTED if said == "no" else NOT_BUILT
+        elif name == "cpp" and _is_redirected(root):
+            others[name] = ".serena is a link, and Serena would write to its target"
         elif len(chosen) == MAX_LANGUAGES:
             others[name] = f"only the {MAX_LANGUAGES} most used languages are served"
         else:
@@ -182,6 +297,18 @@ def has_own_settings(root: Path) -> bool:
     return (root / ".serena/project.yml").is_file()
 
 
+def _is_redirected(root: Path) -> bool:
+    """Whether Serena's list of C++ files would overwrite a file somewhere else."""
+    folder = root / ".serena"
+    return folder.is_symlink() or (folder / "compile_commands.json").is_symlink()
+
+
+def may_run(root: Path) -> bool:
+    """Whether a language server that we know nothing about may load the project."""
+    said = trusted(root)
+    return said == "yes" or said != "no" and bool(made_here(root))
+
+
 def configure(root: Path | None) -> None:
     """Write what Serena reads at its start."""
     settings = DATA / "serena_config.yml"
@@ -191,11 +318,25 @@ def configure(root: Path | None) -> None:
         _write(settings, CONFIG.format(location=location))
     elif TRUST_ALL.search(text := settings.read_text(encoding="utf-8")):
         _write(settings, TRUST_ALL.sub("trusted_project_path_patterns: []\n", text))
-    if root is None or has_own_settings(root):
+    if root is None:
         return
-    chosen, others = choose(root)
     project, local = (_folder(root) / f"project{x}.yml" for x in ("", ".local"))
-    if not chosen and not others:
+    copied = _folder(root) / "own"  # says that these two are the project's
+    if has_own_settings(root) and may_run(root):
+        # Serena reads this folder alone when it exists, so the settings go there.
+        for path in (project, local):
+            own = root / ".serena" / path.name
+            if own.is_file():
+                _write(path, own.read_text(encoding="utf-8", errors="surrogateescape"))
+            else:
+                path.unlink(missing_ok=True)
+        _write(copied, "")
+        return
+    if copied.is_file():
+        for path in (project, local, copied):
+            path.unlink(missing_ok=True)
+    chosen, others = choose(root)
+    if not chosen and not others and may_run(root):
         # No language of the list above: let Serena look for one of its many others.
         project.unlink(missing_ok=True)
         local.unlink(missing_ok=True)
@@ -210,13 +351,24 @@ def configure(root: Path | None) -> None:
 def status(root: Path | None) -> str:
     if root is None:
         return "No project: start Prime Agent in the folder of the project."
-    if has_own_settings(root):
-        return f"{root}: its own .serena/project.yml names the languages."
+    runs = may_run(root)
+    if has_own_settings(root) and runs:
+        return f"{root}: its own .serena/project.yml decides; change it there."
     chosen, others = choose(root)
-    if not chosen and not others:
-        return f"{root}: no common language found; Serena looks for others itself."
+    if not chosen and not others and not has_own_settings(root):
+        when = "" if runs else " after `--trust yes`, when the user trusts the project"
+        return f"{root}: no common language found; Serena looks for others{when}."
     lines = [f"{root}: {', '.join(chosen) or 'no language'} from the next start on"]
+    if has_own_settings(root):
+        why = NOT_TRUSTED if trusted(root) == "no" else NOT_BUILT
+        others["its own .serena/project.yml"] = why
     lines += [f"  left out: {name} ({why})" for name, why in others.items()]
+    if NOT_BUILT in others.values():
+        lines.append(
+            "They come with the first build or installation that leaves a folder in the "
+            "project, unless an earlier commit has that folder too, or with `--trust "
+            "yes` when the user says that they trust it. Then restart the server."
+        )
     if others:
         lines.append(
             "For these, Serena finds nothing and may not say so: use a search."
@@ -237,13 +389,17 @@ def environment_of(root: Path | None) -> str | None:
     Pyright runs its Python to learn where the packages are, so an environment that
     came with the repository does not count.
     """
-    for name in (".venv", "venv") if root else ():
+    for name in (".venv", "venv") if root and trusted(root) != "no" else ():
         folder = (root or BASE) / name
         if (folder / "pyvenv.cfg").is_file() and os.access(
             folder / "bin/python3", os.X_OK
         ):
             tracked = _git(root or BASE, "ls-files", "-z", "--", f":(icase){name}")
-            return str(folder / "bin") if tracked == "" else None
+            if tracked != "" or _was_submodule(root or BASE, folder):
+                return None
+            if _was_committed(root or BASE, [name]):
+                return None
+            return str(folder / "bin")
     return None
 
 
@@ -263,12 +419,20 @@ def main(argv: list[str] | None = None) -> int:
             choices=sorted(LANGUAGES),
             help=f"{text} this language in this project",
         )
+    choice.add_argument(
+        "--trust",
+        choices=("yes", "no"),
+        help="Whether language servers may run code of this project: yes also before "
+        "a build, no also after it",
+    )
     args = vars(parser.parse_args(argv))
     root = find_project(Path.cwd())
     name = args["with"] or args["without"]
     if name and root:
         switch(root, name, bool(args["with"]))
-    if name or args["status"]:
+    if args["trust"] and root:
+        _write(_trust_file(root), args["trust"] + "\n")
+    if name or args["trust"] or args["status"]:
         print(status(root).encode("utf-8", "backslashreplace").decode("utf-8"))
         return 0
     serena = BASE / "venv/bin/serena"

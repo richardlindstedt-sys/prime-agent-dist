@@ -41,6 +41,11 @@ def _private_group(gid):
     )
 
 
+def attributes(file):
+    """Extended attributes, without the label that SELinux puts on every file."""
+    return [name for name in os.listxattr(file) if name != "security.selinux"]
+
+
 def writable_by_others(mode, gid):
     """Group write is harmless only for the user's own private group.
 
@@ -69,7 +74,7 @@ def _trusted_info(fd, *, directory, executable=False):
         ):
             raise VersionError("unsafe executable or runtime file")
     try:
-        if os.listxattr(f"/proc/self/fd/{fd}"):
+        if attributes(f"/proc/self/fd/{fd}"):
             raise VersionError("executable or runtime attributes are unsupported")
     except OSError as exc:
         raise VersionError("cannot inspect executable or runtime attributes") from exc

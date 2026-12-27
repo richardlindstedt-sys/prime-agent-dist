@@ -4,9 +4,18 @@ Setup removes one only when its content is exactly what an older version
 shipped. A copy that you or the agent changed stays.
 """
 
-# Path below ~/.prime/agent -> SHA-256 of the shipped file.
+# Path below ~/.prime/agent -> SHA-256 of each shipped version of the file.
 FILES = {
-    "skills/agentic-code-qa/references/qa-factory.md": "c74ee86d2355db2d0535f2f9a85eef28a774a0ea834bcce981a9989718bc6c18",
+    "PORTABLE_CONTEXT.md": (
+        "648cd60a3e827f7d60dc8bc126226915c77237c93297eccf0eee4411d56c17e6",
+        "7fe7054e51cccfad2eb24a3a94fcd716264f8bfe4df597bdc066d240e8d79634",
+        "fb872ff52c1e2b1522899b942a3700938d301b9c2145a2e601c6c07e006cfcd9",
+        "40b393ec998178382fca14688db49691435d8de2c992b07edf259f25f7a4c02b",
+        "846acb51b7732e900fc9b746f46d9428637feebbc459d08fa8b61be987b294fc",
+    ),
+    "skills/agentic-code-qa/references/qa-factory.md": (
+        "c74ee86d2355db2d0535f2f9a85eef28a774a0ea834bcce981a9989718bc6c18",
+    ),
 }
 
 # (kind, ID) -> SHA-256 of the shipped entry content.

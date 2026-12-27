@@ -234,6 +234,11 @@ def arrive(root: Path, asked: bool) -> Step:
             title = "the user was asked about everything that this computer lacks"
         return Step("ready", title, [])
     do = []
+    folder = found["hook_off"].partition("/")[0]
+    if found["asked"] is None and re.search(
+        rf"core\.hooksPath\W+{re.escape(folder or '-')}\b", found["once_after_cloning"]
+    ):  # the command for a new clone turns this hook on: one question is enough
+        mine = [need for need in mine if not need.startswith(SCAN["HOOK_OFF"])]
     if mine:
         listed = "".join(f"\n     ({n}) {line}" for n, line in enumerate(mine, 1))
         do.append(
@@ -628,7 +633,10 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
                 f"the scripts that this task saved for every later one ({folders}): do "
                 "they do what SKILL.md says, also with other values, and harm nothing"
             )
-    notes = ["Started already? Wait for the verdict; do not start a second one."]
+    notes = [
+        "Started already? Wait for the verdict; do not start a second one.",
+        skip_line(tree),
+    ]
     who = "Start a reviewer that did not write the change"
     if record.get("rounds"):
         who = (
@@ -656,8 +664,18 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
     )
 
 
+def skip_line(tree: str) -> str:
+    return (
+        "Did the user say in this conversation that this goes out without a review, or "
+        "despite the findings? Only then, never by your own decision: "
+        f"`{GUARD_CMD} review {LABEL} --tree {tree} --reviewer user --verdict skipped "
+        '--summary "<their words>"`'
+    )
+
+
 def fix(task: Task, record: dict[str, Any], findings: list[str]) -> Step:
     task.state["repeated"] = 0
+    notes = [skip_line(record["index_tree"])]
     if record.get("rounds", 0) >= GUARD["MAX_FIX_ROUNDS"]:
         blocked = "Choose a simpler approach, or take this part out"
         if task.name:
@@ -669,6 +687,7 @@ def fix(task: Task, record: dict[str, Any], findings: list[str]) -> Step:
             "fix",
             "stop patching: the review is open after several rounds of fixes",
             [*findings, f"{blocked}. Tell the user in the final answer."],
+            notes,
         )
     do = [
         *findings,
@@ -681,7 +700,7 @@ def fix(task: Task, record: dict[str, Any], findings: list[str]) -> Step:
             "Check it again, have that reviewer look at it again and store the new "
             "verdict for the same tree."
         )
-    return Step("fix", "fix what the review found", do)
+    return Step("fix", "fix what the review found", do, notes)
 
 
 def _verdict(
@@ -698,8 +717,10 @@ def _verdict(
         f"{reviewer}: {said.get('summary')}"
         for by_reviewer in reviews.values()
         for reviewer, said in by_reviewer.items()
-        if said.get("verdict") != "approved"
+        if said.get("verdict") == "changes-requested"
     ]
+    if any(GUARD["_skipped"]({"reviews": found}) for found in reviews.values()):
+        return None
     if findings:
         return fix(task, record, findings)
     return None if reviews or not code else review(task, tree, record, see)
@@ -714,6 +735,20 @@ def _record(root: Path) -> dict[str, Any] | None:
 
 def stop(problems: list[str], what: str = "resolve this first") -> Step:
     return Step("stop", what, problems)
+
+
+def _without_review(task: Task, *which: str) -> list[str]:
+    """Which of these commits the user wanted without a review."""
+    known = GUARD["skipped_commits"](task.root) if task.repo.is_git else {}
+    commits = _git(task.root, "log", "--format=%H", *which).split() if known else []
+    return [f"commit {c[:12]} ({known[c]})" for c in commits if c in known]
+
+
+def _say_skipped(what: list[str]) -> str:
+    return (
+        "Say clearly in the final answer that no review approved this, because the "
+        f"user decided so: {'; '.join(what)}."
+    )
 
 
 def final(title: str, data: dict[str, Any], task: Task) -> Step:
@@ -748,6 +783,13 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
     ]
     if blocked:
         do.append(f"Name what is missing and what you need: {'; '.join(blocked)}.")
+    skipped = _without_review(task, "HEAD", "--", str(task.path)) if task.name else []
+    if data.get("skipped") and not any(
+        str(data.get("commit"))[:12] in line for line in skipped
+    ):
+        skipped.insert(0, f"this work ({'; '.join(data['skipped'])})")
+    if skipped:
+        do.append(_say_skipped(skipped))
     if data.get("follow_ups"):
         do.append(f"List the follow-ups: {'; '.join(data['follow_ups'])}.")
     if data.get("missing_checks"):
@@ -838,7 +880,8 @@ def commit_step(task: Task) -> Step:
             return _commit(task, record, tree, unstaged)
         if step.id != "fix" or not newer:
             return step
-    contracts = [task.path] if task.name else []
+    ignored = bool(task.name and _git(root, "check-ignore", "--", str(task.path)))
+    contracts = [task.path] if task.name and not ignored else []
     old = CONTRACT["cmd_prune"](task.repo, True).data["removed"]
     # What `prune` deleted, or deletes now, belongs to the commit.
     contracts += [
@@ -854,6 +897,11 @@ def commit_step(task: Task) -> Step:
         "Stage only what belongs to this task: `git add -- "
         f"{' '.join(['<files of this task>', *files])}`"
     )
+    if ignored:
+        do.append(
+            f"Git ignores the contract, but it belongs to the commit: `git add -f -- "
+            f":/{task.path}`. Say so in the final answer."
+        )
     if task.before:
         notes.append(
             f"Had uncommitted changes before this task: {task.before}. Leave those out "
@@ -903,7 +951,7 @@ def _commit(task: Task, record: dict[str, Any], tree: str, unstaged: list[str]) 
         f"Check, commit and check again: `{GUARD_CMD} verify {labels} {options} && "
         f'git commit -m "<message>" && {GUARD_CMD} check-commit {labels}`'
     )
-    return Step("commit", "commit the reviewed files", do, notes)
+    return Step("commit", "commit the recorded files", do, notes)
 
 
 def _remote(root: Path, branch: str) -> str:
@@ -1007,7 +1055,10 @@ def committed_step(task: Task, commit: str) -> Step:
         step = _late_review(task, errors)
         if step:
             return step
-        first.append("Say in the final answer that it was reviewed after the commit.")
+        if not checked.get("skipped"):
+            first.append(
+                "Say in the final answer that it was reviewed after the commit."
+            )
     staged = [path for _, path in GUARD["staged_changes"](root, head)]
     # The plan and what was changed before the task were named when it was staged.
     known = {task.state.get("plan"), *task.state.get("before", [])}
@@ -1068,6 +1119,9 @@ def committed_step(task: Task, commit: str) -> Step:
         "because the remote has newer commits? `git fetch` and take the next step "
         "again; never force it."
     )
+    there = f"--remotes={remote}" if remote in _git(root, "remote").split() else ""
+    if skipped := _without_review(task, "HEAD", "--not", there or "--remotes"):
+        step.notes.append(_say_skipped(skipped))
     outgoing = _git(root, "log", "--format=%h %s", f"{remote}/{branch}..HEAD")
     others = [
         c for c in outgoing.split("\n") if c and not commit.startswith(c.split()[0])
@@ -1222,7 +1276,8 @@ def work_step(task: Task, changed: list[str]) -> Step:
             last.notes = [
                 "Without Git no script can check the review. Started already? Wait for "
                 "it. Reviewed and nothing blocks? Then this counts as DONE: do only the "
-                "points after the review."
+                "points after the review. The same when the user said in this "
+                "conversation to go on without one: then say so in the final answer."
             ]
             return last
     elif task.until != "finish":
