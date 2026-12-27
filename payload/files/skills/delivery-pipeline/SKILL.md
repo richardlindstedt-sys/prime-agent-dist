@@ -53,9 +53,12 @@ cloud provider, container or hosted CI.
    `python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup`. It adds
    `scripts/supply_chain.py`, and for a GitHub repository a workflow that also runs
    each week, because new vulnerabilities become known without a change. Then
-   - add `python3 scripts/supply_chain.py` to the repository's full check and its
-     pre-push hook (`--commit <sha>` for a pushed commit that is not `HEAD`), and for
-     another CI system the same command as a job on a full clone;
+   - in the pre-push hook, look only for secrets:
+     `python3 scripts/supply_chain.py --commit <pushed sha> --outgoing <remote>`. A new
+     vulnerability in an old package must not stop the push of other work. Found the
+     full check in an older hook? Change it to this;
+   - for another CI system, add `python3 scripts/supply_chain.py` as a job on a full
+     clone. Without any CI, run it when dependencies change and before a release;
    - run it, and fix what it reports: update vulnerable packages, create missing
      lock files, and tell the user about a leaked secret, which only they can
      replace. For what cannot be fixed now, add an exception for that one finding,
@@ -92,7 +95,8 @@ cloud provider, container or hosted CI.
    dependency metadata, source, artifacts or findings to external services.
    Use disposable fixtures and explicit authorization for dynamic testing.
 4. Prefer the user's chosen local or hosted CI. A versioned per-repository
-   pre-push hook may run the full local gate when authorized; preserve any
+   pre-push hook may run the full local gate when authorized, without the check of
+   all packages for vulnerabilities (step 2); preserve any
    existing hook configuration and never change global Git configuration.
    Prefer impact-based pre-commit checks and one full pre-push gate with a
    single owner. Avoid an identical full run immediately beforehand when the

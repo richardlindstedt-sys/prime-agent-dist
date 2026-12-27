@@ -20,6 +20,7 @@ from collections.abc import Iterator
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,24 @@ web_dashboard: false
 web_dashboard_open_on_launch: false
 base_modes: [editing, no-memories]
 projects: []
+trusted_project_path_patterns: []
+"""
+# Serena's own default. It lets the .serena/project.yml of any repository name a
+# program that Serena then starts, also in one that was only cloned to look at it.
+TRUST_ALL = re.compile(
+    r"^trusted_project_path_patterns:\n- ['\"]\*\*['\"]\n(?!- )", re.M
+)
+# Serena starts language servers with uvx, which puts its own Python first in PATH.
+# Pyright asks the first one for the packages, and reports those of the project missing.
+UVX = """\
+#!/bin/sh
+[ "$1" = -p ] && [ "$3" = --from ] || exec uvx "$@"
+python=$2 package=$4
+shift 4
+exec uvx -p "$python" --from "$package" sh -c '
+    program=$(command -v "$1") || exit 127
+    shift
+    PATH=$PROJECT_PROGRAMS:$PATH exec "$program" "$@"' sh "$@"
 """
 
 
@@ -170,6 +189,8 @@ def configure(root: Path | None) -> None:
         # Serena puts the project's whole path in place of $projectDir.
         location = json.dumps(f"{DATA}/projects$projectDir")
         _write(settings, CONFIG.format(location=location))
+    elif TRUST_ALL.search(text := settings.read_text(encoding="utf-8")):
+        _write(settings, TRUST_ALL.sub("trusted_project_path_patterns: []\n", text))
     if root is None or has_own_settings(root):
         return
     chosen, others = choose(root)
@@ -208,6 +229,22 @@ def switch(root: Path, name: str, wanted: bool) -> None:
     if not wanted:
         left_out.add(name)
     _write(_folder(root) / "left-out.json", json.dumps(sorted(left_out)) + "\n")
+
+
+def environment_of(root: Path | None) -> str | None:
+    """The programs of the project's Python environment, if it was made here.
+
+    Pyright runs its Python to learn where the packages are, so an environment that
+    came with the repository does not count.
+    """
+    for name in (".venv", "venv") if root else ():
+        folder = (root or BASE) / name
+        if (folder / "pyvenv.cfg").is_file() and os.access(
+            folder / "bin/python3", os.X_OK
+        ):
+            tracked = _git(root or BASE, "ls-files", "-z", "--", f":(icase){name}")
+            return str(folder / "bin") if tracked == "" else None
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -254,6 +291,13 @@ def main(argv: list[str] | None = None) -> int:
     environment = dict(
         os.environ, PATH=path, SERENA_HOME=str(DATA), SERENA_USAGE_REPORTING="false"
     )
+    # Pyright installs Node with `python -m`, which looks in the project first.
+    environment["PYTHONSAFEPATH"] = "1"
+    programs = environment_of(root)
+    if programs and "UVX" not in os.environ and shutil.which("uvx", path=path):
+        _write(DATA / "uvx", UVX)
+        (DATA / "uvx").chmod(0o755)
+        environment.update(UVX=str(DATA / "uvx"), PROJECT_PROGRAMS=programs)
     os.execve(serena, command, environment)  # noqa: S606 - fixed program, no shell
 
 

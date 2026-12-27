@@ -15,6 +15,7 @@ SCRIPT = Path(__file__).resolve().parent / "start_serena.py"
 FAKE = """#!/bin/sh
 printf '%s\\n' "$@"
 printf 'env %s\\n' "$SERENA_HOME" "$SERENA_USAGE_REPORTING"
+printf 'uvx %s %s\\n' "$UVX" "$PROJECT_PROGRAMS"
 """
 
 
@@ -81,7 +82,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertEqual(self.served(), ["typescript", "python"])
         self.assertEqual(out[0], "start-mcp-server")
         self.assertEqual(out[out.index("--project") + 1], str(self.project))
-        self.assertEqual(out[-2:], [f"env {self.data}", "env false"])
+        self.assertEqual(out[-3:-1], [f"env {self.data}", "env false"])
         config = (self.data / "serena_config.yml").read_text()
         self.assertIn(f'"{self.data}/projects$projectDir"', config)
         self.assertIn("web_dashboard: false", config)
@@ -112,6 +113,63 @@ class StartSerenaTests(unittest.TestCase):
         self.assertEqual(
             (self.settings / "project.yml").read_text(), "rewritten: true\n"
         )
+
+    def test_pyright_asks_the_python_of_the_project_for_its_packages(self):
+        self.tools("uv")
+        self.files("a.py", ".venv/pyvenv.cfg", ".venv/bin/python3")
+        (self.project / ".venv/bin/python3").chmod(0o755)
+        own = str(self.project / ".venv/bin")
+        none = "uvx  "
+        self.assertEqual(self.start()[-1], none)  # without Git, it can be from anyone
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        self.assertEqual(self.start()[-1], none)  # Serena uses `uv tool run` then
+        self.tools("uvx")
+        self.assertEqual(self.start()[-1], f"uvx {self.data / 'uvx'} {own}")
+        # The real uvx puts the folder of its tool first and runs the command.
+        tool = self.home / "tool"
+        tool.mkdir()
+        for path, text in (
+            (
+                self.bin / "uvx",
+                f'echo "$@" | head -1; PATH={tool}:$PATH; shift 4; "$@"',
+            ),
+            (tool / "pyright-langserver", 'echo "$0 $1 ${PATH%%:*}"'),
+        ):
+            path.write_text(f"#!/bin/sh\n{text}\n")
+            path.chmod(0o755)
+        server = ["-p", "3.13", "--from", "pyright==1", "pyright-langserver", "--stdio"]
+        done = subprocess.run(
+            [str(self.data / "uvx"), *server],
+            env={"PATH": f"{self.bin}:/usr/bin:/bin", "PROJECT_PROGRAMS": own},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        said = done.stdout.splitlines()
+        self.assertTrue(said[0].startswith("-p 3.13 --from pyright==1 sh -c"), said)
+        self.assertEqual(said[-1], f"{tool}/pyright-langserver --stdio {own}")
+        # What came with the repository is not run just because it was opened.
+        subprocess.run(["git", "add", ".venv/bin"], cwd=self.project, check=True)
+        self.assertEqual(self.start()[-1], none)
+
+    def test_a_repository_cannot_name_the_programs_that_serena_starts(self):
+        self.files("a.py")
+        self.start()
+        config = self.data / "serena_config.yml"
+        self.assertIn("\ntrusted_project_path_patterns: []\n", config.read_text())
+        # Serena wrote its default there while an older version of this script ran.
+        for own in ("- '**'\n", '- "**"\n'):
+            config.write_text(f"a: 1\ntrusted_project_path_patterns:\n{own}\nb: 2\n")
+            self.start()
+            self.assertEqual(
+                config.read_text(), "a: 1\ntrusted_project_path_patterns: []\n\nb: 2\n"
+            )
+        # A choice of the user stays.
+        for own in ("", "- '**'\n"):
+            chosen = f"trusted_project_path_patterns:\n{own}- /home/me/code/**\n"
+            config.write_text(chosen)
+            self.start()
+            self.assertEqual(config.read_text(), chosen)
 
     def test_a_framework_replaces_typescript(self):
         self.tools("node", "npm")

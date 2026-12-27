@@ -78,7 +78,10 @@ To update, unpack the new version and run its `./setup.sh`.
 - **There is no backup and no undo.** Setup replaces packaged files, the listed
   settings and harness entries with the same kind and ID. Other files, settings
   and entries, and your login, stay. Copy `~/.prime/agent` first if you changed
-  packaged files that you want to keep.
+  packaged files that you want to keep. An `AGENTS.md` that you
+  wrote yourself is moved to `~/.prime/agent/APPEND_SYSTEM.md`, which Prime Agent
+  reads as well. Put your own rules there; no update touches them. Text that you add
+  to the installed `AGENTS.md` is overwritten.
 - **An interrupted run can leave part of the changes.** Fix the cause and run
   setup again. Lock files or temporary files that block it need a look before you
   delete them; a temporary settings file can contain private values.

@@ -135,7 +135,14 @@ class Base(unittest.TestCase):
 
     def cli(self, *args: str, now: datetime | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(contract, "_now", return_value=now or FIXED_NOW):
+        # What next_step.py says here is tested with that script.
+        pointer = mock.patch.object(
+            contract,
+            "next_step",
+            lambda _, name: contract.NEXT_STEP.format(contract._slug_of(name)),
+        )
+        clock = mock.patch.object(contract, "_now", return_value=now or FIXED_NOW)
+        with pointer, clock:
             with redirect_stdout(out), redirect_stderr(err):
                 code = contract.main(list(args))
         text, _, self.pointer = out.getvalue().partition("For the next step, run: ")
@@ -901,8 +908,7 @@ class PruneTests(Base):
         self.assertTrue(committed.exists())
         # What next_step.py remembers must not reach a new contract of that name.
         remembered = self.repo / ".git" / contract.NEXT_DIR / committed.name
-        remembered.parent.mkdir()
-        remembered.write_text("{}", encoding="utf-8")
+        self.assertTrue(remembered.is_file())
         result = self.prune()
         self.assertEqual(result["removed"], dry["removed"])
         self.assertFalse(committed.exists() or remembered.exists())
@@ -981,7 +987,7 @@ class PruneTests(Base):
         self.assertIn("not available locally", result["kept"][0]["reason"])
         self.assertTrue(path.exists())
 
-    def test_prune_keeps_without_upstream_or_on_detached_head(self):
+    def test_prune_on_a_new_branch_and_on_a_detached_head(self):
         self.add_upstream()
         path = self.done("detached")
         commit_all(self.repo)
@@ -993,16 +999,19 @@ class PruneTests(Base):
             result["kept"][0]["reason"],
             "HEAD is detached, so the push cannot be confirmed",
         )
-        git(self.repo, "checkout", "-q", "main")
-        git(self.repo, "branch", "-q", "--unset-upstream")
+        # A new branch has no upstream, but the work of the old one is pushed.
+        git(self.repo, "checkout", "-q", "-b", "feature", "main")
+        unpushed = self.done("only-here")
+        commit_all(self.repo)
         code, out, _ = self.cli("--repo", str(self.repo), "prune")
         self.assertEqual(code, 0)
         self.assertIn(
-            f"Kept {contract.CONTRACTS_DIR}/{path.name}: the branch has no upstream, "
-            "so the push cannot be confirmed",
+            f"Kept {contract.CONTRACTS_DIR}/{unpushed.name}: the branch has no "
+            "upstream, and no remote branch has it",
             out,
         )
-        self.assertTrue(path.exists())
+        self.assertTrue(unpushed.exists())
+        self.assertFalse(path.exists())
 
     def test_prune_unborn_head(self):
         fresh = init_repo(self.tmp / "fresh")
@@ -1888,21 +1897,43 @@ class RunTests(Base):
         self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
 
     def test_again_repeats_failed_and_outdated_commands_once(self):
-        self.run_check("c1", *self.logged("a"))
-        self.run_check("c2", *self.logged("a"))
+        self.run_check("c1,c2", *self.logged("a"))
         self.run_check("c3", *self.logged("b", 1))
         later = FIXED_NOW + timedelta(hours=1)
         code, out, _ = self.here("run", "demo", "--again", now=later)
         self.assertEqual(code, 1)
-        self.assertEqual(self.runs(), ["a", "a", "b", "b"])
+        self.assertEqual(self.runs(), ["a", "b", "b"])
         self.assertIn("c3 failed", out)
         self.write("app.py", "x = 2\n")
         code, out, _ = self.here("run", "demo", "--again", now=later)
         self.assertEqual(code, 1)
-        self.assertEqual(self.runs()[4:], ["a", "b"])
+        self.assertEqual(self.runs()[3:], ["a", "b"])
         self.assertIn("c1, c2 passed", out)
         self.assertIn("11:00", self.criterion(2)["evidence"])
         self.assertEqual(self.report()["warnings"], [])
+
+    def test_one_command_counts_for_every_criterion_that_it_proves(self):
+        later = FIXED_NOW + timedelta(hours=1)
+        self.run_check("c1", *self.logged("a"))
+        # The same command for another criterion runs and counts for both.
+        self.here("run", "demo", "c2", "--", *self.logged("a"), now=later)
+        self.assertEqual(self.runs(), ["a", "a"])
+        self.assertIn("11:00", self.criterion(1)["evidence"])
+        self.assertEqual(self.criterion(2)["evidence"], self.criterion(1)["evidence"])
+        self.assertEqual(self.report()["proofs"], {"c1": "ran", "c2": "ran"})
+        # So it does after a change, and in another folder.
+        self.write("app.py", "x = 2\n")
+        self.run_check("c3", *self.logged("a"))
+        self.assertEqual(self.runs(), ["a"] * 3)
+        self.assertEqual(self.report()["warnings"], [])
+        folder = str(self.write("sub/x.py", "").parent)
+        self.cli("--repo", folder, "run", "demo", "c2", "--", *self.logged("a"))
+        self.assertEqual(self.runs(), ["a"] * 4)
+        # A failure is one for all criteria.
+        self.run_check("c1", *self.logged("b", 1))
+        self.run_check("c3", *self.logged("b", 1))
+        self.assertEqual(self.runs()[-2:], ["b", "b"])
+        self.assertEqual(self.criterion(1)["status"], "failed")
 
     def test_again_names_open_criteria_that_it_does_not_repeat(self):
         self.run_check("c1", *self.logged("a"))
@@ -2051,7 +2082,7 @@ class ProofTests(Base):
                 "repeat the check with `contract.py run demo --again`"
             ],
         )
-        self.prove("c2", "c3")
+        self.here("run", "demo", "c2,c3", "--", "true", "again")
         (warning,) = self.warnings()
         self.assertIn("c1 was proven before these files changed: app.py;", warning)
         self.assertEqual(self.here("run", "demo", "--again")[0], 0)

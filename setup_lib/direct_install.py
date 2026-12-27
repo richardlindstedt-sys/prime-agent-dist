@@ -35,7 +35,7 @@ SETTINGS = (
     ("bashAwaitTimeoutMs", 120000),
     ("pythonCellTimeoutMs", 150000),
     ("rlmMaxDepth", 4),
-    ("defaultSubagentEffort", "high"),
+    ("defaultSubagentEffort", "medium"),
     ("autoRefine.turnInterval", 25),
     ("autoRefine.compact", True),
     ("autoRefine.cooldownMs", 1200000),
@@ -63,6 +63,9 @@ SERVERS = {
 }
 STATE = "harness/harness_state.json"
 CLEANUP_TARGET = ".local/bin/prime-agent-clean"
+RULES = "AGENTS.md"
+RULES_START = b"# Global Prime Agent context"  # of every released version
+OWN_RULES = "APPEND_SYSTEM.md"  # Prime Agent reads it in addition to AGENTS.md
 ENTRY_FIELDS = (
     "id",
     "kind",
@@ -91,6 +94,7 @@ class _Plan:
     cleanup_status: str
     retired_files: list
     retired_entries: list
+    own_rules: bytes | None
 
     @property
     def files_to_write(self):
@@ -140,6 +144,19 @@ def _retired(root, entries):
             }
         )
     return files, rows
+
+
+def _own_rules(root):
+    """New content of OWN_RULES when AGENTS.md is the user's own, else None."""
+    rules = core._read_target(root, RULES) if root is not None else None
+    if rules is None or rules[0].startswith(RULES_START):
+        return None
+    own = rules[0].strip()
+    item = core._read_target(root, OWN_RULES)
+    kept = item[0].rstrip() if item else b""
+    if own in kept:  # also when there is no text
+        return None
+    return (kept + b"\n\n" if kept else b"") + own + b"\n"
 
 
 def _settings(document):
@@ -308,6 +325,7 @@ def _inspect(home, payload):
             cleanup_data,
             cleanup_status,
             *_retired(root, entries),
+            _own_rules(root),
         )
     finally:
         if root is not None:
@@ -319,6 +337,8 @@ def preview(home, payload):
     cleanup_status = plan.cleanup_status
     prefix = Path(home) / ".prime" / "agent"
     writes = [str(prefix / path) for path in plan.files_to_write]
+    if plan.own_rules is not None:
+        writes.append(str(prefix / OWN_RULES))
     if _changed(plan.settings_changes):
         writes.append(str(prefix / "settings.json"))
     if plan.harness_changed:
@@ -380,6 +400,7 @@ def preview(home, payload):
         "harness_entries": plan.harness_changes,
         "retired": plan.retired_files + plan.retired_entries,
         "cleanup_command": {"path": str(cleanup_path), "status": cleanup_status},
+        "own_rules": None if plan.own_rules is None else str(prefix / OWN_RULES),
         "writes": writes,
         "removes": [str(prefix / path) for path in plan.files_to_remove],
         "note": "Direct overwrite; no backup or rollback. A failure may leave partial changes.",
@@ -472,6 +493,9 @@ def install(home, payload, *, confirm_stopped=False):
     root = None
     try:
         root, _ = core._config(home, create=True)
+        if plan.own_rules is not None:
+            stage = "writing " + OWN_RULES
+            _write_target(home, root, OWN_RULES, plan.own_rules)
         for path in plan.files_to_write:
             stage = "writing " + path
             _write_target(home, root, path, plan.files[path])

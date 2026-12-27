@@ -78,15 +78,12 @@ class Base(unittest.TestCase):
         self.write("README.md", "App\n")
         self.sh("git add -A && git commit -qm start")
 
-    def step(self, *args: str, learn: bool = False) -> dict:
-        """The next step; the one about lessons and scripts only with `learn`."""
+    def step(self, *args: str) -> dict:
         out = io.StringIO()
         with redirect_stdout(out):
             code = next_step.main(["--repo", str(self.repo), "--json", *args])
         self.assertEqual(code, 0, out.getvalue())
         data = json.loads(out.getvalue())
-        if data["step"] == "learn" and not learn:
-            return self.step(*args)
         self.seen.append(data["step"])
         self.steps.append(data)
         return data
@@ -100,7 +97,8 @@ class Base(unittest.TestCase):
     def new(self, slug: str = "task", *criteria: str) -> None:
         texts = criteria or ("X is 2",)
         options = " ".join(f"--criterion {shlex.quote(text)}" for text in texts)
-        self.sh(f"{SKILLS}/agentic-code-qa/contract.py new {slug} --title T {options}")
+        new = f"{SKILLS}/agentic-code-qa/contract.py new {slug} --json --title T"
+        self.sh(f"{new} {options}")
 
     def commands(self, step: dict) -> list[str]:
         """The first command of each point of a step."""
@@ -141,10 +139,15 @@ class Base(unittest.TestCase):
                 ]
             elif step["step"] == "push":
                 commands = [c for c in commands if c.startswith("git push")]
+            said = ""
             for command in commands:
                 command = command.replace("<files of this task>", files)
-                self.sh(command.replace("<message>", "Change X"))
+                said = self.sh(command.replace("<message>", "Change X"))
             options = shlex.split(step["then"].partition("next_step.py ")[2])
+            if step["step"] in next_step.LEADS_ON:
+                # The last command says the same, without being asked.
+                now = self.text(*options)
+                self.assertTrue(said.endswith(f"\n{now}"), f"{said}\n---\n{now}")
         self.fail(f"no end: {self.seen}")
 
 
@@ -236,8 +239,9 @@ class FollowTests(Base):
         self.assertIn("Do not start it again", self.step(*args)["do"][0])
         self.sh(add)
         done = self.follow(*args, files="app.py test_app.py other.py")
-        steps = ["prove", "repeat", "stage", "review", "commit", "push", "done"]
-        self.assertEqual(self.seen[-7:], steps)
+        # Without a conflict, the checks on the merged files are enough.
+        steps = ["prove", "stage", "commit", "push", "done"]
+        self.assertEqual(self.seen[-5:], steps)
         self.pushed_merge(done)
 
     def pushed_merge(self, done: dict) -> None:
@@ -296,14 +300,21 @@ class FollowTests(Base):
         self.write("README.md", "App, better\n")
         self.seen.clear()
         self.follow("--no-contract", files="README.md")
-        self.assertEqual(self.seen, ["record", "done"])
+        self.assertEqual(self.seen, ["done"])
+        self.assertIn("Did the user ask for a commit", self.steps[-1]["do"][0])
         self.seen.clear()
         self.follow("--no-contract", "--until", "push", files="README.md")
         self.assertEqual(self.seen, ["stage", "commit", "push", "done"])
+        self.assertIn("rlm.harness.create_memory(", "\n".join(self.steps[-1]["do"]))
+        # A change after that commit belongs to a new task, an older one does not.
         self.write("README.md", "App, even better\n")
+        for until in ("commit", "push"):
+            step = self.step("--no-contract", "--until", until)
+            self.assertEqual(step["step"], "stage")
+        os.utime(self.repo / "README.md", (0, 0))
         done = self.step("--no-contract", "--until", "push")
+        self.assertEqual(done["step"], "done")
         self.assertIn("Not committed: README.md. Did this task change", done["do"][0])
-        self.assertIn("rlm.harness.create_memory(", "\n".join(done["do"]))
         self.write("app.py", "X = 3\n")
         for until in ("finish", "commit"):
             self.sh("git add -A")
@@ -329,7 +340,7 @@ class StepTests(Base):
     def set(self, criterion: str, status: str, evidence: str = "seen") -> None:
         self.sh(
             f"{SKILLS}/agentic-code-qa/contract.py set task {criterion} {status} "
-            f"--evidence {shlex.quote(evidence)}"
+            f"--json --evidence {shlex.quote(evidence)}"
         )
 
     def change(self, text: str = "X = 2\n") -> None:
@@ -340,7 +351,7 @@ class StepTests(Base):
         tree = json.loads(self.sh(f"{guard} record reviewed --json"))["index_tree"]
         self.sh(
             f"{guard} review reviewed --tree {tree} --reviewer qa --verdict {verdict} "
-            "--summary checked"
+            "--summary checked --json"
         )
 
     def test_the_ending_is_remembered_for_its_contract_only(self) -> None:
@@ -354,7 +365,9 @@ class StepTests(Base):
         self.step("--contract", "task", "--until", "push")
         text = self.text()
         self.assertIn("The task ends with: a push.", text)
-        self.assertRegex(text, r"\nThen run: python3 ~/\S+ --contract task\n$")
+        self.assertRegex(
+            text, r"\nThe last command prints .* run: python3 ~/\S+ --contract task\n$"
+        )
         self.new("other")
         choose = self.step()
         self.assertEqual(choose["step"], "choose")
@@ -372,10 +385,13 @@ class StepTests(Base):
         self.assertIn("one of 5 open", first["title"])
         self.assertIn("The criterion: one", first["do"][0])
         self.assertIn("parallel", first["notes"][0])
+        self.assertRegex(first["do"][2], r"open: c2 \(two\); .*together: `c1,c2`")
         self.set("c3", "failed", "wrong color")
         step = self.step()
         self.assertIn("The criterion: three", step["do"][0])
         self.assertIn("It failed: wrong color.", step["do"][1])
+        self.assertIn("Did the same fail before your change already", step["do"][2])
+        self.assertIn("name them in the final answer", step["do"][2])
         for number in range(1, 5):
             self.set(f"c{number}", "passed")
         self.assertIn("make check", self.step()["do"][0])
@@ -391,13 +407,32 @@ class StepTests(Base):
         contract = f"{SKILLS}/agentic-code-qa/contract.py"
         self.sh(f"{contract} set docs c1 passed --evidence tested")
         second = "\n".join(self.step(*args)["do"])
-        self.assertIn("Find the pages of this source", second)
+        self.assertIn('these documentation sources: c2 ("House style")', second)
         self.assertIn("docs_search.py <3 to 6 words>", second)
         self.assertIn("contract.py set docs c2 passed --evidence", second)
         self.assertNotIn("<command>", second)
         self.sh(f"{contract} set docs c2 n/a --evidence 'covers other parts'")
         self.sh(f"{contract} set docs c1 failed --evidence broken")
         self.assertNotIn("House style", "\n".join(self.step(*args)["do"]))
+
+    def test_several_documentation_sources_are_one_step(self) -> None:
+        sources = [
+            {"type": "path", "location": place, "name": place}
+            for place in ("api", "style")
+        ]
+        self.write("api/a.md", "a\n")
+        self.write("style/s.md", "s\n")
+        self.write(".prime/agent/docs-source.json", json.dumps({"sources": sources}))
+        self.new("docs")
+        contract = f"{SKILLS}/agentic-code-qa/contract.py"
+        self.sh(f"{contract} set docs c1 passed --evidence tested")
+        step = self.step("--contract", "docs")
+        self.assertIn('c2 ("api"), c3 ("style")', step["do"][0])
+        others = re.findall(r"`(python3 \S+contract\.py set [^`]+)`", step["do"][2])[1]
+        others = others.replace("<their IDs>", "c2,c3")
+        said = self.sh(others.replace("<reason>", "nothing applies"))
+        self.assertIn("c2, c3 are n/a", said)
+        self.assertIn("\nNEXT STEP: ", said)
 
     def script(
         self, name: str, folder: Path | None = None, checked: bool = False
@@ -494,13 +529,13 @@ class StepTests(Base):
                 f"{SKILLS}/agentic-code-qa/contract.py set left {number} passed "
                 "--evidence x"
             )
-        step = self.step("--contract", "left", learn=True)
-        self.assertEqual(step["step"], "learn")
+        step = self.step("--contract", "left")
+        self.assertEqual(step["step"], "record")
         self.assertIn(
             "ENVIRONMENT.md is ignored by Git; the documentation", step["do"][0]
         )
         self.assertIn("source Guide is only in the user's own", step["do"][0])
-        self.assertIn("one short line below Lessons", step["do"][1])
+        self.assertIn("as one line below Lessons", step["do"][1])
 
     def test_a_finished_task_asks_once_for_lessons_and_scripts(self) -> None:
         self.script("long-ago")
@@ -510,12 +545,14 @@ class StepTests(Base):
         self.write("app.py", "X = 2\n")
         args = ("--contract", "learn")
         self.sh(
-            f"{SKILLS}/agentic-code-qa/contract.py set learn c1 passed --evidence x"
+            f"{SKILLS}/agentic-code-qa/contract.py set learn c1 passed --json "
+            "--evidence x"
         )
-        learn = self.step(*args, learn=True)
-        self.assertEqual(learn["step"], "learn")
-        self.assertIn("Save a starter", "\n".join(learn["do"]))
-        self.assertEqual(self.step(*args, learn=True)["step"], "record")
+        learn = self.step(*args)
+        self.assertEqual(learn["step"], "record")
+        self.assertIn("starter (`script-library` skill)", learn["do"][0])
+        self.assertIn("record reviewed --worktree", learn["do"][1])
+        self.assertEqual(len(self.step(*args)["do"]), 1)
         # A script that this task saved without a check is named, but blocks nothing.
         self.script("add-numbers")
         # So is one that was checked and changed after that.
@@ -523,7 +560,7 @@ class StepTests(Base):
         stamp = self.tmp / "home/.prime/agent/skills/changed/.checked"
         stamp.write_text('{"files": "other", "on": "2026-01-01"}')
         for _ in range(2):
-            step = self.step(*args, learn=True)
+            step = self.step(*args)
             self.assertEqual(step["step"], "check-script")
             self.assertRegex(step["do"][0], r"library\.py check add-numbers`$")
             self.assertRegex(step["do"][1], r"library\.py check changed`$")
@@ -585,14 +622,18 @@ class StepTests(Base):
         step = self.step("--contract", "task", "--until", "commit")
         self.assertEqual(step["step"], "stage")
         self.assertIn("notes.txt", step["notes"][0])
+        self.assertNotIn("git hook run", "\n".join(step["do"]))
         self.sh("git add app.py .prime")
         self.write(".git/hooks/pre-commit", "#!/bin/sh\n")
         (self.repo / ".git/hooks/pre-commit").chmod(0o755)
+        step = self.step()
+        self.assertIn("`git hook run pre-commit`", step["do"][-2])
+        self.assertIn("record reviewed`", step["do"][-1])
         self.approve()
         step = self.step()
         self.assertEqual(step["step"], "commit")
         self.assertIn("pre-commit", step["do"][0])
-        self.assertIn('--hooks-checked "<what you found>"', step["do"][1])
+        self.assertIn('--hooks-checked "ran pre-commit on the', step["do"][1])
         self.assertIn("Not part of the commit: notes.txt", step["notes"][0])
         # A staged file that changed after the review has to be staged again.
         self.approve("changes-requested")
@@ -610,6 +651,145 @@ class StepTests(Base):
         self.assertEqual(self.step()["step"], "fix")
         self.write("app.py", "X = 2  # fixed\n")
         self.assertEqual(self.step()["step"], "stage")
+
+    def test_a_hook_that_formats_runs_before_the_review(self) -> None:
+        hook = self.repo / ".git/hooks/pre-commit"
+        self.write(".git/hooks/pre-commit", "#!/bin/sh\nsed -i 's/  *$//' app.py\n")
+        hook.chmod(0o755)
+        self.write("Makefile", "check:\n\ttrue\n")
+        self.sh("git add Makefile && git commit -qm make")
+        self.new()
+        self.change("X = 2   \n")
+        self.set("c1", "passed")
+        gate = self.step("--contract", "task")
+        self.assertIn("format yours the same way now", gate["do"][1])
+        gate = self.step("--contract", "task", "--until", "commit")
+        self.assertIn(f"The commit will run {hook}", gate["do"][1])
+        self.sh("git add app.py && git hook run pre-commit && git add app.py")
+        self.set("c2", "passed")
+        self.follow("--contract", "task", files="app.py")
+        self.assertEqual(self.seen[-4:], ["stage", "review", "commit", "done"])
+        self.assertEqual(self.sh("git show HEAD:app.py"), "X = 2\n")
+
+    def test_the_approval_lasts_until_the_code_changes(self) -> None:
+        self.write("own.py", "Y = 1\n")
+        self.sh("git add own.py && git commit -qm own")
+        self.new()
+        self.change()
+        self.write("own.py", "Y = 2\n")  # by the user, while the task runs
+        self.set("c1", "passed")
+        self.follow("--contract", "task")
+        self.assertEqual(self.seen[-3:], ["record", "review", "done"])
+        # "Commit it", without the file of the user, and after another check.
+        self.set("c1", "passed", "seen once more")
+        self.seen.clear()
+        self.follow("--contract", "task", "--until", "commit", files="app.py")
+        self.assertEqual(self.seen, ["stage", "commit", "done"])
+        self.assertEqual(self.sh("git status --porcelain"), " M own.py\n")
+
+    def test_files_that_were_changed_before_the_task_are_named(self) -> None:
+        self.write("own.py", "Y = 1\n")
+        self.write("test_app.py", "half done\n")
+        self.new()
+        self.change()
+        notes = "\n".join(self.step("--contract", "task")["notes"])
+        self.assertIn("changes before this task: own.py, test_app.py. Keep", notes)
+        self.set("c1", "failed")
+        self.assertIn("in own.py, test_app.py? Then do not", self.step()["do"][2])
+        self.set("c1", "passed")
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertIn("own.py, test_app.py. Leave those out", "".join(step["notes"]))
+        self.sh("git add app.py .prime")
+        record = f"{SKILLS}/version-control-workflows/commit_guard.py record --json"
+        self.sh(record)
+        # The commit has only what is staged, so the reviewer sees nothing else.
+        self.assertNotIn("own.py", self.step()["do"][1])
+        self.sh(f"{record} --worktree")
+        done = ("--contract", "task", "--until", "finish")
+        said = "that own.py, test_app.py had uncommitted changes before this task. The "
+        self.assertIn(f"{said}approval covers them too", self.step(*done)["do"][1])
+        (self.repo / "own.py").unlink()
+        self.sh(f"{record} --worktree")
+        self.assertIn("that test_app.py had", self.step(*done)["do"][1])
+
+    def test_documentation_that_was_left_out_becomes_a_commit(self) -> None:
+        self.new()
+        self.change()
+        self.write("NEW.md", "New\n")
+        self.set("c1", "passed")
+        until = ("--contract", "task", "--until", "commit")
+        done = self.follow(*until, files="app.py")
+        self.assertIn("Not committed: NEW.md. Did this task", done["do"][0])
+        again = re.findall(r"next_step\.py ([^`]+)`", done["do"][0])[0]
+        self.sh("git add NEW.md")
+        self.follow(*shlex.split(again), files="NEW.md")
+        self.assertEqual(self.sh("git show --format= --name-only"), "NEW.md\n")
+
+    def test_code_that_was_left_out_opens_the_contract_again(self) -> None:
+        for slug, proof in (
+            ("one", "run one c1 -- test -f one.py"),
+            ("two", "set two c1 passed --evidence tested"),
+        ):
+            with self.subTest(slug):
+                self.new(slug)
+                self.write("app.py", f"x = '{slug}'\n")
+                self.write(f"{slug}.py", "y = 1\n")
+                self.sh(f"{SKILLS}/agentic-code-qa/contract.py {proof}")
+                until = ("--contract", slug, "--until", "commit")
+                left = self.follow(*until, files="app.py")["do"][0]
+                self.assertIn(f"Not committed: {slug}.py. Did this task", left)
+                again = re.findall(r"`(python3 [^`]+)`, then follow", left)[0]
+                self.sh(again.replace("<check with these files: result>", "once more"))
+                self.follow(*until, files=f"{slug}.py")
+                said = self.sh("git show --format= --name-only")
+                self.assertIn(f"{slug}.py", said)
+
+    def test_a_plan_file_is_no_change_from_before(self) -> None:
+        self.write("ENVIRONMENT.md", "Python 3\n")
+        self.sh("git add ENVIRONMENT.md && git commit -qm environment")
+        plan = {"title": "T", "request": ["a"]}
+        plan["criteria"] = [{"for": "r1", "text": "a", "check": "b"}]
+        self.write("plan.json", json.dumps(plan))
+        self.write("own.txt", "x\n")
+        self.sh(
+            f"{SKILLS}/agentic-code-qa/contract.py new task --json --from plan.json"
+        )
+        self.assertIn("this task: own.txt. Keep", str(self.step()["notes"]))
+        # Neither of them is a forgotten part of the task after the commit.
+        done = self.follow("--contract", "task", "--until", "commit")
+        self.assertNotIn("Not committed", str(done))
+        self.assertIn("own.txt", self.sh("git status --short"))
+
+    def test_finished_contracts_are_removed_with_the_next_commit(self) -> None:
+        self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
+        self.new("old")
+        self.change("X = 0\n")
+        self.sh(f"{SKILLS}/agentic-code-qa/contract.py set old c1 passed --evidence x")
+        self.sh("git add -A && git commit -qm old && git push -qu up main")
+        self.sh("git checkout -q --no-track -b feature")
+        self.new()
+        self.change()
+        self.set("c1", "passed")
+        self.follow("--contract", "task", "--until", "commit", files="app.py")
+        changed = self.sh("git show --format= --name-status --no-renames HEAD")
+        self.assertRegex(changed, r"D\t\S+-old\.json")
+
+    def test_the_guard_goes_on_with_the_task_of_the_last_step(self) -> None:
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.assertRegex(
+            self.sh(f"{guard} record"), r"run this with .*next_step\.py\n$"
+        )
+        self.new()
+        self.change()
+        self.set("c1", "passed")
+        self.step("--contract", "task", "--until", "commit", "--no-docs-sources")
+        self.sh("git add -A")
+        said = self.sh(f"{guard} record")
+        self.assertIn("NEXT STEP: have somebody else review", said)
+        self.assertIn("next_step.py --no-docs-sources --contract task", said)
+        # Its own steps repeat nothing, however often the agent asks as well.
+        for _ in range(2):
+            self.assertNotIn("times", self.text("--contract", "task"))
 
     def test_a_commit_that_was_not_checked_stops_the_push(self) -> None:
         self.new()
@@ -655,7 +835,7 @@ class StepTests(Base):
         self.write("app.py", "X = 3\n")
         step = self.step("--contract", "task")
         self.assertIn("Not committed: app.py. Did this task", step["do"][0])
-        self.assertIn("contract.py run task --again", step["do"][0])
+        self.assertIn("contract.py set task c1 passed --evidence", step["do"][0])
         self.sh("git commit -qam quick")
         step = self.step("--contract", "task")
         self.assertEqual(step["step"], "push")
@@ -679,7 +859,7 @@ class StepTests(Base):
         self.new()
         self.set("c1", "passed")
         self.step("--contract", "task", "--until", "commit")
-        self.assertIn(f":/.prime/agent/contracts/{old}`", self.steps[-1]["do"][0])
+        self.assertIn(f":/.prime/agent/contracts/{old}`", self.steps[-1]["do"][1])
         command = self.commands(self.steps[-1])[0]
         self.sh(f"cd pkg && {command.replace('<files of this task>', '../app.py')}")
         self.approve()
@@ -717,10 +897,10 @@ class StepTests(Base):
         self.write("stamp.txt", "0\n")
         self.sh("git add stamp.txt && git commit -qm stamp")
         for criterion in ("c1", "c2"):
-            self.sh(f"{run} {criterion} -- {check}")
+            self.sh(f"{run} {criterion} --json -- {check} {criterion}")
         for _ in range(3):
             self.assertEqual(self.step()["step"], "repeat")
-            self.sh(f"{run} --again")
+            self.sh(f"{run} --again --json")
         for _ in range(2):
             self.assertEqual(self.step()["step"], "record")
         done = self.follow()
@@ -734,7 +914,7 @@ class StepTests(Base):
             self.change(f"X = {value}\n")
             if value == 2:
                 self.sh(f"{run} c1 -- {check}")
-                self.sh(f"{run} c2 -- {check}")
+                self.sh(f"{run} c2 -- {check} two")
             self.assertEqual(self.step()["step"], step)
             if value == 3:
                 self.sh(f"{run} c1 -- {check}")  # the second one is still missing
@@ -785,7 +965,7 @@ class StepTests(Base):
         step = self.step("--contract", "log-in", "--until", "commit")
         self.assertEqual(step["step"], "start")
         text = "\n".join(step["do"])
-        self.assertIn("contract.py new log-in --from", text)
+        self.assertIn("contract.py new log-in --until commit --from", text)
         self.assertIn("contract.py prune", text)
         self.assertTrue(step["then"].endswith("--contract <slug> --until commit"))
         self.write(".prime/agent/contracts/2026-01-01-bad.json", "{")
@@ -811,7 +991,8 @@ class OutsideGitTests(Base):
         self.assertEqual(step["step"], "review")
         self.assertIsNone(step["then"])
         self.assertIn("counts as DONE", step["notes"][0])
-        self.assertIn("goal.complete()", step["do"][-1])
+        self.assertIn("goal.complete()", step["do"][-2])
+        self.assertIn("Then write the final answer", step["do"][-1])
         self.assertIn("rlm.harness.create_memory(", "\n".join(step["do"]))
 
 

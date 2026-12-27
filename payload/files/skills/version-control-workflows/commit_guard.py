@@ -2,7 +2,8 @@
 """Check that the work you commit or finish is the snapshot that was reviewed.
 
 Stdlib only. `record` stores the staged snapshot's tree id before review or
-QA, `review` adds the reviewer's verdict on that tree, `verify` checks both
+QA, `review` adds the reviewer's verdict on that tree, which a later record keeps
+as long as all changed code is as it was approved, `verify` checks both
 immediately before a plain `git commit`, and `check-commit` compares the new
 commit afterwards. For work that stays uncommitted, `record --worktree` stores
 the tree id that staging every file would give, and `finish` is the final check.
@@ -11,7 +12,7 @@ that a verdict exists for this exact tree. Records live in the Git directory
 (`git rev-parse --git-path prime-agent-guard/<label>.json`), so they are local
 and untracked. This script never stages, commits, amends, pushes or edits hooks:
 `--worktree` and `finish` use a temporary index and object folder. The only
-subprocesses are `git` and the sibling contract checker.
+subprocesses are `git` and the sibling scripts contract.py and next_step.py.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -49,10 +51,12 @@ PUSH_SCAN = (
     "python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py "
     "--commit {} --outgoing <remote>"
 )
+NEXT_SCRIPT = CONTRACT_SCRIPT.with_name("next_step.py")
 NEXT_STEP = (
     "For the next step, run this with the same options as the last time: "
     "python3 ~/.prime/agent/skills/agentic-code-qa/next_step.py"
 )
+LAST_TASK = "prime-agent-next/last.json"  # next_step.py writes it, in the Git directory
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
 # With a temporary index: run no index hook, write no shared index file into the
 # real Git directory, and do not spend time on compressing objects.
@@ -378,6 +382,25 @@ def merged_code(root: Path) -> list[str]:
     return [path for path in differs if path in names and is_code(path)]
 
 
+def clean_merge(root: Path) -> bool:
+    """Whether the open merge is staged as Git makes it by itself, without a conflict.
+
+    All code in it then comes from commits that exist already. Documentation and
+    contracts can differ.
+    """
+    try:
+        theirs = _git_path(root, "MERGE_HEAD").read_text(encoding="utf-8").split()
+    except OSError:
+        return False
+    if len(theirs) != 1:
+        return False
+    merged = _git(root, "merge-tree", "--write-tree", "HEAD", theirs[0])
+    if merged.returncode != 0:  # a conflict, or a Git before 2.38
+        return False
+    changes = staged_changes(root, merged.stdout.strip())
+    return not any(is_code(path) for _, path in changes)
+
+
 def is_code(path: str) -> bool:
     name = Path(path)
     if name.name in AGENT_NAMES or _in_skill(name):
@@ -452,6 +475,8 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
         or not isinstance(data.get("rounds", 0), int)
         or not isinstance(data.get("follow_ups", []), list)
         or not all(isinstance(item, str) for item in data.get("follow_ups", []))
+        or not isinstance(data.get("snapshot", {}), dict)
+        or not isinstance(data.get("approved", {}), dict)
         or not isinstance(data.get("files", {}), dict)
         or not all(
             value is None or isinstance(value, str)
@@ -462,15 +487,15 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
     return data
 
 
-def records_of(root: Path, tree: str) -> dict[str, dict[str, Any]]:
-    """Every valid record of this content, by label."""
+def records_of(root: Path, tree: str | None = None) -> dict[str, dict[str, Any]]:
+    """Every valid record, by label; with a tree, only those of this content."""
     found = {}
     for path in sorted(_git_path(root, GUARD_DIR).glob("*.json")):
         try:
             record = load_record(root, path.stem)
         except GuardError:
             continue
-        if record["index_tree"] == tree:
+        if tree in (None, record["index_tree"]):
             found[record["label"]] = record
     return found
 
@@ -551,6 +576,134 @@ def _reviewed_before(
     return [f"{start}: `git diff {old} {new}`."]
 
 
+def _contracts_in(
+    root: Path, files: dict[str, str | None], temp: Staged | None
+) -> dict[str, str]:
+    """What a reviewer judges in each contract: all of it except the evidence, which
+    is new whenever a check is repeated."""
+    found = {}
+    for path, blob in files.items():
+        if blob is None or not CONTRACT_RE.fullmatch(path):
+            continue
+        text = _out(root, "cat-file", "blob", blob.partition(" ")[2], temp=temp)
+        with suppress(ValueError, TypeError, KeyError, AttributeError):
+            contract = json.loads(text)
+            for criterion in contract["criteria"]:
+                criterion.pop("evidence", None)
+            text = json.dumps(contract, sort_keys=True)
+        found[path] = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    return found
+
+
+def _files_of(root: Path, commit: str | None) -> dict[str, str]:
+    """The files of a commit: "mode blob"."""
+    listed = _out(root, "ls-tree", "-r", "-z", commit) if commit else ""
+    files = {}
+    for entry in filter(None, listed.split("\0")):
+        meta, _, path = entry.partition("\t")
+        mode, _, blob = meta.split(" ")
+        files[path] = f"{mode} {blob}"
+    return files
+
+
+def _snapshot(root: Path, head: str | None, temp: Staged | None) -> dict[str, Any]:
+    """What the approval of a snapshot covers."""
+    files = changed_files(root, head, temp)
+    merge = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD").stdout.strip()
+    return {
+        "head": head,
+        "changed": files,
+        "contracts": _contracts_in(root, files, temp),
+        "merge": [merge, *merged_code(root)] if merge else [],
+    }
+
+
+def _open_findings(record: dict[str, Any]) -> bool:
+    reviews = record.get("reviews", {}).values()
+    return any(review.get("verdict") != "approved" for review in reviews)
+
+
+def _last_approval(record: dict[str, Any]) -> dict[str, Any] | None:
+    """The newest snapshot without open findings, with the verdicts on it."""
+    kept, reviews = record.get("approved"), record.get("reviews")
+    if not reviews:
+        return kept
+    if _open_findings(record):
+        return None
+    if kept:  # the reviewers saw that one, which can have more files
+        return kept
+    if "snapshot" not in record:  # recorded by an older version of this script
+        return None
+    return {**record["snapshot"], "tree": record["index_tree"], "reviews": reviews}
+
+
+def _approval_holds(
+    root: Path, label: str, approved: dict[str, Any], now: dict[str, Any]
+) -> bool:
+    """Whether all code and contracts of this snapshot were approved as they are.
+
+    With a record under a second label, each snapshot needs its own verdicts. A finding
+    there could otherwise get lost, because each label is recorded on its own.
+    """
+    if any(
+        name != label and record["head"] in (now["head"], approved["head"])
+        for name, record in records_of(root).items()
+    ):
+        return False
+    files, seen = now["changed"], approved["changed"]
+    code = [path for path in files if is_code(path)]
+    if not code or any(path not in seen or seen[path] != files[path] for path in code):
+        return False
+    contracts = now["contracts"].items()
+    if any(approved["contracts"].get(path) != content for path, content in contracts):
+        return False
+    if now["merge"] and (
+        now["merge"] != approved["merge"]
+        # A file left out of a merge undoes what the others changed in it.
+        or any(is_code(path) and path not in files for path in seen)
+    ):
+        return False
+    if now["head"] != approved["head"]:
+        try:  # the same file over a newer one of others would undo their change
+            before = _files_of(root, approved["head"])
+        except GuardError:  # Git has removed that commit
+            return False
+        after = _files_of(root, now["head"])
+        if any(before.get(path) != after.get(path) for path in code):
+            return False
+    return True
+
+
+def _approval_lines(
+    root: Path, approved: dict[str, Any], now: dict[str, Any]
+) -> list[str]:
+    """Say that no new review is needed, and how this differs from what was reviewed."""
+    lines = [
+        f"The approval of tree {approved['tree']} still applies: all changed code is "
+        "as it was reviewed. No new review is needed."
+    ]
+    files, seen = now["changed"], approved["changed"]
+    committed = _files_of(root, now["head"])
+    left = [
+        path
+        for path, blob in seen.items()
+        if is_code(path) and files.get(path, committed.get(path)) != blob
+    ]
+    if left:
+        lines.append(
+            f"Reviewed, but not in this snapshot: {_names(left)}. Does the change need "
+            "it? Then add it and record again."
+        )
+    other = [
+        path
+        for path, blob in files.items()
+        if path not in now["contracts"] and not is_code(path) and seen.get(path) != blob
+    ]
+    if other:
+        lines.append(f"Not reviewed, but no code either: {_names(other)}.")
+    return lines
+
+
 def _follow_ups(records: Iterable[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """What reviewers noted without blocking, and the line that says so."""
     found = list(
@@ -609,36 +762,24 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
     if worktree:
         with staged_copy(root) as temp:
             tree = index_tree(root, temp)
-            record["files"] = changed_files(root, head, temp)
+            snapshot = _snapshot(root, head, temp)
+            record["files"] = snapshot["changed"]
             warnings = _uncovered(root, temp)
     else:
         tree = index_tree(root)
+        snapshot = _snapshot(root, head, None)
     record["index_tree"] = tree
     kind = "files as they are, tree" if worktree else "index tree"
     lines = [f"Recorded {label!r}: {kind} {tree} (HEAD {_short(head)})."]
     with locked(root):
-        try:
-            previous = load_record(root, label)
-        except GuardError:
-            previous = None
-        if previous and previous["index_tree"] != tree:
-            lines.append(
-                f"Replaced the previous {label!r} record "
-                f"(tree {previous['index_tree']})."
-            )
-        elif previous and previous["head"] == head and previous.get("reviews"):
-            record["reviews"] = previous["reviews"]
-            lines.append("Same snapshot: its review verdicts still apply.")
-        if previous and previous["head"] == head:
-            for key in ("rounds", "follow_ups"):
-                if key in previous:
-                    record[key] = previous[key]
-            if previous["index_tree"] != tree and previous.get("reviews"):
-                lines += _reviewed_before(root, previous, record)
-                verdicts = previous["reviews"].values()
-                if any(review.get("verdict") != "approved" for review in verdicts):
-                    record["rounds"] = record.get("rounds", 0) + 1
-        _write_json(_record_path(root, label), record)
+        reviewed = _take_over(root, record, snapshot, lines)
+        # Without code, or for a merge as Git made it, nobody has to review this.
+        changed = [*snapshot["changed"], *snapshot["merge"][1:]]
+        if changed and not any(map(is_code, changed)):
+            reviewed = True
+        elif not worktree and clean_merge(root):
+            reviewed = True
+        _write_json(_record_path(root, label), {**record, "snapshot": snapshot})
     if worktree:
         # `:/` lists the whole repository from any folder.
         how = "`git diff HEAD`, and new files from `git ls-files -o --exclude-standard :/`"
@@ -651,17 +792,60 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
                 f"New files: {_names(new)}. If a check only generated one of them, "
                 "delete it and record again; a file of the user stays."
             )
-        lines += [
-            f"The reviewer must confirm reviewing tree {tree}: the files as they are "
-            f"({how}).",
-            f"Change nothing until `finish {label}`; after a change, record again.",
-        ]
-    else:
+        if not reviewed:
+            lines.append(
+                f"The reviewer must confirm reviewing tree {tree}: the files as they "
+                f"are ({how})."
+            )
+        lines.append(
+            f"Change nothing until `finish {label}`; after a change, record again."
+        )
+    elif not reviewed:
         lines.append(
             f"The reviewer must confirm reviewing exactly tree {tree} "
             f"(`git diff --cached`, or `git diff HEAD {tree}`)."
         )
-    return Result(0, {"ok": True, **record, "warnings": warnings}, lines, warnings)
+    return Result(0, {**_shown(record), "warnings": warnings}, lines, warnings)
+
+
+def _shown(record: dict[str, Any]) -> dict[str, Any]:
+    """A record as JSON output, without the lists for the next record."""
+    own = ("snapshot", "approved")
+    return {"ok": True, **{k: v for k, v in record.items() if k not in own}}
+
+
+def _take_over(
+    root: Path, record: dict[str, Any], snapshot: dict[str, Any], lines: list[str]
+) -> bool:
+    """Keep what still applies of the previous record. Return whether it is reviewed."""
+    label, tree, head = record["label"], record["index_tree"], record["head"]
+    try:
+        previous = load_record(root, label)
+    except GuardError:
+        return False
+    same_head = previous["head"] == head
+    approved = _last_approval(previous)
+    if approved:
+        record["approved"] = approved
+    if previous["index_tree"] != tree:
+        lines.append(
+            f"Replaced the previous {label!r} record (tree {previous['index_tree']})."
+        )
+    if previous["index_tree"] == tree and same_head and previous.get("reviews"):
+        record["reviews"] = previous["reviews"]
+        lines.append("Same snapshot: its review verdicts still apply.")
+    elif approved and _approval_holds(root, label, approved, snapshot):
+        record["reviews"] = approved["reviews"]
+        lines += _approval_lines(root, approved, snapshot)
+    if same_head or "reviews" in record:
+        for key in ("rounds", "follow_ups"):
+            if key in previous:
+                record[key] = previous[key]
+    if same_head and previous.get("reviews") and "reviews" not in record:
+        lines += _reviewed_before(root, previous, record)
+        if _open_findings(previous):
+            record["rounds"] = record.get("rounds", 0) + 1
+    return "reviews" in record
 
 
 def _one_line(value: str, what: str) -> str:
@@ -693,6 +877,7 @@ def cmd_review(
         )
     reviewer = _one_line(reviewer, "--reviewer")
     record.pop("parent", None)
+    record.pop("approved", None)  # the reviewer saw this snapshot, not an earlier one
     record.setdefault("reviews", {})[reviewer] = {
         "verdict": verdict,
         "summary": _one_line(summary, "--summary"),
@@ -713,7 +898,7 @@ def cmd_review(
             )
         else:
             lines.append("Fix what blocks and nothing else, then record again.")
-    return Result(0, {"ok": True, **record}, lines)
+    return Result(0, _shown(record), lines)
 
 
 def _check_review(
@@ -948,7 +1133,12 @@ def cmd_verify(
         same = records_of(root, current)
         others = {name: r for name, r in same.items() if r["head"] == head}
         reviews = _verdicts(records, others)
-    if current is not None and (code or merged or reviews):
+    if current is not None and not reviews and (code or merged) and clean_merge(root):
+        lines.append(
+            "A merge without conflicts, staged as Git makes it: it has no code of its "
+            "own, so it needs no review."
+        )
+    elif current is not None and (code or merged or reviews):
         review_lines, review_errors, review_warnings = _check_review(
             current, reviews, review_exception
         )
@@ -1354,6 +1544,25 @@ def run(args: argparse.Namespace) -> Result:
     return cmd_check_commit(root, args.labels, args.rev)
 
 
+def next_step(root: Path) -> str:
+    """What next_step.py says about the task that it led last, else how to ask it."""
+    if not _git_path(root, LAST_TASK).is_file():
+        return NEXT_STEP
+    options = ("-I", "-B", str(NEXT_SCRIPT), "--repo", str(root), "--continue")
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
+            [sys.executable, *options],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return NEXT_STEP
+    said = done.stdout.strip()
+    return f"\n{said}" if said and done.returncode == 0 else NEXT_STEP
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     json_output = getattr(args, "json_output", False)
@@ -1372,7 +1581,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {warning}", file=sys.stderr)
         # After these two the next step is in their own last line.
         if result.code or args.command not in ("verify", "finish"):
-            print(NEXT_STEP)
+            print(next_step(repo_root(getattr(args, "repo", None))))
     return result.code
 
 

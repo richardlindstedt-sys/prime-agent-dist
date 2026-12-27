@@ -49,8 +49,10 @@ Exceptions belong in the repository, each for one finding: .betterleaksignore ha
 fingerprints, and osv-scanner.toml has [[IgnoredVulns]] entries with id, reason and
 ignoreUntil. An entry without a reason or after its date does not count.
 
-Before a push from a repository without any of this, `--outgoing REMOTE` looks only
-for secrets, and only in the commits that the remote does not have yet.
+In a pre-push hook, `--commit SHA --outgoing REMOTE` looks only for secrets, and only
+in the commits that the remote does not have yet. A leaked secret has to be stopped
+there. A new vulnerability in an old package does not, so the full check belongs in
+the CI, and otherwise in the work on dependencies and releases.
 
 Exit code: 0 nothing found, 1 something to fix, 2 the check could not run.
 To update a scanner, change its version and take the new SHA-256 values from the
@@ -1105,8 +1107,11 @@ def setup(options: argparse.Namespace) -> int:
             path.write_text(content, encoding="utf-8")
             print(f"written: {name}")
     print(
-        "Next: commit these files, add `python3 scripts/supply_chain.py` to the full "
-        "check and the pre-push hook of this repository, and run it once."
+        "Next: commit these files and run `python3 scripts/supply_chain.py` once. In "
+        "the pre-push hook of this repository, only look for secrets: `python3 "
+        "scripts/supply_chain.py --commit <pushed commit> --outgoing <remote>`. The "
+        "full check belongs in the CI; without one, run it when dependencies change "
+        "and before a release."
     )
     return code
 

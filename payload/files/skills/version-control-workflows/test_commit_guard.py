@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import io
 import json
 import os
@@ -188,7 +189,7 @@ class RecordVerifyTests(Base):
         out = self.ok("record", "reviewed")
         tree = git(self.repo, "write-tree").strip()
         self.assertIn(f"index tree {tree}", out)
-        self.assertIn(f"git diff HEAD {tree}", out)
+        self.assertNotIn("reviewer", out)  # documentation needs none
         path = Path(
             git(
                 self.repo, "rev-parse", "--git-path", "prime-agent-guard/reviewed.json"
@@ -633,6 +634,230 @@ class ReviewTests(Base):
             "docs/agents.md",
         ):
             self.assertFalse(commit_guard.is_code(path), path)
+
+
+class KeptApprovalTests(Base):
+    """An approval lasts as long as all changed code is as the reviewer saw it."""
+
+    VERIFY = ("verify", "reviewed", "--contract", "task")
+    KEPT = "No new review is needed."
+
+    def setUp(self):
+        super().setUp()
+        for name in ("app.py", "own.py", "lib.py"):
+            write(self.repo / name, "print(0)\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        self.contract("new", "task", "--title", "Task", "--criterion", "works")
+        self.prove("tests pass")
+        write(self.repo / "app.py", "print(1)\n")
+        write(self.repo / "own.py", "print('of the user')\n")
+        self.say("reviewed", self.record_worktree(), "approved")
+
+    def prove(self, evidence: str, status: str = "passed") -> None:
+        proc = self.contract("set", "task", "c1", status, "--evidence", evidence)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def stage(self, *paths: str) -> str:
+        git(self.repo, "add", ".prime", *paths)
+        return self.ok("record", "reviewed")
+
+    def test_other_files_and_new_evidence_need_no_new_review(self):
+        self.prove("tests pass, later")
+        write(self.repo / "README.md", "New\n")
+        out = self.stage("app.py", "README.md")
+        self.assertIn(self.KEPT, out)
+        self.assertIn("Reviewed, but not in this snapshot: own.py.", out)
+        self.assertIn("Not reviewed, but no code either: README.md.", out)
+        self.assertNotIn("must confirm reviewing", out)
+        self.assertIn("Approved in the 'reviewed' record by qa", self.ok(*self.VERIFY))
+        self.commit()
+        self.ok("check-commit", "reviewed")
+        # The rest of what was reviewed can become a commit of its own.
+        self.contract("add", "task", "--criterion", "more")
+        git(self.repo, "add", "own.py")
+        self.assertIn(self.KEPT, self.ok("record", "reviewed"))
+
+    def test_a_snapshot_with_too_much_in_between_does_not_end_it(self):
+        write(self.repo / "lib.py", "print('new')\n")
+        self.assertNotIn(self.KEPT, self.stage("app.py", "lib.py"))
+        self.assertIn("has no review verdict", self.blocked(*self.VERIFY))
+        git(self.repo, "reset", "-q", "lib.py")
+        self.assertIn(self.KEPT, self.stage("app.py"))
+
+    def test_a_commit_of_the_user_does_not_end_it(self):
+        git(self.repo, "commit", "-qm", "own", "own.py")
+        out = self.stage("app.py")
+        self.assertIn(self.KEPT, out)
+        self.assertNotIn("not in this snapshot", out)
+        self.ok(*self.VERIFY)
+
+    def test_what_the_reviewer_did_not_see_needs_a_review(self):
+        def change_code():
+            write(self.repo / "app.py", "print(2)\n")
+
+        def change_mode():
+            (self.repo / "app.py").chmod(0o755)
+
+        def change_the_contract():
+            self.contract("add", "task", "--criterion", "more")
+
+        def change_the_status():
+            self.prove("no", "failed")
+
+        def go_back_behind_others():
+            write(self.repo / "app.py", "print('of others')\n")
+            git(self.repo, "commit", "-qm", "others", "app.py")
+            write(self.repo / "app.py", "print(1)\n")
+
+        def find_something_elsewhere():
+            tree = self.json("record", "qa", "--worktree")["index_tree"]
+            self.say("qa", tree, "changes-requested")
+
+        saved = self.tmp / "saved"
+        shutil.copytree(self.repo, saved)
+        for change in (
+            change_code,
+            change_mode,
+            change_the_contract,
+            change_the_status,
+            go_back_behind_others,
+            find_something_elsewhere,
+        ):
+            with self.subTest(change=change.__name__):
+                shutil.rmtree(self.repo)
+                shutil.copytree(saved, self.repo)
+                change()
+                self.assertNotIn(self.KEPT, self.stage("app.py"))
+                out = self.blocked(*self.VERIFY)
+                self.assertIn("has no review verdict", out)
+
+    def test_an_open_finding_is_not_forgotten(self):
+        self.say("reviewed", self.record_worktree(), "changes-requested")
+        self.prove("later")
+        self.assertNotIn(self.KEPT, self.stage("app.py"))
+        self.assertIn("has no review verdict", self.blocked(*self.VERIFY))
+
+    def test_a_finding_under_another_label_ends_the_approval(self):
+        class Frozen(datetime):
+            """All verdicts come in the same second and have the same words."""
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 1)
+
+        def again(evidence):
+            self.prove(evidence)
+            return self.stage("app.py")
+
+        clock = mock.patch.object(commit_guard, "datetime", Frozen)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.assertIn(self.KEPT, again("one"))
+        out = self.ok("record", "qa")
+        self.assertIn("The reviewer must confirm reviewing exactly tree", out)
+        tree = self.json("record", "qa")["index_tree"]
+        self.say("qa", tree, "changes-requested")
+        self.assertIn("unresolved review findings", self.blocked(*self.VERIFY))
+        # Also when the code stays and the record with the finding is replaced.
+        self.assertNotIn(self.KEPT, again("two"))
+        self.ok("record", "qa")
+        self.assertNotIn(self.KEPT, self.ok("record", "reviewed"))
+        both = ("verify", "reviewed", "qa", "--contract", "task")
+        self.assertIn("has no review verdict", self.blocked(*both))
+        # A finding that comes after the approval was taken over counts as well.
+        tree = self.json("record", "reviewed")["index_tree"]
+        self.say("reviewed", tree, "approved")
+        self.assertNotIn(self.KEPT, again("three"))
+        self.assertIn("has no review verdict", self.blocked(*self.VERIFY))
+        # The next task is not affected by the old record of the other label.
+        tree = self.json("record", "reviewed")["index_tree"]
+        self.say("reviewed", tree, "approved")
+        git(self.repo, "commit", "-qm", "done")
+        write(self.repo / "app.py", "x = 99\n")
+        self.prove("four")
+        self.stage("app.py")
+        self.say("reviewed", self.json("record", "reviewed")["index_tree"], "approved")
+        self.assertIn(self.KEPT, again("five"))
+
+    def test_a_commit_that_differs_from_the_record_still_needs_a_review(self):
+        self.stage("app.py")
+        self.ok(*self.VERIFY)
+        write(self.repo / "app.py", "print('by a hook')\n")
+        git(self.repo, "commit", "-qam", "work")
+        self.assertIn("breach", self.blocked("check-commit", "reviewed"))
+        self.assertNotIn(self.KEPT, self.ok("record", "reviewed"))
+
+    def test_records_of_an_older_version_are_reviewed_again(self):
+        path = self.repo / ".git/prime-agent-guard/reviewed.json"
+        record = json.loads(path.read_text())
+        del record["snapshot"]
+        path.write_text(json.dumps(record))
+        self.assertNotIn(self.KEPT, self.stage("app.py"))
+
+
+class CleanMergeTests(Base):
+    def setUp(self):
+        super().setUp()
+        write(self.repo / "app.py", "one = 1\n\n\n\ntwo = 2\n")
+        write(self.repo / "README.md", "Text\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        git(self.repo, "checkout", "-q", "-b", "other")
+        write(self.repo / "app.py", "one = 1\n\n\n\ntwo = 3\n")
+        write(self.repo / "new.py", "x = 1\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        git(self.repo, "checkout", "-q", "main")
+
+    def merge(self, text: str) -> str:
+        write(self.repo / "app.py", text)
+        git(self.repo, "commit", "-qam", "ours")
+        merge = ("merge", "-q", "--no-commit", "--no-ff", "other")
+        git(self.repo, *merge, check=False)
+        self.contract("new", "merge", "--title", "Merge", "--criterion", "works")
+        self.contract("set", "merge", "c1", "passed", "--evidence", "tests pass")
+        return (self.repo / "app.py").read_text()
+
+    def verify(self, blocked: bool = False) -> str:
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        verify = ("verify", "reviewed", "--contract", "merge")
+        return self.blocked(*verify) if blocked else self.ok(*verify)
+
+    def test_a_merge_as_git_makes_it_needs_checks_but_no_review(self):
+        merged = self.merge("one = 0\n\n\n\ntwo = 2\n")
+        self.assertEqual(merged, "one = 0\n\n\n\ntwo = 3\n")
+        write(self.repo / "README.md", "About the merge\n")
+        self.assertIn("so it needs no review", self.verify())
+        self.commit()
+        self.ok("check-commit", "reviewed")
+
+    def test_whatever_else_changes_code_needs_a_review(self):
+        self.merge("one = 0\n\n\n\ntwo = 2\n")
+        write(self.repo / "new.py", "x = 2\n")
+        self.assertIn("no review verdict", self.verify(blocked=True))
+        write(self.repo / "new.py", "x = 1\n")
+        self.assertIn("so it needs no review", self.verify())
+        self.contract("add", "merge", "--criterion", "open")
+        self.assertIn("is not done", self.verify(blocked=True))
+
+    def test_an_approved_merge_keeps_what_the_others_changed(self):
+        self.merge("one = 1\n\n\n\ntwo = 4\n")
+        write(self.repo / "app.py", "one = 1\n\n\n\ntwo = 34\n")
+        git(self.repo, "add", "-A")
+        tree = self.json("record", "reviewed")["index_tree"]
+        self.say("reviewed", tree, "approved")
+        self.contract("set", "merge", "c1", "passed", "--evidence", "once more")
+        self.assertIn("Approved", self.verify())
+        # Resetting one file would undo their change to it for good.
+        git(self.repo, "checkout", "-q", "HEAD", "--", "app.py")
+        self.assertIn("no review verdict", self.verify(blocked=True))
+
+    def test_a_resolved_conflict_needs_a_review(self):
+        self.merge("one = 1\n\n\n\ntwo = 4\n")
+        write(self.repo / "app.py", "one = 1\n\n\n\ntwo = 3\n")
+        self.assertIn("no review verdict", self.verify(blocked=True))
 
 
 class ContractTests(Base):

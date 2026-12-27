@@ -4,9 +4,11 @@
 Stdlib only. The state is what contract.py and commit_guard.py keep: the criteria
 and their results, the recorded files, the verdicts and the commit. This script
 reads it and names one step; it never edits, stages, commits or pushes anything.
-It only remembers, per contract in the Git directory, how the task ends (`--until`)
-and how often it gave the same step. `--arrive` compares what the project needs with
-this computer and remembers there what the user was asked.
+It only remembers, in the Git directory, how each task ends (`--until`), how often it
+gave the same step and which task it led last. contract.py and commit_guard.py run it
+after their own work, so that their output ends with the next step. `--arrive`
+compares what the project needs with this computer and remembers there what the user
+was asked.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import argparse
 import json
 import re
 import runpy
+import shlex
 import subprocess
 import sys
 from contextlib import suppress
@@ -41,6 +44,7 @@ GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
 LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
 TAKEOVER_FILE = "~/.prime/agent/prompts/takeover.md"
 STATE_DIR = CONTRACT["NEXT_DIR"]  # in the Git directory
+LAST_TASK = GUARD["LAST_TASK"]  # there too: the task of the last step
 OPTIONS = {"docs": True}  # whether the documentation source configuration may be read
 LABEL = "reviewed"
 ENDINGS = {
@@ -50,6 +54,16 @@ ENDINGS = {
 }
 SHOWN_FILES = 20
 REPEATED = 3
+KEPT = (
+    "repeated",
+    "learned",
+    "asked",
+    "before",
+    "plan",
+    "docs",
+)  # what `remember` keeps
+# The commands of these steps end with one that prints the next step itself.
+LEADS_ON = {"start", "cover", "prove", "repeat", "record", "stage", "review", "commit"}
 NO_CONTRACT = "documentation only"
 NOTHING = "Nothing is changed yet. Make the change first."
 COMMITTED = (
@@ -76,6 +90,7 @@ class Task:
     report: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)  # what `remember` kept
     merge_slug: str | None = None  # contract for a merge of a task without one
+    after: bool = False  # asked by a command that did something, not by the agent
 
     @property
     def root(self) -> Path:
@@ -88,6 +103,25 @@ class Task:
     @property
     def path(self) -> str:
         return CONTRACT["_rel"](self.name)
+
+    @property
+    def reread(self) -> bool:
+        """Whether nothing ran since the last step, which a command printed."""
+        return bool(self.state.get("after")) and not self.after
+
+    def shown(self, step_id: str) -> bool:
+        """Whether a command printed this step just now and nothing ran since."""
+        return self.reread and self.state.get("step", [""])[0] == step_id
+
+    @property
+    def before(self) -> str:
+        """Files that were changed before the contract was made, and still are."""
+        known = self.state.get("before")
+        if not known:
+            return ""
+        staged = GUARD["staged_changes"](self.root, GUARD["head_commit"](self.root))
+        now = {*_unstaged(self.root), *(path for _, path in staged)}
+        return _files(sorted(now.intersection(known)))
 
     @property
     def contract_option(self) -> str:
@@ -267,13 +301,14 @@ def start(root: Path, until: str, slug: str = "<slug>") -> Step:
         "Only for several components, an open choice of method, data, security or "
         "effects that are hard to undo: have `project-planner` write a plan and "
         "`independent-plan-reviewer` review it.",
-        f"Create the contract: `{CONTRACT_CMD} new {slug} --from plan.json`, with "
-        f"{CONTRACT['PLAN_FORM']} in that file (or `--from -` for standard input). For "
-        f'a request with one part: `{CONTRACT_CMD} new {slug} --title "..." '
-        '--criterion "..."`',
         'Set the goal: await goal.create("<outcome>. For the next step at any time, '
-        f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE and "
-        'any work blocked on the user has been reported.")',
+        f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE: then "
+        "complete the goal first and write the final answer, with everything that is "
+        'blocked on the user, as the last message.")',
+        f"Create the contract: `{CONTRACT_CMD} new {slug}{ending} --from plan.json`, "
+        f"with {CONTRACT['PLAN_FORM']} in that file (or `--from -` for standard "
+        f"input). For a request with one part: `{CONTRACT_CMD} new {slug}{ending} "
+        '--title "..." --criterion "..."`',
     ]
     if until != "finish":
         prune = f"Remove contracts that are finished and pushed: `{CONTRACT_CMD} prune`"
@@ -298,7 +333,7 @@ def needs_contract(task: Task, files: list[str]) -> Step:
             f"The open merge has code of others: {code}. Never unstage it or leave it "
             f"out. Go on with the contract of the merge: `{NEXT_CMD} --contract "
             f"merge-{tip} --until {task.until}`. Is there none? `{CONTRACT_CMD} new "
-            f'merge-{tip} --title "Merge" --criterion "the merged files work '
+            f'merge-{tip} --until {task.until} --title "Merge" --criterion "the merged files work '
             "together\"`, which you prove with the project's checks."
         ]
         return Step("merge", "finish the open merge", do)
@@ -329,16 +364,69 @@ def _source(criterion: dict[str, Any]) -> str:
     return text[len(start) : -len(end)] if fits else ""
 
 
+def follow_sources(task: Task, criteria: list[dict[str, Any]]) -> Step:
+    """The documentation sources, all in one step."""
+    listed = ", ".join(f'{c["id"]} ("{_source(c)}")' for c in criteria)
+    ids = ",".join(c["id"] for c in criteria)
+    store = f"{CONTRACT_CMD} set {task.slug}"
+    others = ("Together for the others", "<their IDs>")
+    if len(criteria) == 1:
+        others = ("Otherwise", ids)
+    do = [
+        f"The change has to follow these documentation sources: {listed}.",
+        f"Find the pages that apply to it, in all of them at once: `{DOCS_CMD} <3 to 6 "
+        "words>` (project-docs skill, section 3). Read them, compare the change with "
+        "their rules and fix what deviates.",
+        f"For each source with rules that apply: `{store} {criteria[0]['id']} passed "
+        '--evidence "<page or section> at <commit or date>: <rules followed>"`. '
+        f'{others[0]}: `{store} {others[1]} n/a --evidence "<reason>"`, when '
+        "nothing in them applies, or when they cannot be read and nothing depends on "
+        "it; `blocked` when something does.",
+    ]
+    return Step("prove", f"{ids}: follow the documentation", do)
+
+
+def _pre_commit(root: Path) -> str:
+    """The hook that can still change files at the commit, or ""."""
+    hooks = GUARD["enabled_commit_hooks"](root)
+    return next((h for h in hooks if "pre-commit" in h.rpartition("/")[2]), "")
+
+
+def _hook_line(task: Task) -> list[str]:
+    """Let a hook that formats files do that before the checks and the review."""
+    hook = _pre_commit(task.root) if task.repo.is_git else ""
+    if not hook:
+        return []
+    if task.until == "finish":
+        return [
+            f"A commit in this project runs a hook: {hook}. Does it format files? Then "
+            "format yours the same way now, so that a later commit changes nothing."
+        ]
+    return [
+        f"The commit will run {hook}, which may change files. Read it, and let it do "
+        "that now, before the checks and the review: stage the files of this task, "
+        "`git hook run pre-commit`, and stage what it changed."
+    ]
+
+
 def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
     """The first criterion that is open and does not wait for the user."""
     first = min(criteria, key=_order)
-    run = f"{CONTRACT_CMD} run {task.slug} {first['id']} -- <command>"
+    if _source(first):
+        return follow_sources(task, [c for c in criteria if _source(c)])
+    automatic = CONTRACT["_is_automatic"](first)
     do = [f"The criterion: {first['text']}"]
     if first.get("check"):
         do[0] += f" (planned check: {first['check']})"
     if first["status"] == "failed":
-        do.append(f"It failed: {first['evidence']}. Find the cause and fix that.")
-    elif not CONTRACT["_is_automatic"](first):
+        mine = f", such as uncommitted changes from before this task in {task.before}"
+        do += [
+            f"It failed: {first['evidence']}. Find the cause and fix that.",
+            "Did the same fail before your change already, for a reason outside it"
+            f"{mine if task.before else ''}? Then do not fix it: run the check without "
+            "those tests and name them in the final answer.",
+        ]
+    elif not automatic:
         do.append("Make the change for it, with its test, unless it is there already.")
         sources = [
             f'"{_source(c)}"'
@@ -352,32 +440,48 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
                 f"known? Search them with `{DOCS_CMD} <3 to 6 words>` and read the pages "
                 "that apply first (project-docs skill, section 3).",
             )
-    if _source(first):
-        store = f"`{CONTRACT_CMD} set {task.slug} {first['id']}"
-        do += [
-            f"Find the pages of this source that apply to the change, with `{DOCS_CMD} "
-            "<3 to 6 words>` (project-docs skill, section 3). Read them, compare the "
-            "change with their rules and fix what deviates.",
-            f'Then {store} passed --evidence "<page or section> at <commit or date>: '
-            '<rules followed>"`. The same with `n/a` and the reason when nothing in it '
-            "applies, or when it cannot be read and nothing depends on it; with "
-            "`blocked` when something does.",
-        ]
-        return Step("prove", f"{first['id']}, one of {len(criteria)} open criteria", do)
+    others = [c for c in criteria if c is not first and not _source(c)]
+    if any(_order(c)[0] == 2 for c in (first, *others[:1])):
+        do += _hook_line(task)
+    proof = f"Prove it: `{CONTRACT_CMD} run {task.slug} {first['id']} -- <command>`."
+    if others:
+        texts = [f"{c['id']} ({LIBRARY['_short'](c['text'], 80)})" for c in others]
+        proof += (
+            f" Also open: {'; '.join(texts[:SHOWN_FILES])}. Does the same command prove "
+            f"one of them too? Name them together: `{first['id']},{others[0]['id']}`."
+        )
     do += [
-        f"Prove it: `{run}`. Only when no command can prove it: `{CONTRACT_CMD} set "
+        f"{proof} Only when no command can prove it: `{CONTRACT_CMD} set "
         f'{task.slug} {first["id"]} passed --evidence "<what you saw>"`',
         "Only when the user alone can solve it: the same `set` with `blocked` and "
         "what you need from them. Does it not apply? `n/a` and the reason.",
     ]
-    return Step(
-        "prove",
-        f"{first['id']}, one of {len(criteria)} open criteria",
-        do,
-        ["Independent criteria can be done at the same time by parallel workers."]
-        if sum(not CONTRACT["_is_automatic"](c) for c in criteria) > 2
-        else [],
-    )
+    notes = []
+    if sum(not CONTRACT["_is_automatic"](c) for c in criteria) > 2:
+        notes.append(
+            "Independent criteria can be done at the same time by parallel workers."
+        )
+    if task.before and first["status"] != "failed":
+        notes.append(
+            f"Had uncommitted changes before this task: {task.before}. Keep them, and "
+            "do not fix or format what this task does not need."
+        )
+    title = f"{first['id']}, one of {len(criteria)} open criteria"
+    return Step("prove", title, do, notes)
+
+
+def _reopen(task: Task) -> str:
+    """The command that takes a file that was left out into a finished contract. The
+    checks may have seen that file already, so `--again` has nothing to repeat."""
+    stored = CONTRACT["load_runs"](task.repo, task.name)
+    for criterion in task.report["criteria"]:
+        if run := stored.get(criterion["id"]):
+            store = f"{CONTRACT_CMD} run {task.slug} {criterion['id']} --"
+            place = f" in the folder {run['folder']}" if run["folder"] != "." else ""
+            return f"`{store} {shlex.join(run['argv'])}`{place}"
+    first = task.report["criteria"][0]["id"]
+    store = f"{CONTRACT_CMD} set {task.slug} {first} passed"
+    return f'`{store} --evidence "<check with these files: result>"`'
 
 
 def _outdated(task: Task) -> bool:
@@ -409,7 +513,9 @@ def contract_step(task: Task) -> Step | None:
     if gaps:
         return Step("cover", "close the gap in the contract", [f"{g}." for g in gaps])
     # Checks that change files outdate each other forever, so go on after some time.
-    times = task.state.get("repeated", 0) + 1 if _outdated(task) else 0
+    times = 0
+    if _outdated(task):
+        times = max(1, task.state.get("repeated", 0) + (not task.shown("repeat")))
     task.state["repeated"] = times
     if 0 < times <= REPEATED:
         return Step(
@@ -460,58 +566,44 @@ def _left_behind(task: Task) -> list[str]:
     ]
 
 
-FOR_THE_PROJECT = (
-    "Would somebody else who works on this project need what you found out, such as a "
-    "trap, a command, a setting or an MCP server that you used? Then it belongs into "
-    "the project, unless that belongs to others: one short line below Lessons in "
-    "ENVIRONMENT.md or a row in its tables, and steps that come back as a script in "
-    "`.prime/agent/skills/<name>/` (ENGINEERING.md, Project environment file). Do it "
-    "now, before the review. What follows is for all other projects."
-)
-
-
-def learn_lines() -> list[str]:
+def keep_line(when: str = "") -> str:
     """What to keep of a task: the first time a lesson, the second time a script."""
-    return [
-        "Name to yourself the steps that you did. Search once more with words for "
-        'them: `rlm.harness.search("<steps, tools>", "memory", limit=5, global_=True)`.',
-        "The same steps are in a lesson of an earlier task, or you did them several "
-        "times now? Then save them as a script, as the `script-library` skill says: "
-        "`~/.prime/agent/skills/<name>/` with SKILL.md, the script with everything "
-        "that differs between tasks as a parameter, and a test with other values. "
-        f"Then `{LIBRARY_CMD} check <name>` until it says OK, and shorten the lesson "
-        "to the name of the script.",
-        "You set up a project in a language or toolchain (layout, tests, linter, "
-        "pipeline) for which the library has no starter? Save one now, the first time "
-        "already: `script-library`, Save a starter.",
-        "Otherwise: could such a task come back with other files, names or numbers? "
-        "Then save its steps, also when they were easy. The same for a trap in a tool "
-        f"and for a preference that the user stated: {LESSON}. Is there a lesson about it? "
-        "Correct that one with `update_memory(id, title, content, global_=True)`.",
-        "A script of the library was wrong or lacked something? Correct it, add the "
-        "case to its test and check it again.",
-        "Nothing of this? Save nothing; that is normal for a bug or a feature, whose "
-        "own test keeps what was wrong. Never "
-        "save secrets, names of people or projects, or paths of this computer.",
-    ]
+    return (
+        f"Keep what others will need{when}; for most bugs and features that is nothing. "
+        "For this project: a trap, a command or a setting as one line below Lessons in "
+        "ENVIRONMENT.md. For all projects: could such a task come back with other "
+        "files, names or numbers, or did you find a trap in a tool or a preference of "
+        f"the user? A lesson: {LESSON}. Steps that a lesson has already, or a new kind "
+        "of project that you set up? A tested script or starter (`script-library` "
+        'skill). Search first (`rlm.harness.search("<steps, tools>", "memory", limit=5, '
+        "global_=True)`) and correct what is there. No secrets, names of people or "
+        "projects, or paths of this computer."
+    )
 
 
-def learn(task: Task) -> Step | None:
-    """Once per task, when the work is proven, and again for an unchecked script."""
-    times = task.state.get("learned", 0)
+def keep(task: Task) -> list[str]:
+    """Once per task, before its work is recorded for the review."""
+    line = keep_line(", before the review")
+    shown_now = task.reread and line in task.state.get("step", [])
+    if task.state.get("learned") and not shown_now:
+        return []
+    task.state["learned"] = 1
+    return [*_left_behind(task), line]
+
+
+def check_scripts(task: Task) -> Step | None:
+    """A saved script that was not checked. Asks twice, because it blocks nothing."""
     names = _unchecked(task)
-    if times and (not names or times >= REPEATED):
+    times = task.state.get("asked", 0) + (not task.shown("check-script"))
+    if not names or times >= REPEATED:
         return None
-    task.state["learned"] = times + 1
-    if times:
-        return Step(
-            "check-script",
-            "check the scripts that this task saved",
-            [f"`{LIBRARY_CMD} check {name}`" for name in names],
-            ["Did this task not write or change one of them? Leave that one alone."],
-        )
-    do = [*_left_behind(task), FOR_THE_PROJECT, *learn_lines()]
-    return Step("learn", "keep what later tasks can use", do)
+    task.state["asked"] = times
+    return Step(
+        "check-script",
+        "check the scripts that this task saved",
+        [f"`{LIBRARY_CMD} check {name}`" for name in names],
+        ["Did this task not write or change one of them? Leave that one alone."],
+    )
 
 
 def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
@@ -521,6 +613,13 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
         "ENVIRONMENT.md and the documentation sources with the rules you applied, for "
         "a Git source also the folder and commit that you read, not to be fetched again",
     ]
+    if task.before and task.until == "finish":  # a commit has only what is staged
+        subject.insert(
+            1,
+            f"that {task.before} had uncommitted changes before this task. The approval "
+            "covers them too, so they are checked as well, but a problem that was there "
+            'before the task is a follow-up that begins with "before the task:"',
+        )
     if task.name:
         subject.insert(1, f"the contract {task.path}")
         if scripts := _changed_scripts(task):
@@ -625,13 +724,18 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
             "what only concerns this project goes into the final answer."
         ]
     else:
-        do = learn_lines()
-    if names := _unchecked(task) if task.name else []:
-        do.append(f"Say that these scripts are not checked: {', '.join(names)}.")
-    answer = "Write the final answer: what changed and the decisions that you made"
+        do = [keep_line()]
+    do.append(
+        "Did you set a goal? Complete it now, before the answer: `await "
+        "goal.complete()`. An unattended run shows only your last message."
+    )
+    names = _unchecked(task) if task.name else []
+    answer = "Then write the final answer: what changed and the decisions that you made"
     if task.name:
         answer += f", with the output of `{CONTRACT_CMD} report {task.slug}`"
     do.append(f"{answer}.")
+    if names:
+        do.append(f"Say that these scripts are not checked: {', '.join(names)}.")
     if _outdated(task):
         do.append(
             "Files changed after some checks ran: say which checks the report names "
@@ -651,8 +755,18 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
             f"Say that the project lacks: {', '.join(data['missing_checks'])}. Do not "
             "ask about it now."
         )
-    do.append("If you set a goal: `await goal.complete()`")
     return Step("done", title, do)
+
+
+def _uncommitted(task: Task, title: str, data: dict[str, Any]) -> Step:
+    step = final(title, data, task)
+    which = f"--contract {task.slug}" if task.name else "--no-contract"
+    step.do.insert(
+        0,
+        "Did the user ask for a commit or a push? Then it is not done: run "
+        f"`{NEXT_CMD} {which} --until commit` (or push).",
+    )
+    return step
 
 
 def finish_step(task: Task) -> Step:
@@ -666,29 +780,24 @@ def finish_step(task: Task) -> Step:
         return stop([NOTHING], "do the work")
     if task.name is None and code:
         return needs_contract(task, files)
+    if task.name is None:
+        title = "the documentation is changed and stays uncommitted"
+        return _uncommitted(task, title, {})
     record = _record(root)
     see = "`git diff HEAD` and the new files"
     if record and record["index_tree"] == tree:
         step = _verdict(task, tree, record, code, see)
         if step:
             return step
-        reason = None if task.name else NO_CONTRACT
-        result = GUARD["cmd_finish"](root, LABEL, task.name, reason)
+        result = GUARD["cmd_finish"](root, LABEL, task.name, None)
         if result.data["ok"]:
             title = "the work is finished and stays uncommitted"
-            step = final(title, result.data, task)
-            which = f"--contract {task.slug}" if task.name else "--no-contract"
-            step.do.insert(
-                0,
-                "Did the user ask for a commit or a push? Then it is not done: run "
-                f"`{NEXT_CMD} {which} --until commit` (or push).",
-            )
-            return step
+            return _uncommitted(task, title, result.data)
         return stop(result.data["errors"])
     return Step(
         "record",
         "record the finished files for the review" if code else "record the files",
-        [f"`{GUARD_CMD} record {LABEL} --worktree`"],
+        [*keep(task), f"`{GUARD_CMD} record {LABEL} --worktree`"],
         ["Delete files that only a check generated first."],
     )
 
@@ -706,6 +815,7 @@ def commit_step(task: Task) -> Step:
     unstaged = _unstaged(root)
     merged = GUARD["merged_code"](root)
     code = any(map(GUARD["is_code"], [*staged, *merged]))
+    judged = code and not GUARD["clean_merge"](root)
     if task.name is None and (code or not staged and not unstaged):
         if code:
             return needs_contract(task, [*staged, *merged])
@@ -722,29 +832,41 @@ def commit_step(task: Task) -> Step:
             notes += [f"Still missing: {gap}." for gap in report["gaps"]]
             ready = ready and not report["gaps"]
     if ready and record is not None:
-        step = _verdict(task, tree, record, code, "`git diff --cached`")
+        step = _verdict(task, tree, record, judged, "`git diff --cached`")
         newer = sorted(set(staged) & set(unstaged))
         if step is None:
             return _commit(task, record, tree, unstaged)
         if step.id != "fix" or not newer:
             return step
     contracts = [task.path] if task.name else []
-    # What `prune` deleted belongs to the commit.
+    old = CONTRACT["cmd_prune"](task.repo, True).data["removed"]
+    # What `prune` deleted, or deletes now, belongs to the commit.
     contracts += [
         path
         for path in unstaged
         if path.startswith(CONTRACT["_rel"]("")) and not (root / path).exists()
     ]
-    files = " ".join(["<files of this task>", *(f":/{path}" for path in contracts)])
-    return Step(
-        "stage",
-        "stage the change and record it" + (" for the review" if code else ""),
-        [
-            f"Stage only what belongs to this task: `git add -- {files}`",
-            f"`{GUARD_CMD} record {LABEL}`",
-        ],
-        notes,
+    files = [f":/{path}" for path in dict.fromkeys([*contracts, *old])]
+    do = keep(task) if task.name else []
+    if old:
+        do.append(f"Remove {len(old)} finished contracts: `{CONTRACT_CMD} prune`")
+    do.append(
+        "Stage only what belongs to this task: `git add -- "
+        f"{' '.join(['<files of this task>', *files])}`"
     )
+    if task.before:
+        notes.append(
+            f"Had uncommitted changes before this task: {task.before}. Leave those out "
+            "unless they belong to it; tell the user when a file has changes of both."
+        )
+    if hook := _pre_commit(root):
+        do.append(
+            f"The commit runs {hook}. Run it now: `git hook run pre-commit`. Did it "
+            "change files? Stage them and run it again, until nothing changes."
+        )
+    do.append(f"`{GUARD_CMD} record {LABEL}`")
+    title = "stage the change and record it" + (" for the review" if judged else "")
+    return Step("stage", title, do, notes)
 
 
 def _commit(task: Task, record: dict[str, Any], tree: str, unstaged: list[str]) -> Step:
@@ -764,11 +886,19 @@ def _commit(task: Task, record: dict[str, Any], tree: str, unstaged: list[str]) 
     do = []
     hooks = GUARD["enabled_commit_hooks"](root)
     if hooks:
+        found = "<what you found>"
+        ran = ""
+        if _pre_commit(root):
+            found = "ran pre-commit on the staged files: no change"
+            ran = (
+                " Did `git hook run pre-commit` change nothing any more? Then the text "
+                "below is right; otherwise write what you found."
+            )
         do.append(
             f"Read these hooks: {', '.join(hooks)}. They must not change the staged "
-            "files."
+            f"files.{ran}"
         )
-        options += ' --hooks-checked "<what you found>"'
+        options += f' --hooks-checked "{found}"'
     do.append(
         f"Check, commit and check again: `{GUARD_CMD} verify {labels} {options} && "
         f'git commit -m "<message>" && {GUARD_CMD} check-commit {labels}`'
@@ -841,12 +971,13 @@ def merge(task: Task, branch: str, newer: list[str], first: list[str]) -> Step:
         task.merge_slug = f"merge-{tip}"
         do.append(
             "They have code, so the merge needs a contract, which you prove with the "
-            f"project's checks: `{CONTRACT_CMD} new {task.merge_slug} --title "
-            f'"Merge {branch}" {criterion}`'
+            f"project's checks: `{CONTRACT_CMD} new {task.merge_slug} --until "
+            f'{task.until} --title "Merge {branch}" {criterion}`'
         )
     do.append(
-        "The next steps stage, review and commit the merge. The reviewer looks only at "
-        "what was resolved and at what the two sides change in each other."
+        "The next steps stage and commit the merge. It needs a review only when you "
+        "resolved a conflict or changed more: then the reviewer looks at that, and at "
+        "what the two sides change in each other."
     )
     return Step("merge", "take in what others pushed", do)
 
@@ -878,15 +1009,22 @@ def committed_step(task: Task, commit: str) -> Step:
             return step
         first.append("Say in the final answer that it was reviewed after the commit.")
     staged = [path for _, path in GUARD["staged_changes"](root, head)]
-    left = sorted({*staged, *_unstaged(root)})
+    # The plan and what was changed before the task were named when it was staged.
+    known = {task.state.get("plan"), *task.state.get("before", [])}
+    left = sorted({*staged, *_unstaged(root)} - known)
     merging = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
     if left and not merging:  # an open merge has the files of others in the index
-        again = (
-            f"`{CONTRACT_CMD} run {task.slug} --again`" if task.name else "`git add` it"
-        )
+        again = "`git add` it and take the next step again"
+        if task.name and any(map(GUARD["is_code"], left)):
+            again = f"{_reopen(task)}, then follow the next step that it prints"
+        elif task.name:
+            again = (
+                "`git add` it, which needs no contract, and run "
+                f"`{NEXT_CMD} --no-contract --until {task.until}`"
+            )
         first.append(
             f"Not committed: {_files(left)}. Did this task change any of it? Then the "
-            f"task is not finished: {again} and take the next step again."
+            f"task is not finished: {again}."
         )
     if task.until == "commit" or pushed:
         title = f"commit {commit[:12]} is {'pushed' if pushed else 'made'}"
@@ -909,7 +1047,11 @@ def committed_step(task: Task, commit: str) -> Step:
             "belongs to others, ask before the push: add them first and push them too, push without them this time, or "
             "never ask again in this repository (ENGINEERING.md, Basic checks)."
         )
-    do.append("Run the checks that the project requires after a commit or for a push.")
+    do.append(
+        "The checks of this task ran on these files: do not repeat them, and a hook for "
+        "the push runs by itself. Does the project require other checks before a push? "
+        "Run those."
+    )
     if checked.get("before_push"):
         scan = checked["before_push"].replace("<remote>", remote)
         do.append(
@@ -944,6 +1086,32 @@ def _state_file(task: Task) -> Path | None:
     return GUARD["_git_path"](task.root, f"{STATE_DIR}/{task.name}")
 
 
+def remember_last(task: Task, step: Step) -> None:
+    """Which task commit_guard.py should ask about after its next command."""
+    if not task.repo.is_git or step.id in ("choose", "start") or task.merge_slug:
+        return
+    last = {"contract": task.name, "until": task.until, "docs": OPTIONS["docs"]}
+    with suppress(OSError):
+        path = GUARD["_git_path"](task.root, LAST_TASK)
+        if step.id == "done":  # what comes now belongs to another task
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(last) + "\n", encoding="utf-8")
+
+
+def last_task(root: Path) -> dict[str, Any]:
+    path = GUARD["_git_path"](root, LAST_TASK)
+    try:
+        last = json.loads(path.read_text(encoding="utf-8"))
+        known = last["until"] in ENDINGS and isinstance(last["contract"], str | None)
+    except (OSError, ValueError, TypeError, KeyError):
+        known = False
+    if not known:
+        raise GUARD["GuardError"]("no task to go on with: name it with --contract")
+    return last
+
+
 def load_state(task: Task) -> dict[str, Any]:
     path = _state_file(task)
     with suppress(OSError, ValueError):
@@ -956,7 +1124,9 @@ def load_state(task: Task) -> dict[str, Any]:
 def remember(task: Task, state: dict[str, Any], step: Step) -> None:
     """Keep the ending, and say so when the same step keeps coming back."""
     said = [step.id, step.title, *step.do]
-    times = state.get("times", 0) + 1 if state.get("step") == said else 1
+    times = 1
+    if state.get("step") == said:
+        times = state.get("times", 0) + (not task.reread)
     if times >= REPEATED and step.id not in ("done", "review"):
         step.notes.append(
             f"This same step came {times} times. Do not just repeat it: find out why "
@@ -968,9 +1138,10 @@ def remember(task: Task, state: dict[str, Any], step: Step) -> None:
         return
     with suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        new = {"until": task.until, "step": said, "times": times}
-        for key in ("repeated", "learned"):
-            new[key] = state.get(key, 0)
+        new = {"until": task.until, "step": said, "times": times, "after": task.after}
+        new |= {key: state[key] for key in KEPT if key in state}
+        if not OPTIONS["docs"]:
+            new["docs"] = False
         path.write_text(json.dumps(new) + "\n", encoding="utf-8")
 
 
@@ -1007,6 +1178,19 @@ def _last_step(repo: Any, name: str) -> str:
     return load_state(Task(repo, "", name)).get("step", [""])[0]
 
 
+def _newer_documents(root: Path, paths: list[str]) -> bool:
+    """Whether documentation changed after the last commit, so that this commit was
+    the one of an earlier task. Older changes of the user do not count."""
+    committed = int(_git(root, "log", "-1", "--format=%ct") or 0)
+    for path in paths:
+        full = root / path
+        with suppress(OSError):
+            changed = (full if full.exists() else full.parent).stat().st_mtime
+            if not GUARD["is_code"](path) and changed >= committed:
+                return True
+    return False
+
+
 def work_step(task: Task, changed: list[str]) -> Step:
     root = task.root
     if task.repo.is_git:
@@ -1026,7 +1210,9 @@ def work_step(task: Task, changed: list[str]) -> Step:
                 step.notes.append("Further work needs its own contract.")
                 return step
             return committed_step(task, commit)
-        step = contract_step(task) or (learn(task) if task.repo.is_git else None)
+        step = contract_step(task) or (
+            check_scripts(task) if task.repo.is_git else None
+        )
         if step:
             return step
         if not task.repo.is_git:
@@ -1044,19 +1230,26 @@ def work_step(task: Task, changed: list[str]) -> Step:
         clean = not GUARD["staged_changes"](root, head)
         tree = _git(root, "rev-parse", "HEAD^{tree}")
         if clean and record and "parent" in record and record["index_tree"] == tree:
-            return committed_step(task, head)
+            if not _newer_documents(root, _unstaged(root)):
+                return committed_step(task, head)
     return finish_step(task) if task.until == "finish" else commit_step(task)
 
 
 def next_step(
-    where: Path, ref: str | None, until: str | None, no_contract: bool
+    where: Path,
+    ref: str | None,
+    until: str | None,
+    no_contract: bool,
+    after: bool = False,
 ) -> tuple[Task, Step]:
     repo = CONTRACT["find_repo"](where)
-    task = Task(repo, until or "finish")
+    task = Task(repo, until or "finish", after=after)
     if no_contract:
         if not repo.is_git:
             return task, final("without Git there is nothing to check here", {}, task)
-        return task, work_step(task, [])
+        step = work_step(task, [])
+        remember_last(task, step)
+        return task, step
     changed = _contract_changes(repo)
     names = CONTRACT["worktree_names"](repo)
     if ref is None:
@@ -1084,17 +1277,19 @@ def next_step(
     if ref is None and until not in (None, kept):  # perhaps meant for another task
         return Task(repo, until or kept), choose([task.name], "Unfinished")
     task.until = until or kept
+    if task.state.get("docs") is False:  # the user forbade it when the task began
+        OPTIONS["docs"] = False
     task.report = CONTRACT["cmd_report"](repo, task.name, False).data
     step = work_step(task, changed)
     if ref is None:
-        after = work_step(task, changed) if step.id == "learn" else step
-        if after.id == "done":  # perhaps of an earlier task
+        if step.id == "done":  # perhaps of an earlier task
             return Task(repo, until or "finish"), choose([task.name], "Finished")
         step.notes.append(
             f"This is contract {task.slug}: {task.report['title']}. Another task? Use "
             "--contract with its slug or, for a new task, with a new one."
         )
     remember(task, task.state, step)
+    remember_last(task, step)
     return task, step
 
 
@@ -1156,9 +1351,12 @@ def render(task: Task, step: Step) -> str:
             )
         lines.append(ending)
     again = _again(task, step)
-    if again:
-        when = "After the answer, whatever it was," if step.id == "arrive" else "Then"
-        lines.append(f"{when} run: {again}")
+    if again and step.id == "arrive":
+        lines.append(f"After the answer, whatever it was, run: {again}")
+    elif again and step.id in LEADS_ON:
+        lines.append(f"The last command prints the next step. If not, run: {again}")
+    elif again:
+        lines.append(f"Then run: {again}")
     return "\n".join(lines)
 
 
@@ -1180,6 +1378,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Say what this computer lacks for the project and the user was not asked "
         "about; `asked` remembers in this clone that the user was asked",
     )
+    which.add_argument(  # for commit_guard.py: the task of the last step
+        "--continue", dest="last", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(  # for contract.py: it has just changed something
+        "--after", action="store_true", help=argparse.SUPPRESS
+    )
     parser.add_argument(
         "--no-docs-sources",
         action="store_true",
@@ -1200,7 +1404,14 @@ def main(argv: list[str] | None = None) -> int:
             task = Task(CONTRACT["find_repo"](where), "finish")
             step = arrive(task.root, args.arrive == "asked")
         else:
-            task, step = next_step(where, args.contract, args.until, args.no_contract)
+            if args.last:
+                last = last_task(where)
+                args.contract, args.until = last["contract"], last["until"]
+                args.no_contract, args.after = args.contract is None, True
+                OPTIONS["docs"] = last.get("docs") is not False
+            task, step = next_step(
+                where, args.contract, args.until, args.no_contract, args.after
+            )
     except Problem as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

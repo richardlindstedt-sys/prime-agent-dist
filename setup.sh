@@ -358,17 +358,20 @@ try:
     retired = preview.get("retired", [])
     removed = sum(row["status"] == "remove" for row in retired)
     kept = [row.get("path") or row["id"] for row in retired if row["status"] != "remove"]
+    own_rules = preview.get("own_rules")
 except (ValueError, UnicodeError, LookupError, TypeError):
     sys.exit()
 print(", ".join(f"{count} {one if count == 1 else many}" for count, one, many in counts if count) or "up to date")
 print(removed or "")
 print(", ".join(kept))
+print(own_rules or "")
 ' <"$work/out")
-{ read -r summary; read -r removed; read -r kept; } <<<"$summary"
+{ read -r summary; read -r removed; read -r kept; read -r own_rules; } <<<"$summary"
 ok "Checked changes${summary:+: $summary}"
 spin 'Installing' "$python" -I -B "$root/installer.py" install --home "$HOME" ||
     step_failed $? 'Installation failed; files may be partly changed'
 ok "Installed${summary:+: $summary}"
+[[ -z $own_rules ]] || ok "Moved your own AGENTS.md to $own_rules; Prime Agent reads it there too"
 [[ -z $removed ]] || ok "Removed $removed unchanged leftovers of older versions"
 [[ -z $kept ]] || warn "Kept from an older version because it was changed: $kept"
 # Prime Agent works without Serena, so a failure here does not stop setup.

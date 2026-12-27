@@ -27,7 +27,7 @@ I typed `/takeover $ARGUMENTS`, or said yes when you offered it. This project ex
 | Commands, skills and repeated steps for agents | `.prime/agent/skills/<name>/`, as the `script-library` skill describes for one project |
 | MCP servers in `.mcp.json` and similar files | The table in `ENVIRONMENT.md`, with names of variables only. A secret in such a file has leaked: tell me to revoke it, without its value |
 | External documentation that the project names | `.prime/agent/docs-source.json` (`project-docs` skill), when I said yes to it. Without network, save it unchecked and say so |
-| Tests, linter, type checker, security scans, hook, CI | What works stays. Add what I said yes to, as the `delivery-pipeline` skill describes, with one command for all checks. Never two tools for the same thing |
+| Tests, linter, type checker, security scans, hook, CI | What works stays. Add what I said yes to, as the `delivery-pipeline` skill describes, with one command for all checks. A hook that checks all packages for vulnerabilities before each push is replaced by one that only looks for secrets, when the CI does the full check. Never two tools for the same thing |
 
 `AGENTS.md` hides a `CLAUDE.md` in the same folder from Prime Agent, so never leave a rule only there.
 

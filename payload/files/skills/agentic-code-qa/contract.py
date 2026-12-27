@@ -6,11 +6,13 @@ Stdlib only. A contract is a JSON file committed with the work under
 check of "done": it passes only when every criterion is passed or n/a and every
 part of the request has a criterion. `new` also adds a criterion for each
 documentation source that the project-docs skill finds, one for the checks that
-repo_scan.py finds and one for a missing ENVIRONMENT.md. `run` executes a check and stores its result; what it
-needs to repeat the check stays in the Git directory and is never committed.
+repo_scan.py finds and one for a missing ENVIRONMENT.md. `run` executes a check and
+stores its result; what it needs to repeat the check stays in the Git directory and is
+never committed. After a change, next_step.py adds the next step of the task to the
+output.
 
-The only subprocesses are `git` and, for `run`, the given command. Nothing else
-here uses the network.
+The only subprocesses are `git`, next_step.py beside this file and, for `run`, the
+given command. Nothing else here uses the network.
 """
 
 from __future__ import annotations
@@ -103,7 +105,8 @@ DOCS_CONFIG_CRITERION = (
 )
 SCAN_SCRIPT = Path(__file__).resolve().parent / "repo_scan.py"
 GATE_CRITERION = (
-    "the project's own checks pass (found: {}; run those that the project requires)"
+    "the project's own checks pass (found: {}; run those that the project requires; "
+    "leave out and name tests that failed before)"
 )
 ENVIRONMENT_FILE = "ENVIRONMENT.md"
 DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc"}
@@ -126,7 +129,10 @@ AUTOMATIC_TEXTS = (
     GATE_CRITERION.partition("{")[0],
     ENVIRONMENT_CRITERION,
 )
-# A model rarely asks for the next step by itself, so every result points to it.
+# A model rarely asks for the next step by itself, so every result ends with it, or
+# at least with this pointer.
+NEXT_SCRIPT = Path(__file__).resolve().parent / "next_step.py"
+ENDINGS = ("finish", "commit", "push")
 NEXT_STEP = (
     "For the next step, run: python3 ~/.prime/agent/skills/agentic-code-qa/"
     "next_step.py --contract {}"
@@ -912,7 +918,10 @@ def cmd_new(
             f"warning: {repo.root} is not a Git repository; the contract cannot "
             "be committed with the work"
         )
-    elif _git(repo.root, "check-ignore", "-q", "--", _rel(name)).returncode == 0:
+    if (
+        repo.is_git
+        and _git(repo.root, "check-ignore", "-q", "--", _rel(name)).returncode == 0
+    ):
         warnings.append(
             f"warning: {_rel(name)} is ignored by Git; contracts are committed "
             "with the work, so fix the ignore rule"
@@ -924,6 +933,23 @@ def cmd_new(
         "\n".join(text),
         warnings,
     )
+
+
+def _begin(repo: Repo, name: str, args: argparse.Namespace) -> None:
+    """Tell next_step.py how the task ends and what was changed before it."""
+    with suppress(ContractError, OSError):  # only helps to tell whose change it is
+        changes = read_changes(repo)
+        before, plan = {*changes.staged, *changes.unstaged}, ""
+        if args.source not in (None, "-"):  # the plan was written for this task
+            source = Path(args.source).resolve()
+            plan = next((p for p in before if repo.root / p == source), "")
+            before.discard(plan)
+        if _rev_exists(repo, "MERGE_HEAD"):  # these belong to the merge
+            before = set()
+        docs = not args.no_docs_sources
+        state = {"until": args.until, "docs": docs, "before": sorted(before)}
+        state["plan"] = plan
+        _write_text(_runs_path(repo, name, NEXT_DIR), json.dumps(state) + "\n")
 
 
 def _load_worktree(repo: Repo, ref: str) -> tuple[str, dict[str, Any]]:
@@ -963,22 +989,23 @@ def cmd_add(
 
 
 def cmd_set(
-    repo: Repo, ref: str, criterion_id: str, status: str, evidence: str | None
+    repo: Repo, ref: str, ids: list[str], status: str, evidence: str | None
 ) -> Result:
     with locked(repo):
         name, contract = _load_worktree(repo, ref)
-        matches = _criteria_with(contract, name, [criterion_id])
+        matches = _criteria_with(contract, name, ids)
         if status != "pending" and (evidence is None or not evidence.strip()):
             raise ContractError(f"status {status!r} requires --evidence")
-        matches[0]["status"] = status
-        matches[0]["evidence"] = (
-            validate_text(evidence, "evidence") if evidence and evidence.strip() else ""
-        )
+        given = evidence if evidence and evidence.strip() else None
+        for criterion in matches:
+            criterion["status"] = status
+            criterion["evidence"] = validate_text(given, "evidence") if given else ""
         write_contract(repo.contracts_dir / name, contract)
     return Result(
         0,
         {"ok": True, "path": _rel(name), "contract": contract},
-        f"Updated {_rel(name)}: {criterion_id} is {status}",
+        f"Updated {_rel(name)}: {', '.join(ids)} {'is' if len(ids) == 1 else 'are'} "
+        f"{status}",
     )
 
 
@@ -1302,14 +1329,24 @@ def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Re
 
 
 def cmd_run(repo: Repo, ref: str, ids: list[str], argv: list[str], at: Path) -> Result:
-    """Run a check in the folder `at` and set the criteria that it proves."""
+    """Run a check in the folder `at` and set the criteria that it proves.
+
+    The same command gives the same result for each criterion that it proved before,
+    so it counts for them too.
+    """
     name, contract = _load_worktree(repo, ref)
     _criteria_with(contract, name, ids)
     try:
         folder = at.resolve().relative_to(repo.root).as_posix()
     except ValueError:
         raise ContractError(f"{at} is outside the repository") from None
-    return _run_jobs(repo, name, [Job(ids, argv, folder)], [])
+    same = [
+        criterion_id
+        for criterion_id, run in _recorded(contract, load_runs(repo, name)).items()
+        if (run["argv"], run["folder"]) == (argv, folder)
+    ]
+    job = Job(list(dict.fromkeys([*ids, *same])), argv, folder)
+    return _run_jobs(repo, name, [job], [])
 
 
 def cmd_run_again(repo: Repo, ref: str) -> Result:
@@ -1649,6 +1686,13 @@ def _upstream(repo: Repo, branch: str) -> str | None:
     return proc.stdout.strip() or None
 
 
+def _on_a_remote(repo: Repo, rel: str) -> bool:
+    """Whether a remote branch has the last commit of a file, as on a new branch."""
+    last = _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout
+    options = ("--count=1", "--contains", last.strip(), "refs/remotes")
+    return bool(last and _git(repo.root, "for-each-ref", *options).stdout.strip())
+
+
 def cmd_prune(repo: Repo, dry_run: bool) -> Result:
     """Delete finished contracts whose final commit is committed and pushed."""
     if not repo.is_git:
@@ -1688,7 +1732,8 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
         elif branch is None:
             reason = "HEAD is detached, so the push cannot be confirmed"
         elif upstream is None:
-            reason = "the branch has no upstream, so the push cannot be confirmed"
+            if not _on_a_remote(repo, rel):
+                reason = "the branch has no upstream, and no remote branch has it"
         elif remote is None:
             reason = f"upstream {upstream} is not available locally"
         elif remote.get(rel) != head[rel]:
@@ -1757,6 +1802,13 @@ def _parser() -> argparse.ArgumentParser:
     new.add_argument("--criterion", action="append")
     new.add_argument("--issue", help="owner/repo#n or https URL of the issue")
     new.add_argument(
+        "--until",
+        choices=ENDINGS,
+        default=ENDINGS[0],
+        help="How the task ends, for next_step.py; commit and push only when the user "
+        "asked for it",
+    )
+    new.add_argument(
         "--no-docs-sources",
         action="store_true",
         help="Do not read the documentation source configuration",
@@ -1768,7 +1820,7 @@ def _parser() -> argparse.ArgumentParser:
     what.add_argument("--criterion", action="append")
     set_ = sub.add_parser("set", parents=[common], help="Set a criterion status")
     set_.add_argument("contract", help="Slug, unique suffix, or file name")
-    set_.add_argument("criterion_id")
+    set_.add_argument("criterion_ids", metavar="c1[,c2]")
     set_.add_argument("status", choices=STATUSES)
     set_.add_argument("--evidence", help=f"Short evidence (max {TEXT_MAX} chars)")
     check = sub.add_parser(
@@ -1851,31 +1903,55 @@ def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
     )
 
 
+def _split_ids(value: str) -> list[str]:
+    return list(dict.fromkeys(i.strip() for i in value.split(",")))
+
+
 def run(args: argparse.Namespace, command: list[str]) -> Result:
     start = Path(getattr(args, "repo", None) or Path.cwd())
     repo = find_repo(start)
     if args.command == "new":
-        return _new(repo, args, start)
+        result = _new(repo, args, start)
+        if repo.is_git:
+            _begin(repo, Path(result.data["path"]).name, args)
+        return result
     if args.command == "add":
         plan = None
         if args.source is not None:
             plan = read_plan(args.source, {"criteria", *PLAN_LISTS})
         return cmd_add(repo, args.contract, args.criterion or [], plan)
     if args.command == "set":
-        return cmd_set(
-            repo, args.contract, args.criterion_id, args.status, args.evidence
-        )
+        ids = _split_ids(args.criterion_ids)
+        return cmd_set(repo, args.contract, ids, args.status, args.evidence)
     if args.command == "run":
         if args.again:
             return cmd_run_again(repo, args.contract)
-        ids = [i.strip() for i in args.criterion_ids.split(",")]
-        return cmd_run(repo, args.contract, list(dict.fromkeys(ids)), command, start)
+        ids = _split_ids(args.criterion_ids)
+        return cmd_run(repo, args.contract, ids, command, start)
     if args.command == "report":
         return cmd_report(repo, args.contract, args.staged)
     if args.command == "list":
         return cmd_list(repo)
     with locked(repo):
         return cmd_prune(repo, args.dry_run)
+
+
+def next_step(root: Path, name: str) -> str:
+    """What next_step.py says about this contract, else how to ask it."""
+    pointer = NEXT_STEP.format(_slug_of(name))
+    options = ("--repo", str(root), "--contract", Path(name).stem, "--after")
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
+            [sys.executable, "-I", "-B", str(NEXT_SCRIPT), *options],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return pointer
+    said = done.stdout.strip()
+    return f"\n{said}" if said and done.returncode == 0 else pointer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1900,7 +1976,8 @@ def main(argv: list[str] | None = None) -> int:
         for warning in result.warnings:
             print(warning, file=sys.stderr)
         if args.command in ("new", "add", "set", "run"):
-            print(NEXT_STEP.format(_slug_of(Path(result.data["path"]).name)))
+            root = find_repo(getattr(args, "repo", None)).root
+            print(next_step(root, Path(result.data["path"]).name))
     return result.code
 
 

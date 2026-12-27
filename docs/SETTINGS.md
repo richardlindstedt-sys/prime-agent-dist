@@ -42,7 +42,7 @@ that uses them.
 | Setting | Value | Effect |
 | --- | --- | --- |
 | `rlmMaxDepth` | `4` | Subagents can start their own subagents, four levels deep. |
-| `defaultSubagentEffort` | `high` | Encourage delegation. |
+| `defaultSubagentEffort` | `medium` | How hard subagents think, unless the agent chooses otherwise for one. |
 | `agentInbox.enabled`, `agentInbox.mode` | `true`, `auto` | Agents can message each other. |
 | `enableBuiltinSkills`, `enableSkillCommands` | `true` | Keep Prime Agent's own skills and skill commands. |
 | `factory.enabled` | `true` | Allow factories; none is installed or started. |
@@ -55,7 +55,7 @@ that uses them.
 
 | Setting | Value | Effect |
 | --- | --- | --- |
-| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. |
+| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Settings in a repository's `.serena/project.yml` that name programs to start are ignored. To allow them for your own projects, name their folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. |
 
 ## Privacy
 
