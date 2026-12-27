@@ -1,0 +1,1592 @@
+#!/usr/bin/env python3
+"""Tests for docs_sources.py."""
+
+from __future__ import annotations
+
+import http.server
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SKILL_DIR = Path(__file__).resolve().parent
+if str(SKILL_DIR) not in sys.path:
+    sys.path.insert(0, str(SKILL_DIR))
+
+import docs_sources  # noqa: E402
+
+SCRIPT = SKILL_DIR / "docs_sources.py"
+GITHUB = "https://github.com/team/docs"
+GITLAB = "https://gitlab.example.com/group/sub/docs"
+
+
+def configured(result):
+    """Return result with only the configured fields of each source."""
+    added = ("copy", "fetch_command", "label", "path", "problem", "scope")
+    sources = [
+        {key: value for key, value in source.items() if key not in added}
+        for source in result["sources"]
+    ]
+    return {**result, "sources": sources}
+
+
+class ConfigParseTests(unittest.TestCase):
+    def test_a_description_is_one_short_line(self):
+        source = {"type": "url", "location": "https://example.com/"}
+        text = "API rules;\n  read them before you change an endpoint."
+        (found,), _ = docs_sources.parse_config({**source, "description": text})
+        self.assertEqual(
+            found["description"], "API rules; read them before you change an endpoint."
+        )
+        (found,), _ = docs_sources.parse_config({**source, "description": "x" * 900})
+        self.assertEqual(len(found["description"]), docs_sources.MAX_DESCRIPTION)
+        with self.assertRaisesRegex(ValueError, "'description' must be a string"):
+            docs_sources.parse_config({**source, "description": ["x"]})
+
+    def test_legacy_git_full(self):
+        data = {
+            "type": "git",
+            "location": "https://example.com/docs.git",
+            "ref": "main",
+            "paths": ["docs", "api"],
+            "name": "Docs",
+            "auth_env": "DOCS_TOKEN",
+        }
+        sources, is_unset = docs_sources.parse_config(data)
+        self.assertFalse(is_unset)
+        self.assertEqual(sources, [data])
+        self.assertEqual(
+            set(sources[0]),
+            {"type", "location", "ref", "paths", "name", "auth_env"},
+        )
+
+    def test_legacy_minimal_omits_optional_fields(self):
+        sources, is_unset = docs_sources.parse_config(
+            {"type": "url", "location": "https://example.com/docs"}
+        )
+        self.assertFalse(is_unset)
+        self.assertEqual(
+            sources,
+            [{"type": "url", "location": "https://example.com/docs"}],
+        )
+        self.assertEqual(set(sources[0]), {"type", "location"})
+
+    def test_legacy_path(self):
+        sources, is_unset = docs_sources.parse_config(
+            {"type": "path", "location": "/srv/docs"}
+        )
+        self.assertFalse(is_unset)
+        self.assertEqual(sources, [{"type": "path", "location": "/srv/docs"}])
+
+    def test_legacy_unset(self):
+        sources, is_unset = docs_sources.parse_config({"type": "unset", "location": ""})
+        self.assertTrue(is_unset)
+        self.assertEqual(sources, [])
+
+    def test_multi_sources_normalized_and_duplicates(self):
+        data = {
+            "sources": [
+                {
+                    "type": "git",
+                    "location": "https://example.com/a.git",
+                    "ref": "main",
+                    "paths": ["docs"],
+                    "name": "A",
+                    "auth_env": "A_TOKEN",
+                },
+                {"type": "url", "location": "https://example.com/b"},
+                {"type": "url", "location": "https://example.com/b"},
+                {"type": "path", "location": "/srv/docs"},
+            ]
+        }
+        sources, is_unset = docs_sources.parse_config(data)
+        self.assertFalse(is_unset)
+        self.assertEqual(sources, data["sources"])
+        self.assertEqual(len(sources), 4)
+        self.assertEqual(set(sources[1]), {"type", "location"})
+
+    def test_valid_optional_fields(self):
+        cases = [
+            {"type": "git", "location": "https://x", "ref": "v1.2.3"},
+            {"type": "git", "location": "https://x", "paths": ["a", "b/c"]},
+            {"type": "url", "location": "https://x", "name": "Docs"},
+            {"type": "url", "location": "https://x", "auth_env": "DOCS_TOKEN"},
+            {"type": "url", "location": "https://x", "auth_env": "_a1"},
+        ]
+        for data in cases:
+            with self.subTest(data=data):
+                sources, is_unset = docs_sources.parse_config(data)
+                self.assertFalse(is_unset)
+                self.assertEqual(sources, [data])
+
+    def test_invalid_configs_raise(self):
+        cases = {
+            "not-object-list": [],
+            "not-object-str": "x",
+            "not-object-null": None,
+            "secret-legacy-key": {
+                "type": "url",
+                "location": "https://x",
+                "access_token": "x",
+            },
+            "missing-type": {"location": "https://x"},
+            "bad-type": {"type": "ftp", "location": "https://x"},
+            "non-string-type": {"type": 1, "location": "https://x"},
+            "missing-location": {"type": "url"},
+            "non-string-location": {"type": "url", "location": 5},
+            "empty-location-url": {"type": "url", "location": ""},
+            "whitespace-location-path": {"type": "path", "location": "   "},
+            "unset-with-location": {"type": "unset", "location": "/tmp/docs"},
+            "ref-empty": {"type": "git", "location": "https://x", "ref": ""},
+            "ref-whitespace": {"type": "git", "location": "https://x", "ref": "  "},
+            "ref-non-string": {"type": "git", "location": "https://x", "ref": 1},
+            "ref-on-url": {
+                "type": "url",
+                "location": "https://x",
+                "ref": "main",
+            },
+            "ref-on-path": {
+                "type": "path",
+                "location": "/x",
+                "ref": "main",
+            },
+            "ref-on-unset": {
+                "type": "unset",
+                "location": "",
+                "ref": "main",
+            },
+            "paths-not-list": {
+                "type": "git",
+                "location": "https://x",
+                "paths": "docs",
+            },
+            "paths-empty": {
+                "type": "git",
+                "location": "https://x",
+                "paths": [],
+            },
+            "paths-empty-item": {
+                "type": "git",
+                "location": "https://x",
+                "paths": ["docs", ""],
+            },
+            "paths-whitespace-item": {
+                "type": "git",
+                "location": "https://x",
+                "paths": ["  "],
+            },
+            "paths-non-string": {
+                "type": "git",
+                "location": "https://x",
+                "paths": [1],
+            },
+            "name-non-string": {
+                "type": "url",
+                "location": "https://x",
+                "name": 5,
+            },
+            "auth-env-empty": {
+                "type": "url",
+                "location": "https://x",
+                "auth_env": "",
+            },
+            "auth-env-leading-digit": {
+                "type": "url",
+                "location": "https://x",
+                "auth_env": "1TOKEN",
+            },
+            "auth-env-dash": {
+                "type": "url",
+                "location": "https://x",
+                "auth_env": "BAD-NAME",
+            },
+            "auth-env-space": {
+                "type": "url",
+                "location": "https://x",
+                "auth_env": "BAD NAME",
+            },
+            "auth-env-non-string": {
+                "type": "url",
+                "location": "https://x",
+                "auth_env": 5,
+            },
+            "sources-not-array": {"sources": {}},
+            "sources-item-not-object": {"sources": ["x"]},
+            "sources-item-secret-key": {
+                "sources": [{"type": "url", "location": "https://x", "api_key": 1}]
+            },
+            "sources-item-unset": {"sources": [{"type": "unset", "location": ""}]},
+            "sources-item-missing-type": {"sources": [{"location": "https://x"}]},
+            "sources-item-bad-type": {
+                "sources": [{"type": "ftp", "location": "https://x"}]
+            },
+            "sources-item-missing-location": {"sources": [{"type": "url"}]},
+            "sources-item-empty-location": {
+                "sources": [{"type": "url", "location": ""}]
+            },
+            "sources-item-ref-on-url": {
+                "sources": [{"type": "url", "location": "https://x", "ref": "main"}]
+            },
+            "sources-item-paths-empty": {
+                "sources": [{"type": "url", "location": "https://x", "paths": []}]
+            },
+            "sources-mixed-with-legacy": {
+                "sources": [{"type": "url", "location": "https://x"}],
+                "type": "url",
+                "location": "https://y",
+            },
+            "sources-mixed-with-extra": {
+                "sources": [{"type": "url", "location": "https://x"}],
+                "extra": True,
+            },
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    docs_sources.parse_config(data)
+
+
+class ResolverTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.repo = root / "repo"
+        self.home = root / "home"
+        self.repo.mkdir()
+        self.home.mkdir()
+
+    def _write(self, scope, data):
+        base = self.repo if scope == "repo" else self.home
+        path = base / ".prime" / "agent" / "docs-source.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def _repo_result(self, folder=None):
+        return docs_sources.resolve_sources(folder or self.repo, self.home)
+
+    def test_config_is_found_from_a_subfolder_up_to_the_git_root_only(self):
+        deep = self.repo / "src" / "deep"
+        deep.mkdir(parents=True)
+        self._write("repo", {"type": "path", "location": "docs"})
+        # Without a Git root, nothing shows where the project starts.
+        self.assertEqual(self._repo_result(deep)["scope"], "none")
+        (self.repo / ".git").mkdir()
+        (self.repo / "docs").mkdir()
+        result = self._repo_result(deep)
+        self.assertEqual(result["scope"], "repo")
+        self.assertEqual(result["sources"][0]["path"], str(self.repo / "docs"))
+        self.assertNotIn("problem", result["sources"][0])
+
+        nearer = self.repo / "src" / docs_sources.CONFIG
+        nearer.parent.mkdir(parents=True)
+        nearer.write_text('{"type": "url", "location": "https://near"}')
+        self.assertEqual(self._repo_result(deep)["config_path"], str(nearer))
+        nearer.write_text('{"type": "unset", "location": ""}')
+        self.assertEqual(
+            self._repo_result(deep)["config_path"], str(self.repo / docs_sources.CONFIG)
+        )
+        nearer.write_text("{}")
+        self.assertFalse(self._repo_result(deep)["ok"])
+
+    def test_config_above_the_git_root_is_not_used(self):
+        inner = self.repo / "vendor" / "other"
+        (inner / ".git").mkdir(parents=True)
+        self._write("repo", {"type": "url", "location": "https://outer"})
+        self.assertEqual(self._repo_result(inner)["scope"], "none")
+
+    def test_linked_worktree_uses_the_uncommitted_config_of_the_main_checkout(self):
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "HOME": str(self.home),
+        }
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        linked = self.repo.parent / "linked"
+        for args in (
+            ("init", "-q"),
+            ("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"),
+            ("worktree", "add", "-q", str(linked)),
+        ):
+            subprocess.run(
+                ["git", *identity, *args],
+                cwd=self.repo,
+                env=env,
+                capture_output=True,
+                check=True,
+            )
+        self._write("repo", {"type": "path", "location": "docs"})
+        (self.repo / "docs").mkdir()
+        result = self._repo_result(linked)
+        self.assertEqual(result["config_path"], str(self.repo / docs_sources.CONFIG))
+        self.assertEqual(result["sources"][0]["path"], str(self.repo / "docs"))
+
+    def test_home_repository_config_is_the_global_one(self):
+        (self.home / ".git").mkdir()
+        self._write("global", {"type": "url", "location": "https://global"})
+        self.assertEqual(self._repo_result(self.home)["scope"], "global")
+
+    def test_sources_get_labels_absolute_paths_and_known_problems(self):
+        (self.home / "guide").mkdir()
+        (self.repo / "docs").mkdir()
+        self._write(
+            "repo",
+            {
+                "sources": [
+                    {"type": "path", "location": "~/guide", "name": " Style  guide "},
+                    {"type": "path", "location": "docs", "paths": ["a.md"]},
+                    {"type": "path", "location": "../gone"},
+                    {
+                        "type": "url",
+                        "location": "https://docs.internal.example",
+                        "auth_env": "DOCS_TEST_TOKEN",
+                    },
+                ]
+            },
+        )
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DOCS_TEST_TOKEN", None)
+            sources = self._repo_result()["sources"]
+            os.environ["DOCS_TEST_TOKEN"] = "x"
+            self.assertNotIn("problem", self._repo_result()["sources"][3])
+        self.assertEqual(
+            [source["label"] for source in sources],
+            ["Style guide", "path source 2", "path source 3", "url source 4"],
+        )
+        self.assertEqual(
+            [source.get("path") for source in sources],
+            [
+                str(self.home / "guide"),
+                str(self.repo / "docs"),
+                str(self.repo.parent / "gone"),
+                None,
+            ],
+        )
+        self.assertEqual(
+            [source.get("problem") for source in sources],
+            [
+                None,
+                "not found in it: a.md",
+                "folder or file not found",
+                "environment variable DOCS_TEST_TOKEN is not set",
+            ],
+        )
+
+    def test_credentials_in_a_location_are_refused_without_repeating_them(self):
+        for location, refused in (
+            ("https://user:hunter2@example.com/docs.git", True),
+            (f"https://hunter2{'x' * 20}@example.com/docs.git", True),
+            ("https://glpat-hunter2@example.com/docs.git", True),
+            ("https://team@dev.azure.com/team/project/_git/docs", False),
+            ("ssh://git:hunter2@example.com/docs.git", True),
+            ("ssh://git@example.com/docs.git", False),
+            ("git@example.com:team/docs.git", False),
+        ):
+            with self.subTest(location=location):
+                self._write("repo", {"type": "git", "location": location})
+                result = self._repo_result()
+                self.assertEqual(result["ok"], not refused)
+                self.assertNotIn("hunter2", json.dumps(result))
+
+    def test_missing_files_returns_none(self):
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "scope": "none",
+                "config_path": None,
+                "sources": [],
+                "errors": [],
+            },
+        )
+        self.assertEqual(
+            docs_sources.resolve_sources(str(self.repo), str(self.home)),
+            result,
+        )
+
+    def test_global_legacy_config(self):
+        source = {"type": "url", "location": "https://docs.example.com"}
+        path = self._write("global", source)
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "scope": "global",
+                "config_path": str(path),
+                "sources": [source],
+                "errors": [],
+            },
+        )
+
+    def test_global_sources_stay_active_next_to_those_of_the_project(self):
+        shared = {"type": "url", "location": "https://global"}
+        repo_sources = [
+            {"type": "url", "location": "https://one"},
+            {"type": "path", "location": "/srv/docs"},
+        ]
+        # A source that is in both files appears once.
+        self._write("global", {"sources": [repo_sources[1], shared]})
+        repo_path = self._write("repo", {"sources": repo_sources})
+        found = docs_sources.resolve_sources(self.repo, self.home)
+        # Other folders of the same place are another source.
+        focus = {**repo_sources[1], "paths": ["api"]}
+        self._write("global", focus)
+        other = docs_sources.resolve_sources(self.repo, self.home)["sources"]
+        self.assertEqual(other[2].get("paths"), ["api"])
+        self.assertEqual(
+            [(x["label"], x.get("scope")) for x in found["sources"]],
+            [
+                ("url source 1", None),
+                ("path source 2", None),
+                ("url source 4", "global"),
+            ],
+        )
+        result = configured(found)
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "scope": "repo",
+                "config_path": str(repo_path),
+                "sources": [*repo_sources, shared],
+                "errors": [],
+            },
+        )
+
+    def test_a_project_without_its_last_source_uses_the_global_ones(self):
+        self._write("repo", {"sources": []})
+        result = docs_sources.resolve_sources(self.repo, self.home)
+        self.assertEqual((result["ok"], result["scope"]), (True, "none"))
+        shared = {"type": "url", "location": "https://global"}
+        self._write("global", shared)
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual((result["scope"], result["sources"]), ("global", [shared]))
+
+    def test_an_invalid_global_file_is_named_next_to_the_projects_sources(self):
+        self._write("global", "{not valid json")
+        repo_source = {"type": "url", "location": "https://repo"}
+        repo_path = self._write("repo", repo_source)
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "repo")
+        self.assertEqual(result["config_path"], str(repo_path))
+        self.assertEqual(result["sources"], [repo_source])
+        self.assertIn(str(self.home), result["errors"][0])
+
+    def test_repo_unset_falls_back_to_global(self):
+        self._write("repo", {"type": "unset", "location": ""})
+        global_source = {"type": "git", "location": "https://global.git"}
+        global_path = self._write("global", global_source)
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "scope": "global",
+                "config_path": str(global_path),
+                "sources": [global_source],
+                "errors": [],
+            },
+        )
+
+    def test_repo_unset_and_global_unset_returns_none(self):
+        self._write("repo", {"type": "unset", "location": ""})
+        self._write("global", {"type": "unset", "location": ""})
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "scope": "none",
+                "config_path": None,
+                "sources": [],
+                "errors": [],
+            },
+        )
+
+    def test_a_key_of_a_newer_setup_does_not_hide_the_source(self):
+        self._write(
+            "repo",
+            {"sources": [{"type": "url", "location": "https://x", "since": "v9"}]},
+        )
+        result = docs_sources.resolve_sources(self.repo, self.home)
+        self.assertTrue(result["ok"])
+        (source,) = result["sources"]
+        self.assertEqual(source["location"], "https://x")
+        self.assertIn("does not know and ignores: since", source["hint"])
+        self.assertNotIn("ignored", source)
+        source = {"type": "url", "location": "https://x", "authorization": "x"}
+        self._write("repo", {"sources": [source]})
+        result = docs_sources.resolve_sources(self.repo, self.home)
+        self.assertIn("unknown key(s): authorization", "".join(result["errors"]))
+
+    def test_repo_unset_and_global_missing_returns_none(self):
+        self._write("repo", {"type": "unset", "location": ""})
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["scope"], "none")
+        self.assertEqual(result["config_path"], None)
+        self.assertEqual(result["sources"], [])
+
+    def test_invalid_repo_schema_fails_closed_without_global_fallback(self):
+        self._write("global", {"type": "url", "location": "https://global"})
+        repo_path = self._write(
+            "repo", {"type": "url", "location": "https://repo", "name": 1}
+        )
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "repo")
+        self.assertEqual(result["config_path"], str(repo_path))
+        self.assertEqual(result["sources"], [])
+        self.assertTrue(result["errors"])
+
+    def test_invalid_repo_json_fails_closed_without_global_fallback(self):
+        self._write("global", {"type": "url", "location": "https://global"})
+        repo_path = self._write("repo", "{not json")
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "repo")
+        self.assertEqual(result["config_path"], str(repo_path))
+        self.assertEqual(result["sources"], [])
+        self.assertTrue(result["errors"])
+
+    def test_invalid_global_json_returns_error(self):
+        global_path = self._write("global", "{not json")
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "global")
+        self.assertEqual(result["config_path"], str(global_path))
+        self.assertEqual(result["sources"], [])
+        self.assertTrue(result["errors"])
+
+    def test_invalid_global_schema_returns_error(self):
+        global_path = self._write("global", {"sources": "x"})
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "global")
+        self.assertEqual(result["config_path"], str(global_path))
+        self.assertEqual(result["sources"], [])
+        self.assertTrue(result["errors"])
+
+    def test_repo_unset_then_invalid_global_fails(self):
+        self._write("repo", {"type": "unset", "location": ""})
+        global_path = self._write(
+            "global", {"type": "url", "location": "https://x", "name": 1}
+        )
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "global")
+        self.assertEqual(result["config_path"], str(global_path))
+        self.assertTrue(result["errors"])
+
+    def test_config_path_is_directory_is_error(self):
+        config_dir = self.repo / ".prime" / "agent" / "docs-source.json"
+        config_dir.mkdir(parents=True)
+        result = configured(docs_sources.resolve_sources(self.repo, self.home))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["scope"], "repo")
+        self.assertEqual(result["config_path"], str(config_dir))
+        self.assertTrue(result["errors"])
+
+    def test_default_home_uses_environment_home(self):
+        source = {"type": "url", "location": "https://home"}
+        path = self._write("global", source)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            result = docs_sources.resolve_sources(self.repo)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["scope"], "global")
+        self.assertEqual(result["config_path"], str(path))
+        self.assertEqual(configured(result)["sources"], [source])
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.repo = root / "repo"
+        self.home = root / "home"
+        self.repo.mkdir()
+        self.home.mkdir()
+
+    def _write(self, scope, data):
+        base = self.repo if scope == "repo" else self.home
+        path = base / ".prime" / "agent" / "docs-source.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def _run(self, *args, cwd=None, env=None):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=env,
+            check=False,
+        )
+
+    def test_cli_ok_with_json_flag(self):
+        sources = [
+            {"type": "url", "location": "https://one"},
+            {"type": "path", "location": "/srv/docs"},
+        ]
+        self._write("repo", {"sources": sources})
+        proc = self._run("--repo", str(self.repo), "--home", str(self.home), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        expected = docs_sources.resolve_sources(self.repo, self.home)
+        for source in expected["sources"]:
+            docs_sources.add_fetch_command(source, self.repo, self.home)
+        self.assertEqual(payload, expected)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["scope"], "repo")
+        self.assertEqual(configured(payload)["sources"], sources)
+
+    def test_cli_ok_without_json_flag_still_prints_json(self):
+        source = {"type": "url", "location": "https://global"}
+        self._write("global", source)
+        proc = self._run("--repo", str(self.repo), "--home", str(self.home))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["scope"], "global")
+        self.assertEqual(configured(payload)["sources"], [source])
+
+    def test_cli_invalid_exit_1(self):
+        self._write("repo", {"type": "url", "location": "https://x", "name": 1})
+        proc = self._run("--repo", str(self.repo), "--home", str(self.home), "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["scope"], "repo")
+        self.assertTrue(payload["errors"])
+        expected = docs_sources.resolve_sources(self.repo, self.home)
+        for source in expected["sources"]:
+            docs_sources.add_fetch_command(source, self.repo, self.home)
+        self.assertEqual(payload, expected)
+
+    def test_cli_no_sources_exit_0(self):
+        proc = self._run("--repo", str(self.repo), "--home", str(self.home), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            payload,
+            {
+                "ok": True,
+                "scope": "none",
+                "config_path": None,
+                "sources": [],
+                "errors": [],
+            },
+        )
+
+    def test_cli_defaults_repo_cwd_and_home_env(self):
+        source = {"type": "path", "location": "/srv/docs"}
+        self._write("repo", source)
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        proc = self._run("--json", cwd=str(self.repo), env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["scope"], "repo")
+        self.assertEqual(configured(payload)["sources"], [source])
+
+    def test_main_function_prints_json_and_returns_code(self):
+        self._write("repo", {"type": "url", "location": "https://repo"})
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = docs_sources.main(
+                ["--repo", str(self.repo), "--home", str(self.home), "--json"]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        expected = docs_sources.resolve_sources(self.repo, self.home)
+        docs_sources.add_fetch_command(expected["sources"][0], self.repo, self.home)
+        self.assertEqual(payload, expected)
+
+
+class SourceCase(unittest.TestCase):
+    """A repository and a home folder, without the settings of the caller."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="with space ")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.home = self.tmp / "home"
+        self.repo.mkdir()
+        self.home.mkdir()
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resolve(self, *sources):
+        config = self.repo / docs_sources.CONFIG
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"sources": list(sources)}), encoding="utf-8")
+        return docs_sources.resolve_sources(self.repo, self.home)
+
+    def source(self, kind, location, **fields):
+        result = self.resolve({"type": kind, "location": location, **fields})
+        self.assertEqual(result["errors"], [])
+        return result["sources"][0]
+
+    def check(self, kind, location, **fields):
+        source = self.source(kind, location, **fields)
+        docs_sources.check_source(source)
+        return source
+
+    def stub(self, name, script):
+        """Put a program in front of the real one on PATH."""
+        folder = self.tmp / "bin"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        path.chmod(0o755)
+        if not os.environ["PATH"].startswith(f"{folder}:"):
+            os.environ["PATH"] = f"{folder}:{os.environ['PATH']}"
+        return path
+
+
+class LinkTests(SourceCase):
+    def test_copied_links_become_repository_ref_and_paths(self):
+        blob = f"{GITHUB}/blob/main/guide/api.md"
+        for kind, location, fields, expected in (
+            ("git", f"{GITHUB}/tree/main", {}, (GITHUB, "main", None)),
+            ("url", f"{GITHUB}/tree/main/guide/", {}, (GITHUB, "main", ["guide"])),
+            ("url", f"{blob}?plain=1#L3", {}, (GITHUB, "main", ["guide/api.md"])),
+            ("url", f"{GITHUB}/tree/v1/a%20b", {}, (GITHUB, "v1", ["a b"])),
+            ("url", f"{GITLAB}/-/tree/main/doc", {}, (GITLAB, "main", ["doc"])),
+            ("git", f"{GITLAB}/-/blob/main/a.md", {}, (GITLAB, "main", ["a.md"])),
+            ("git", f"{GITLAB}/tree/main/doc", {}, (GITLAB, "main", ["doc"])),
+            # What the configuration says itself wins over the link.
+            ("git", f"{GITHUB}/tree/main", {"ref": "v2"}, (GITHUB, "v2", None)),
+            (
+                "git",
+                f"{GITHUB}/tree/feature/docs/guide",
+                {"ref": "feature/docs"},
+                (GITHUB, "feature/docs", ["guide"]),
+            ),
+            (
+                "url",
+                f"{GITHUB}/tree/main/guide",
+                {"paths": ["api/", "cli.md"]},
+                (GITHUB, "main", ["guide/api", "guide/cli.md"]),
+            ),
+            (
+                "url",
+                blob,
+                {"paths": ["README.md"]},
+                (GITHUB, "main", ["guide/api.md", "README.md"]),
+            ),
+            ("url", f"{GITHUB}/blob/HEAD/a.md", {}, (GITHUB, "HEAD", ["a.md"])),
+            ("url", GITHUB, {}, (GITHUB, None, None)),
+            ("url", f"{GITHUB}.git", {}, (f"{GITHUB}.git", None, None)),
+            ("url", f"{GITHUB}/?tab=readme#readme", {}, (GITHUB, None, None)),
+        ):
+            with self.subTest(location=location, fields=fields):
+                source = self.source(kind, location, **fields)
+                self.assertEqual(source["type"], "git")
+                self.assertEqual(source["label"], "git source 1")
+                self.assertNotIn("problem", source)
+                self.assertEqual(
+                    (source["location"], source.get("ref"), source.get("paths")),
+                    expected,
+                )
+
+    def test_other_web_pages_stay_pages(self):
+        for location in (
+            "https://docs.example.com/guide/tree/main/oak",
+            "https://github.com/orgs/team",
+            "https://github.com/security/advanced-security",
+            "https://github.com/resources/articles",
+            "https://github.com/team/docs/wiki",
+            "https://github.com/team/docs/raw/main/spec.txt",
+            GITLAB,
+        ):
+            with self.subTest(location=location):
+                source = self.source("url", location)
+                self.assertEqual(
+                    source,
+                    {"type": "url", "location": location, "label": "url source 1"},
+                )
+
+
+class AddressTests(SourceCase):
+    def test_a_malformed_address_is_a_problem_of_that_source_only(self):
+        (self.repo / "guide").mkdir()
+        bad = [
+            ("url", "docs.example.com"),
+            ("url", "htps://docs.example.com"),
+            ("url", "https://docs exmple.com"),
+            ("url", "https://docs.example.com:port/"),
+            ("url", "https://[docs"),
+            ("url", "the wiki"),
+            ("url", "file:///etc/hostname"),
+            ("git", "the wiki"),
+            ("git", "ftp://example.com/docs.git"),
+            ("git", "ext::sh"),
+            ("git", "ssh://git@example.com:team/docs.git"),
+            ("git", "ssh://-oProxyCommand=x/docs.git"),
+            ("git", "ssh://my host/docs.git"),
+            ("git", "https://example.com/my docs.git"),
+        ]
+        result = self.resolve(
+            {"type": "path", "location": "guide"},
+            *({"type": kind, "location": location} for kind, location in bad),
+        )
+        self.assertTrue(result["ok"])
+        good, *others = result["sources"]
+        self.assertNotIn("problem", good)
+        for (kind, location), source in zip(bad, others, strict=True):
+            with self.subTest(location=location):
+                expected = "web address" if kind == "url" else "repository address"
+                self.assertIn(expected, source["problem"])
+
+    def test_repository_addresses_that_git_accepts_have_no_problem(self):
+        for location in (
+            "http://git.example.com:8080/docs.git",
+            "ssh://git@example.com:2222/docs.git",
+            "git@example.com:team/docs.git",
+            "work-host:team/docs@v2.git",
+            "file:///srv/docs.git",
+            "file:///srv/my docs.git",
+            "git@example.com:my docs.git",
+            "ssh://git@example.com/my docs.git",
+        ):
+            with self.subTest(location=location):
+                source = self.source("git", location)
+                self.assertNotIn("problem", source)
+                self.assertNotIn("path", source)
+
+    def test_owner_and_name_is_a_folder_or_a_problem_with_the_full_address(self):
+        problem = self.source("git", "team/docs")["problem"]
+        self.assertIn("use https://github.com/team/docs", problem)
+        (self.repo / "team/docs/.git").mkdir(parents=True)
+        source = self.source("git", "team/docs")
+        self.assertEqual(source["path"], str(self.repo / "team/docs"))
+        self.assertNotIn("problem", source)
+
+    def test_secrets_and_options_refuse_the_file_without_repeating_them(self):
+        token = "ghp_" + "hunter2x" * 4
+        for source in (
+            {"type": "url", "location": f"https://docs.example.com/?q={token}"},
+            {"type": "url", "location": f"https://docs.example.com/{token}/a"},
+            {"type": "url", "location": "https://docs.example.com/?a=1&token=hunter2"},
+            {"type": "url", "location": "https://docs.example.com/#api_key=hunter2"},
+            {"type": "url", "location": "https://x.example/a?X-Signature=hunter2"},
+            {"type": "url", "location": "https://x.example/a?X-Amz-Credential=hunter2"},
+            {"type": "url", "location": "https://x.example/a?jwt=hunter2"},
+            {"type": "url", "location": "https://x.example/a?pwd=hunter2"},
+            {"type": "url", "location": "https://x.example/a;token=hunter2"},
+            {"type": "url", "location": f"https://x.example/?key={'hunter2x' * 4}"},
+            {
+                "type": "url",
+                "location": f"https://x.example/?a=1&auth={'hunter2x' * 4}",
+            },
+            {"type": "url", "location": f"{GITHUB}/blob/main/a.md?token=hunter2"},
+            {"type": "git", "location": "user:hunter2@example.com/docs.git"},
+            {"type": "git", "location": "https://user:hunter2/x@example.com/docs"},
+            {"type": "git", "location": " --upload-pack=hunter2"},
+            {"type": "git", "location": GITHUB, "ref": "--upload-pack=hunter2"},
+            {"type": "url", "location": f"{GITHUB}/tree/--upload-pack=hunter2"},
+            {"type": "path", "location": "-hunter2"},
+        ):
+            with self.subTest(source=source):
+                result = self.resolve({"type": "path", "location": "."}, source)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["sources"], [])
+                self.assertIn("sources[1]", result["errors"][0])
+                self.assertNotIn("hunter2", json.dumps(result))
+
+    def test_ordinary_addresses_are_not_taken_for_secrets(self):
+        for location in (
+            "https://docs.example.com:8080/@scope/pkg",
+            "https://docs.example.com/auth#api-key",
+            "https://docs.example.com/search?q=token",
+            "https://docs.example.com/hf_hub/index.html",
+            "https://docs.example.com/list?pageToken=2",
+            "https://docs.example.com/list?next_token=a1",
+            "https://docs.example.com/?auth=oauth2&key=rules",
+            "https://docs.example.com/?key=getting-started-with-the-api&page=2",
+        ):
+            with self.subTest(location=location):
+                self.assertNotIn("problem", self.source("url", location))
+
+
+class LocalSourceTests(SourceCase):
+    def test_a_local_git_folder_gets_a_path_like_a_path_source(self):
+        (self.tmp / "docs/.git").mkdir(parents=True)
+        (self.tmp / "docs/api.md").write_text("")
+        (self.home / "guide.git").mkdir()
+        (self.home / "guide.git/HEAD").write_text("")
+        (self.repo / "plain").mkdir()
+        for location, fields, path, problem in (
+            ("../docs", {}, "docs", None),
+            (str(self.tmp / "docs"), {"paths": ["api.md"]}, "docs", None),
+            ("../docs", {"paths": ["x.md"]}, "docs", "not found in it: x.md"),
+            # These files are in a revision that the folder does not show.
+            ("../docs", {"paths": ["x.md"], "ref": "v1"}, "docs", None),
+            ("~/guide.git", {"paths": ["x.md"]}, "home/guide.git", None),
+            ("../gone", {}, "gone", "folder or file not found"),
+            (
+                "plain",
+                {},
+                "repo/plain",
+                "not a Git repository; use type 'path' for an ordinary folder",
+            ),
+        ):
+            with self.subTest(location=location, fields=fields):
+                source = self.source("git", location, **fields)
+                self.assertEqual(source["path"], str(self.tmp / path))
+                self.assertEqual(source.get("problem"), problem)
+
+    def test_focus_paths_can_be_patterns(self):
+        (self.repo / "docs/api").mkdir(parents=True)
+        (self.repo / "docs/api/errors.md").write_text("")
+        (self.repo / "docs/[id].md").write_text("")
+        for paths, missing in (
+            (["docs/*.md"], None),
+            (["docs/**/*.md", "docs/api/error?.md"], None),
+            (["docs/[id].md"], None),
+            (["*.md", "docs/api", "docs/**/*.rst"], "*.md, docs/**/*.rst"),
+            (["/nowhere/*.md"], "/nowhere/*.md"),
+        ):
+            with self.subTest(paths=paths):
+                problem = missing and f"not found in it: {missing}"
+                source = self.source("path", ".", paths=paths)
+                self.assertEqual(source.get("problem"), problem)
+
+
+class PdfHintTests(SourceCase):
+    def test_a_pdf_in_an_address_focus_path_or_folder_gives_a_hint(self):
+        self.stub("pdftotext", "")
+        (self.repo / "docs/deep").mkdir(parents=True)
+        (self.repo / "docs/deep/Rules.PDF").write_text("")
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes/a.pdf.md").write_text("")
+        (self.repo / "notes/node_modules").mkdir()
+        (self.repo / "notes/node_modules/x.pdf").write_text("")
+        for kind, location, fields, expected in (
+            ("url", "https://docs.example.com/spec.pdf?download=1", {}, True),
+            ("url", "https://docs.example.com/pdf", {}, False),
+            ("url", f"{GITHUB}/blob/main/spec.pdf", {}, True),
+            ("git", GITHUB, {"paths": ["guide/*.pdf"]}, True),
+            ("git", GITHUB, {}, False),
+            ("path", "docs", {}, True),
+            ("path", ".", {"paths": ["docs/*"]}, True),
+            ("path", ".", {"paths": ["notes"]}, False),
+        ):
+            with self.subTest(location=location, fields=fields):
+                source = self.source(kind, location, **fields)
+                self.assertEqual("hint" in source, expected)
+                self.assertNotIn("problem", source)
+                if expected:
+                    self.assertIn("docs_search.py and pdftotext do", source["hint"])
+
+    def test_the_listing_of_a_folder_is_bounded(self):
+        for number in range(3):
+            (self.repo / f"{number}.pdf").write_text("")
+        with mock.patch.object(docs_sources, "MAX_LISTED", 0):
+            self.assertNotIn("hint", self.source("path", "."))
+
+    def test_the_hint_names_the_package_when_the_reader_is_missing(self):
+        os.environ["PATH"] = str(self.tmp / "nothing")
+        source = self.source("url", "https://docs.example.com/spec.pdf")
+        self.assertIn("poppler-utils with apt, poppler with pacman", source["hint"])
+        self.assertNotIn("problem", source)
+
+
+class GitCheckTests(SourceCase):
+    def setUp(self):
+        super().setUp()
+        self.docs = self.tmp / "docs"
+        self.docs.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "one")
+        self.first = self.git("rev-parse", "HEAD")
+        self.git("tag", "-a", "v1", "-m", "v1")
+        self.git("branch", "feature/docs")
+        self.git("update-ref", "refs/remotes/origin/old", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "two")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("branch", "v1")  # git fetch and git show also prefer the tag
+        self.address = f"file://{self.docs}"
+
+    def git(self, *args, cwd=None):
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        proc = subprocess.run(
+            ["git", *identity, "-c", "commit.gpgsign=false", *args],
+            cwd=cwd or self.docs,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def test_the_commit_of_the_ref_is_the_revision(self):
+        for location in (self.address, "../docs"):
+            for fields, revision in (
+                ({}, self.head),
+                ({"ref": "main"}, self.head),
+                ({"ref": "v1"}, self.first),
+                ({"ref": "feature/docs"}, self.first),
+                ({"ref": "HEAD"}, self.head),
+                ({"ref": "refs/heads/main"}, self.head),
+                ({"ref": "refs/tags/v1"}, self.first),
+                ({"ref": "origin/old"}, self.first),
+            ):
+                with self.subTest(location=location, fields=fields):
+                    source = self.check("git", location, **fields)
+                    self.assertEqual(source.get("problem"), None)
+                    self.assertEqual(source["revision"], revision)
+
+    def test_a_missing_ref_or_repository_is_a_problem_but_a_commit_id_is_not(self):
+        source = self.check("git", self.address, ref="nope", paths=["docs/a.md"])
+        self.assertEqual(source["problem"], "no branch or tag named nope")
+        self.assertEqual(source["paths"], ["docs/a.md"])
+        for ref in (self.first, self.first[:7]):
+            source = self.check("git", self.address, ref=ref)
+            self.assertNotIn("problem", source)
+            self.assertNotIn("revision", source)
+
+        source = self.check("git", f"{self.address}-gone")
+        self.assertIn("repository not found or no access: ", source["problem"])
+        self.assertIn("docs-gone", source["problem"])
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        self.git("init", "-q", cwd=empty)
+        self.assertIn("no default branch", self.check("git", "../empty")["problem"])
+
+    def test_a_branch_with_a_slash_in_a_copied_link_is_found(self):
+        listing = f"{self.head}\tHEAD\n{self.first}\trefs/heads/feature/docs\n"
+        answer = subprocess.CompletedProcess([], 0, listing, "")
+        for tail, fields, expected in (
+            ("tree/feature/docs", {}, None),
+            ("tree/feature/docs/guide/api", {}, ["guide/api"]),
+            ("tree/feature/docs", {"paths": ["a.md", "b"]}, ["a.md", "b"]),
+            ("blob/feature/docs/a.md", {}, ["a.md"]),
+            ("blob/feature/docs/a.md", {"paths": ["b/c.md"]}, ["a.md", "b/c.md"]),
+        ):
+            with self.subTest(tail=tail, fields=fields):
+                with mock.patch.object(docs_sources, "_run_git", return_value=answer):
+                    source = self.check("url", f"{GITHUB}/{tail}", **fields)
+                self.assertEqual(source.get("problem"), None)
+                self.assertEqual(source["ref"], "feature/docs")
+                self.assertEqual(source["revision"], self.first)
+                self.assertEqual(source.get("paths"), expected)
+
+    def test_the_repository_of_the_current_folder_has_no_influence(self):
+        self.git("init", "-q", cwd=self.repo)
+        self.git("config", "url./nowhere/.insteadOf", "file://", cwd=self.repo)
+        self.resolve({"type": "git", "location": self.address})
+        for env in ({}, {"GIT_DIR": str(self.repo / ".git")}):
+            with self.subTest(env=env):
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT), "--check"],
+                    cwd=self.repo,
+                    env={**os.environ, **env},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                (source,) = json.loads(proc.stdout)["sources"]
+                self.assertEqual(source.get("revision"), self.head, source)
+
+    def test_ssh_runs_in_batch_mode_with_the_command_of_the_user(self):
+        log = self.tmp / "log"
+        script = f"""echo "$0 $*" > '{log}'; echo "Permission denied" >&2; exit 255"""
+        self.stub("ssh", script)
+        path = self.stub("my-ssh", script)
+        other = shlex.quote(str(path))
+        settings = self.home / ".gitconfig"
+        for env, config, expected in (
+            ({}, "", "/ssh -oBatchMode=yes "),
+            ({}, f"[core]\nsshCommand = {other} -i key\n", "/my-ssh -i key -oBatch"),
+            ({"GIT_SSH_COMMAND": f"{other} -v"}, "", "/my-ssh -v -oBatchMode=yes "),
+            ({"GIT_SSH": str(path)}, "", "/my-ssh -oBatchMode=yes "),
+        ):
+            with self.subTest(env=env, config=config):
+                settings.write_text(config)
+                with mock.patch.dict(os.environ, env):
+                    source = self.check("git", "git@example.invalid:team/docs.git")
+                self.assertIn(expected, log.read_text())
+                self.assertEqual(
+                    source["problem"],
+                    "repository not found or no access: Permission denied",
+                )
+
+    def test_the_problem_names_the_failure_and_not_a_banner(self):
+        denied = "git@example.invalid: Permission denied (publickey)."
+        for lines, expected in (
+            (["** WARNING: not a post-quantum key exchange.", denied], denied),
+            (["*****", "* Authorized users only *", "*****", denied], denied),
+            (['Load key "/dev/null": invalid format', denied], denied),
+            (["remote: ERROR: No such project.", "remote:", "remote: ==="], "No such"),
+        ):
+            with self.subTest(lines=lines):
+                self.stub("ssh", f"printf '%s\\n' {shlex.join(lines)} >&2; exit 255")
+                source = self.check("git", "git@example.invalid:team/docs.git")
+                start = "repository not found or no access: "
+                self.assertIn(start + expected, source["problem"])
+        # Over HTTP, the reason comes first.
+        errors = "remote: Not found.\nfatal: repository 'https://x/' not found\n"
+        self.assertEqual(docs_sources._git_message(errors), "Not found.")
+        self.assertEqual(docs_sources._git_message(""), "no message")
+
+    def test_git_gets_no_way_to_ask_and_no_other_transport(self):
+        log = self.tmp / "log"
+        self.stub(
+            "git",
+            f"""env > '{log}'; echo "$*" >> '{log}'; """
+            "echo \"fatal: no Password for 'https://hunter2@example.com'\" >&2; exit 128",
+        )
+        os.environ.update(GIT_ASKPASS="/bin/ask", DOCS_TOKEN="hunter3")
+        source = self.check("git", GITHUB, ref="main", auth_env="DOCS_TOKEN")
+        text = log.read_text()
+        for line in (
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_ASKPASS=",
+            "SSH_ASKPASS_REQUIRE=never",
+            "GIT_ALLOW_PROTOCOL=https:http:ssh:file",
+            f"-c credential.interactive=false ls-remote -- {GITHUB}",
+        ):
+            self.assertIn(line, text.splitlines())
+        self.assertNotIn("hunter", source["problem"])
+        self.assertTrue(
+            source["problem"].endswith("(tried without the token in DOCS_TOKEN)")
+        )
+
+    def silent_git(self):
+        """Stub a Git that never answers; return the file for its helper's process ID."""
+        pid = self.tmp / "pid"
+        self.stub(
+            "git", f"sleep 60 & echo $! > '{pid}.new'; mv '{pid}.new' '{pid}'; wait"
+        )
+        return pid
+
+    def wait_for(self, condition, message):
+        deadline = time.monotonic() + 20
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail(message)
+            time.sleep(0.02)
+
+    def assert_helper_ends(self, pid):
+        stat = Path("/proc") / pid.read_text().strip() / "stat"
+
+        def ended():
+            try:
+                return stat.read_text().rpartition(")")[2].split()[0] == "Z"
+            except OSError:
+                return True
+
+        self.wait_for(ended, "the helper of Git still runs")
+
+    def test_a_silent_git_is_stopped_with_its_helpers(self):
+        pid = self.silent_git()
+        began = time.monotonic()
+        with mock.patch.object(docs_sources, "GIT_SECONDS", 0.5):
+            source = self.check("git", GITHUB)
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual(source["problem"], "cannot be read: no answer in time")
+        self.assert_helper_ends(pid)
+
+    def test_a_stopped_check_returns_at_once_and_leaves_no_git_behind(self):
+        pid = self.silent_git()
+        self.resolve({"type": "git", "location": GITHUB})
+        # A test run in the background can pass on an ignored Ctrl-C.
+        code = (
+            "import signal, docs_sources\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "docs_sources.GIT_STOP_SECONDS = 3\n"
+            "docs_sources.main(['--check'])\n"
+        )
+        for stop in (signal.SIGINT, signal.SIGKILL):
+            with self.subTest(stop=stop):
+                pid.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", code],
+                    cwd=self.repo,
+                    env={**os.environ, "PYTHONPATH": str(SKILL_DIR)},
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.wait_for(pid.exists, "Git was not started")
+                began = time.monotonic()
+                proc.send_signal(stop)
+                errors = proc.communicate(timeout=20)[1]
+                self.assertLess(time.monotonic() - began, 2)
+                self.assertEqual(errors, "")
+                self.assert_helper_ends(pid)
+
+    def test_missing_git_is_named(self):
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        (tools / "timeout").symlink_to(shutil.which("timeout"))
+        os.environ["PATH"] = str(tools)
+        self.assertEqual(
+            self.check("git", GITHUB)["problem"],
+            "cannot be checked: git is not installed",
+        )
+
+
+class Pages(http.server.BaseHTTPRequestHandler):
+    """A documentation site; `asked` holds the requests, `done` ends slow answers."""
+
+    asked: list[tuple[str, dict[str, str]]]
+    done: threading.Event
+
+    def do_GET(self):
+        self.asked.append((self.path, dict(self.headers)))
+        port = self.server.server_address[1]
+        moved = {
+            "/stay": f"http://127.0.0.1:{port}/page",
+            "/away": f"http://localhost:{port}/page",
+            "/file": "file:///etc/hostname",
+            "/ftp": f"ftp://127.0.0.1:{port}/page",
+        }
+        if self.path in ("/drip", "/slow/llms.txt"):
+            # Every single read succeeds, but the answer never ends.
+            self.wfile.write(b"HTTP/1.0 200 OK\r\n")
+            while not self.done.wait(0.05):
+                self.wfile.write(b"X-Wait: 1\r\n")
+        elif self.path in moved:
+            self.answer(302, "text/html", Location=moved[self.path])
+        elif self.path in ("/missing", "/llms.txt"):
+            self.answer(404, "text/html")
+        elif self.path in ("/guide/llms.txt", "/html/llms.txt"):
+            kind = "text/plain" if self.path[1] == "g" else "text/html"
+            self.answer(200, kind, b"# Pages")
+        elif self.path == "/refused":
+            self.answer(403, "text/html")
+        elif self.path == "/spec":
+            self.answer(200, "application/pdf")
+        elif self.path == "/download":
+            self.answer(200, "application/octet-stream", b"%PDF-1.7 ...")
+        else:
+            self.answer(200, "text/html; charset=utf-8", b"<p>Rules</p>")
+
+    def answer(self, status, kind, body=b"", **headers):
+        self.send_response(status)
+        for name, value in {"Content-Type": kind, **headers}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class UrlCheckTests(SourceCase):
+    def setUp(self):
+        super().setUp()
+        self.pages = type("P", (Pages,), {"asked": [], "done": threading.Event()})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.pages)
+        server.daemon_threads = True
+        # A client that gave up closes its connection; that is no test failure.
+        server.handle_error = lambda *args: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.pages.done.set)
+        self.site = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_a_page_that_answers_gets_its_content_type(self):
+        for page, expected in (
+            ("page", {"content_type": "text/html"}),
+            ("stay", {"content_type": "text/html"}),
+            ("away", {"content_type": "text/html", "redirected_to": "localhost"}),
+        ):
+            with self.subTest(page=page):
+                source = self.check("url", f"{self.site}/{page}")
+                self.assertEqual(
+                    {k: source[k] for k in set(source) - {"type", "location", "label"}},
+                    expected,
+                )
+
+    def test_the_sites_own_list_of_pages_is_named(self):
+        for page, expected in (
+            ("guide/", f"{self.site}/guide/llms.txt"),
+            ("html/", None),  # this site answers everything with a page
+            ("slow/", None),
+        ):
+            with (
+                self.subTest(page=page),
+                mock.patch.object(docs_sources, "LIST_SECONDS", 0.5),
+            ):
+                source = self.check("url", f"{self.site}/{page}")
+                self.assertEqual(source.get("index"), expected)
+                self.assertNotIn("problem", source)
+
+    def test_a_pdf_is_recognized_by_type_or_content(self):
+        for page in ("spec", "download"):
+            with self.subTest(page=page):
+                source = self.check("url", f"{self.site}/{page}")
+                self.assertIn("contains PDF files", source["hint"])
+                self.assertNotIn("problem", source)
+
+    def test_failures_are_problems(self):
+        closed = http.server.HTTPServer(("127.0.0.1", 0), Pages)
+        port = closed.server_address[1]
+        closed.server_close()
+        for location, expected in (
+            (f"{self.site}/missing", "cannot be read: HTTP 404"),
+            (f"{self.site}/file", "cannot be read: HTTP 302"),
+            (f"{self.site}/ftp", "cannot be read: unknown url type: ftp"),
+            (f"http://127.0.0.1:{port}/", "Connection refused"),
+            (f"http://{'x' * 70}.invalid/", "cannot be read: "),
+        ):
+            with self.subTest(location=location):
+                source = self.check("url", location)
+                self.assertIn(expected, source["problem"])
+                self.assertNotIn("content_type", source)
+
+    def test_a_refused_request_does_not_make_the_page_unreachable(self):
+        problem = self.check("url", f"{self.site}/refused")["problem"]
+        self.assertIn("HTTP 403; the server refused this simple request", problem)
+        self.assertIn("try the page once with the normal reading tools", problem)
+        self.assertNotIn(
+            "refused", self.check("url", f"{self.site}/missing")["problem"]
+        )
+
+    def test_the_time_limit_covers_the_whole_answer(self):
+        began = time.monotonic()
+        with mock.patch.object(docs_sources, "URL_SECONDS", 0.5):
+            source = self.check("url", f"{self.site}/drip")
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(source["problem"], "cannot be read: no answer in time")
+
+    def test_the_request_has_no_credentials_and_an_encoded_address(self):
+        os.environ["DOCS_TOKEN"] = "hunter2"
+        address = f"{self.site}/råd%20om/api?q=ö".replace("//", "//reader@")
+        source = self.check("url", address, auth_env="DOCS_TOKEN")
+        self.assertNotIn("problem", source)
+        (path, headers), *lists = self.pages.asked
+        self.assertEqual(
+            {path for path, _ in lists}, {"/r%C3%A5d%20om/llms.txt", "/llms.txt"}
+        )
+        self.assertEqual(path, "/r%C3%A5d%20om/api?q=%C3%B6")
+        self.assertNotIn("Authorization", headers)
+        self.assertNotIn("hunter2", str(headers))
+        source = self.check("url", f"{self.site}/missing", auth_env="DOCS_TOKEN")
+        self.assertIn("(tried without the token in DOCS_TOKEN)", source["problem"])
+
+
+class CheckOptionTests(SourceCase):
+    def main(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = docs_sources.main(["--repo", str(self.repo), *args])
+        return code, json.loads(out.getvalue())
+
+    def test_only_check_contacts_the_sources(self):
+        self.resolve(
+            {"type": "git", "location": GITHUB},
+            {"type": "url", "location": "https://docs.example.com/"},
+            {"type": "url", "location": "the wiki"},
+            {"type": "path", "location": "."},
+        )
+        answer = subprocess.CompletedProcess([], 128, "", "fatal: no such thing")
+        page = ("application/pdf", "https://docs.example.com/", b"%PDF-")
+        with (
+            mock.patch.object(docs_sources, "_run_git", return_value=answer) as git,
+            mock.patch.object(docs_sources, "_get", return_value=page) as get,
+        ):
+            code, offline = self.main()
+            self.assertEqual((code, git.call_count, get.call_count), (0, 0, 0))
+            code, checked = self.main("--check")
+        # A source that cannot be read does not make the configuration invalid.
+        self.assertEqual((code, checked["ok"]), (0, True))
+        get.assert_called_once_with("https://docs.example.com/")
+        first, second, *others = checked["sources"]
+        self.assertIn("no access: no such thing", first["problem"])
+        self.assertEqual(second["content_type"], "application/pdf")
+        self.assertEqual(others, offline["sources"][2:])
+
+    def test_check_with_an_invalid_or_missing_configuration(self):
+        self.assertEqual(self.main("--check")[1]["scope"], "none")
+        self.resolve({"type": "ftp", "location": "x"})
+        self.assertEqual(self.main("--check")[0], 1)
+
+
+class KeptCopyTests(unittest.TestCase):
+    """The command that the resolver prints for a Git source."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="with space ")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.source = self.base / "source"
+        self.source.mkdir()
+        self.project = self.base / "project"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env |= {
+            "HOME": str(self.base),
+            "XDG_CACHE_HOME": "",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        self.git("init", "-q", "-b", "main")
+        self.save("one", "first")
+
+    def git(self, *args):
+        who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        return subprocess.run(
+            ["git", *who, *args],
+            cwd=self.source,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def save(self, name, text):
+        (self.source / name).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", name)
+
+    def read(self, *lines, **fields):
+        """Run the command and return the commit, the folder and expected other lines."""
+        source = {"type": "git", "location": f"file://{self.source}", **fields}
+        config = self.project / docs_sources.CONFIG
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps(source))
+        script = Path(docs_sources.__file__)
+        found = subprocess.run(
+            [sys.executable, "-B", script, "--repo", self.project],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        source = json.loads(found)["sources"][0]
+        # A model may copy the command from the JSON text as it stands there.
+        self.assertIn(source["fetch_command"], found)
+        out = subprocess.run(
+            ["sh", "-c", source["fetch_command"]],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        commit, *others = out.stdout.splitlines()
+        self.assertEqual(others, list(lines))
+        return commit, Path(source["copy"])
+
+    def test_a_later_task_updates_the_same_copy(self):
+        commit, folder = self.read()
+        self.assertEqual(commit, self.git("rev-parse", "HEAD"))
+        self.assertEqual(folder.parent, self.base / ".cache/prime-agent-docs")
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        # The cleaner reads this note, see cleanup.py.
+        note = ["git", "config", "--file", folder / ".git/config", "--get-regexp"]
+        noted = subprocess.run(
+            [*note, r"^project\."], check=True, capture_output=True, text=True
+        ).stdout
+        project = re.escape(str(self.project))
+        self.assertRegex(noted, rf"^project\.{project}\.read \d+\n$")
+        self.save("two", "second")
+        self.git("rm", "-q", "one")
+        self.save("three", "third")
+        (folder / "one").write_text("changed by accident")
+        again, same = self.read()
+        self.assertEqual((again, same), (self.git("rev-parse", "HEAD"), folder))
+        names = {p.name for p in folder.iterdir()} - {".git"}
+        self.assertEqual(names, {"two", "three"})
+
+    def test_only_the_chosen_folders_are_there_and_a_missing_one_is_named(self):
+        for folder in ("docs", "docs/a b", "src"):
+            (self.source / folder).mkdir()
+            self.save(f"{folder}/page", "text")
+        whole = self.read()[1]
+        self.assertTrue((whole / "src/page").exists())
+        paths = ["docs/a b/", "usr/", "one"]
+        _, folder = self.read("MISSING in the repository: usr", paths=paths)
+        # Different folders of one repository do not replace each other.
+        self.assertNotEqual(folder, whole)
+        self.assertTrue((folder / "docs/a b/page").exists())
+        self.assertTrue((folder / "one").exists())
+        self.assertFalse((folder / "docs/page").exists())
+        self.assertFalse((folder / "src").exists())
+        self.assertEqual(self.read(paths=["."])[1], whole)
+        self.assertTrue((whole / "src/page").exists())
+
+    def test_apostrophes_do_not_end_the_quotes(self):
+        self.project = self.base / "Bob's app"
+        (self.source / "Bob's docs").mkdir()
+        self.save("Bob's docs/page", "text")
+        # The value must stay text, also when copied from the JSON.
+        hostile = f"x'; touch {self.base}/PWNED; '"
+        _, folder = self.read(
+            f"MISSING in the repository: {hostile}", paths=["Bob's docs", hostile]
+        )
+        self.assertTrue((folder / "Bob's docs/page").exists())
+        self.assertFalse((self.base / "PWNED").exists())
+        self.assertIn(str(self.project), (folder / ".git/config").read_text())
+
+    def test_a_copy_of_an_older_version_still_works(self):
+        self.save("two", "second")
+        _, folder = self.read()
+        shutil.rmtree(folder)
+        subprocess.run(["git", "init", "-q", folder], env=self.env, check=True)
+        for args in (("sparse-checkout", "set", "--no-cone", "/one"), ("status",)):
+            subprocess.run(
+                ["git", "-C", folder, *args],
+                env=self.env,
+                check=True,
+                capture_output=True,
+            )
+        self.read()
+        self.assertTrue((folder / "two").exists())
+
+    def test_each_ref_has_its_own_copy(self):
+        self.git("branch", "old")
+        self.save("two", "second")
+        _, new = self.read()
+        _, old = self.read(ref="old")
+        self.assertNotEqual(new, old)
+        self.assertEqual((new / "two").read_text(), "second")
+        self.assertFalse((old / "two").exists())
+        # The name that versions before v0.5.7 computed in the shell.
+        text = f"file://{self.source}\nold\n"
+        name = subprocess.run(
+            ["git", "hash-object", "--stdin"],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(old.name, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

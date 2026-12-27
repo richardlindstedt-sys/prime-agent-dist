@@ -1,0 +1,333 @@
+{
+  "digest": "sha256",
+  "format": "portable-payload-manifest-v1",
+  "harness_snapshots": [
+    {
+      "derived": true,
+      "path": "harness/subagent/project-planner.json",
+      "sha256": "d6cba0e9e64dbec226c1f215b423d5f361942c53cebc05af322d3340e065b51a",
+      "source_content_sha256": "365f968ec296a9b9d2fc1a54bfa837c8f563bab2e8c484e9e768aec68e6a7a3a",
+      "source_fields_sha256": "fc138dc49164f98bc64400f04a5b8fdee9121ea67c9da90b05b6ebe075fbd8b3",
+      "source_id": "project-planner",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 2,
+      "status": "not-installed"
+    },
+    {
+      "derived": true,
+      "path": "harness/subagent/independent-plan-reviewer.json",
+      "sha256": "974096cc3c1e875de62448770faf68fb8f5d17583de40089ab1ac18fab0fe7dc",
+      "source_content_sha256": "040b9a7449bc8f86541cada25da5ba8b13ae568509a73c28a39bed7113b1bd70",
+      "source_fields_sha256": "6ce46a72bea6f2df536d31b71de5eca193c28ee1bb5bc45f0e711fd0bfd41599",
+      "source_id": "independent-plan-reviewer",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 1,
+      "status": "not-installed"
+    },
+    {
+      "derived": true,
+      "path": "harness/subagent/scoped-implementation-worker.json",
+      "sha256": "03225d8487e16031fff9cfb02cb9208711e79e6f56c792bbb991dd172ba60006",
+      "source_content_sha256": "f450e25b19b8ff9cbf27e45fbf68d8db3799c237f6346658e2eb568e686026cf",
+      "source_fields_sha256": "a9f0a3e62fe652a46d0c04c4ab593f070d8a8700372d20e8f0088a0dcf07dea3",
+      "source_id": "scoped-implementation-worker",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 2,
+      "status": "not-installed"
+    },
+    {
+      "derived": true,
+      "path": "harness/subagent/qa-correctness-and-tests.json",
+      "sha256": "99363a80d8d22dd5b58bb3b4b2ecf953d0e92335c266b3b24fe7961e3ce1fda9",
+      "source_content_sha256": "99bf2c5e51866460c5847647f46b38b9ce574e363d02e7c9517b7c56cd9337a5",
+      "source_fields_sha256": "a2c4f6ba99f4ae4da68f96b66f550b9eff5170fa8c1d61c5f0579f126d8dbf20",
+      "source_id": "qa-correctness-and-tests",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 1,
+      "status": "not-installed"
+    },
+    {
+      "derived": true,
+      "path": "harness/subagent/qa-security-and-supply-chain.json",
+      "sha256": "efe1e707f06b4ce2065b4b44b344d5fa8c9c070c43f2ebc9942ee0d4e0817f2b",
+      "source_content_sha256": "ad6d5f62f6b8c564c5a413d521797772c9f47d0e54187dd7eef15ab2428abbd0",
+      "source_fields_sha256": "712a93d01a2b1dfc52abce8d1f044d0c621f54484d45c7a4504de6986b926aae",
+      "source_id": "qa-security-and-supply-chain",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 2,
+      "status": "not-installed"
+    },
+    {
+      "derived": true,
+      "path": "harness/subagent/qa-ux-and-operations.json",
+      "sha256": "ce52da4584a09a46b5177fbbcdd35182e194c639ad2c11121b606dfc5954692c",
+      "source_content_sha256": "fa93bdf1a00dd0bb671b4fb5544e799f4f5c5e8fdfffb5fe954a4a461d44c886",
+      "source_fields_sha256": "4610f38aa9f11bfabcf1985c2234a6983cdf38cc3ce3dc6a69aa27cf0c792f67",
+      "source_id": "qa-ux-and-operations",
+      "source_kind": "subagent",
+      "source_scope": "global",
+      "source_version": 1,
+      "status": "not-installed"
+    }
+  ],
+  "provenance_only": [
+    {
+      "derived": false,
+      "path": "provenance/resolve-project-docs-sources.json",
+      "sha256": "d4d232b58f317dce0780dc90104d2ba4ee07e78c6727ee7f5beed0890ce0e203",
+      "source_content_sha256": "a3401833b8102b0d700dd157fbe1db1aeb54b24687fc30f443e2b3e70c3fb20f",
+      "source_fields_sha256": "1219d40d196c14e00dd89cf3a8311ecbdba41cacaccd9c54923fa5e846c817a3",
+      "source_id": "resolve-project-docs-sources",
+      "source_kind": "skill",
+      "source_scope": "global",
+      "source_version": 5,
+      "status": "provenance-only"
+    }
+  ],
+  "scope": "curated source payload; snapshots are not installed",
+  "source_files": [
+    {
+      "adaptation": "Consolidate universal safety, review/commit safeguards and dispatch to canonical task-specific guidance; clarify explicitly authorized simple overwrite choices; pruned for concision without removing rules, with done-contract, repository scan and commit guard script rules. Adds the autonomous-work rules (ask once, goals, blockers), Docker limits, and planning, testing and review through the done-contract; commit rules point to the version-control skill.",
+      "derived": true,
+      "path": "files/AGENTS.md",
+      "role": "source",
+      "sha256": "4bd946f0e7cde5e575aa9095b7ee317ce9db3be4b4ab2d051e13e3be34fb71b3",
+      "source": "~/.prime/agent/AGENTS.md",
+      "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
+    },
+    {
+      "adaptation": "Canonical detailed engineering, recovery, research and capability practices, with user-directed self-improvement and simplicity guidance; the original harness snapshots are in the Git history of v0.3.0 and AGENTS.md; pruned for concision without removing rules, with done-contract, repository scan and commit guard script rules.",
+      "derived": true,
+      "path": "files/ENGINEERING.md",
+      "role": "source",
+      "sha256": "c12c93aa7eb548eedc02365a7b676ef8d26905b0d3051a44f2ccda79e77d4cb2",
+      "source": "project-authored consolidation of packaged AGENTS.md, engineering memory and prompt snapshots"
+    },
+    {
+      "adaptation": "Clarify qa-tools guidance, delivery-pipeline skill, source-version provenance, selected settings consent, installer-neutral wording, and user-directed overwrite and simplicity choices. States that setup installs the GitHub CLI and Docker.",
+      "derived": true,
+      "path": "files/PORTABLE_CONTEXT.md",
+      "role": "source",
+      "sha256": "846acb51b7732e900fc9b746f46d9428637feebbc459d08fa8b61be987b294fc",
+      "source": "~/.prime/agent/PORTABLE_CONTEXT.md",
+      "source_sha256": "5eb39d287bcfd6d88fbe5bb5b150e058b1a3cbae2ad30f754b5948d64492bef6"
+    },
+    {
+      "adaptation": "Respect explicitly supplied sources and user-imposed configuration access boundaries. Continue with repository documentation when no source is configured.",
+      "derived": true,
+      "path": "files/skills/project-docs/SKILL.md",
+      "role": "source",
+      "sha256": "84ac0a19380948e08173ffdd47750b9e9dc960958907212ad6105d81f913b1f0",
+      "source": "~/.prime/agent/skills/project-docs/SKILL.md",
+      "source_sha256": "6622da56b5ae28e5d74cd609f1e2a278cf619d2cc6e90e8692441346f6527565"
+    },
+    {
+      "adaptation": "Formatted with Ruff; behavior unchanged.",
+      "derived": true,
+      "path": "files/skills/project-docs/docs_sources.py",
+      "role": "source",
+      "sha256": "a3de76f4976425d4791c2e6db15a6ae0be91dcfee6094e3bfa69ccc9108c77da",
+      "source": "~/.prime/agent/skills/project-docs/docs_sources.py",
+      "source_sha256": "8ba0f1679777585e5f0a265294e535f91920bf0a3db840dfac181c95b96d5756"
+    },
+    {
+      "adaptation": "Formatted with Ruff; behavior unchanged.",
+      "derived": true,
+      "path": "files/skills/project-docs/test_docs_sources.py",
+      "role": "source",
+      "sha256": "87a2f19643da0e0cbe60c3c04a41b31412934b959c4b0c16ebe05c4256863d7d",
+      "source": "~/.prime/agent/skills/project-docs/test_docs_sources.py",
+      "source_sha256": "d50845b597b456d4abe47e85bfb3c4e00af5a986dd0eb9452f2c88c872b97017"
+    },
+    {
+      "path": "files/skills/project-docs/docs_search.py",
+      "role": "source",
+      "sha256": "7fd8596045d7982322b43b6b06c79e35ac946031f6b4e060034632b537b43a28",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_docs_search.py",
+      "role": "source",
+      "sha256": "6e604a5bdcba02798d3c667c367e0223c9a80f8d4b3d12c4993d954ea8a0ea25",
+      "source": "project-authored"
+    },
+    {
+      "adaptation": "Route to the testing playbook, preserve testing/QA prompt constraints, and honor explicitly authorized overwrite of selected work. Use the done-contract in planning, testing and review; drop the reference to an unshipped factory.",
+      "derived": true,
+      "path": "files/skills/agentic-code-qa/SKILL.md",
+      "role": "source",
+      "sha256": "54c901e08d7f10bf2732e854be7a09794f5b1ab9b18fb7601b57f95d2b35de5d",
+      "source": "~/.prime/agent/skills/agentic-code-qa/SKILL.md",
+      "source_sha256": "a3a14500fc91c103375f79a019b4b42800ad7cce78191fc067a3c946c581a135"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/contract.py",
+      "role": "source",
+      "sha256": "edf4eced2413ddd23ff214b5e334e0c60f2db9ae0ad7227d298079a3c90d3a60",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/test_contract.py",
+      "role": "source",
+      "sha256": "453764663bb3578624de84770c7af4e32a6a82786acd989120030daff1a16857",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/next_step.py",
+      "role": "source",
+      "sha256": "d650fd72920cbc0773b781c90d810a483b9b48a16f2d082f53df7fb577ea2467",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/test_next_step.py",
+      "role": "source",
+      "sha256": "6bf580fb01f82318a046bc4aa2d8c11ba19c26b581a45b1df3b90a437a433f78",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/repo_scan.py",
+      "role": "source",
+      "sha256": "042e224f5ce0d1786fc86c849ea0cb632d3e647dbbf1688f9f2709ccdcd00d9f",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/test_repo_scan.py",
+      "role": "source",
+      "sha256": "d720abf54199962bb0b9c917d14f6e583f80305ec07cc41003a2ab7c2ce3a7b6",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/references/risk-areas.md",
+      "role": "source",
+      "sha256": "0c2bf45d4e0de797332e6886f3a4daf381265bdb3ff6a2e38714bda942ab9fa6",
+      "source": "~/.prime/agent/skills/agentic-code-qa/references/risk-areas.md"
+    },
+    {
+      "path": "files/skills/agentic-code-qa/references/sources.md",
+      "role": "source",
+      "sha256": "be774a4086ab060b5337441d6dd2688c04930b83bd435de8b5733b9798e41dcd",
+      "source": "~/.prime/agent/skills/agentic-code-qa/references/sources.md"
+    },
+    {
+      "adaptation": "Replace an unavailable DAST reference with a link to existing local application-security testing guidance and distinguish external links.",
+      "derived": true,
+      "path": "files/skills/agentic-code-qa/references/tool-catalog.md",
+      "role": "source",
+      "sha256": "206371ab0ef96333b9a857245b2e4d4174a8ddbee08b3f5286135840f0bc4dc0",
+      "source": "~/.prime/agent/skills/agentic-code-qa/references/tool-catalog.md",
+      "source_sha256": "0f44620fbd608fafbdd5733a091bbf7151def76f7c126f942d3b83a953b88c02"
+    },
+    {
+      "adaptation": "Canonical project-native testing playbook; the original harness snapshots are in the Git history of v0.3.0.",
+      "derived": true,
+      "path": "files/skills/agentic-code-qa/references/testing-playbook.md",
+      "role": "source",
+      "sha256": "f472a34112238f46356ae9bd2b6fc0423488b9517b716b61451a8823462a356b",
+      "source": "project-authored adaptation of the packaged modern-repo-testing-playbook memory and testing prompts"
+    },
+    {
+      "adaptation": "Move host-scoped GitHub credential and environment protections from the engineering memory; honor explicitly authorized replacement of selected work. Document recorded review verdicts and the stricter commit guard.",
+      "derived": true,
+      "path": "files/skills/version-control-workflows/SKILL.md",
+      "role": "source",
+      "sha256": "ca43372155fb6a073612337c7469597b597d7c8429ccbb9aac8af44852f52414",
+      "source": "~/.prime/agent/skills/version-control-workflows/SKILL.md",
+      "source_sha256": "3b584129fecae80e2dbe49b8710dc21859440532412b48691eec76690d6df9d9"
+    },
+    {
+      "path": "files/skills/version-control-workflows/commit_guard.py",
+      "role": "source",
+      "sha256": "3d80ed9f94fdf55ebd9d2f5497b7040801a42a903d771e722b8d2fa08b76e271",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/version-control-workflows/test_commit_guard.py",
+      "role": "source",
+      "sha256": "ed899a594465eb7ade9eec37950b3f844e2c4a53d832cf40b980f70fdf85ab88",
+      "source": "project-authored"
+    },
+    {
+      "adaptation": "Use the canonical AGENTS.md review and snapshot safeguards instead of duplicating them.",
+      "derived": true,
+      "path": "files/skills/delivery-pipeline/SKILL.md",
+      "role": "source",
+      "sha256": "afe86570e7b333902e576248c25991399555871c5c84d329a7df612c82a65185",
+      "source": "project-authored delivery workflow",
+      "source_sha256": "9b4cce5a6798cf076970880b04cf12a80fec8bf7880a79d716fda2086d0249f4"
+    },
+    {
+      "path": "files/skills/delivery-pipeline/supply_chain.py",
+      "role": "source",
+      "sha256": "407d896ce32250b116d921879378cbe184c2a00fe7951d694254c49b12c63609",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/delivery-pipeline/test_supply_chain.py",
+      "role": "source",
+      "sha256": "605e1be7ce7b3e6d50bb84616c41a189ce0790a3c7205c6bbc8bd40e96c9ad63",
+      "source": "project-authored"
+    },
+    {
+      "adaptation": "Convert the optional evidence template to a form that references canonical policy.",
+      "derived": true,
+      "path": "files/skills/delivery-pipeline/EVIDENCE.md",
+      "role": "source",
+      "sha256": "2e997e709113f67d56ff3911de9c2348a67ac2746bb7d4aac87242583f10009d",
+      "source": "project-authored optional evidence template",
+      "source_sha256": "506727d45008655473459e2dc29fc6dffeb4e95bd16143d9c67b36da3baa86fc"
+    },
+    {
+      "path": "files/skills/code-navigation/SKILL.md",
+      "role": "source",
+      "sha256": "508e81019c4d1a715a79e7971fb32e0c19d3e576214a3571cc10dff9edaf20ee",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/code-navigation/start_serena.py",
+      "role": "source",
+      "sha256": "f40db4e27f39b94b34b848027c2428c2ae86cb8be9503363f0573025698a87eb",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/code-navigation/test_start_serena.py",
+      "role": "source",
+      "sha256": "7cbf072288cc7c76cc739cbca10587dc8d081f88087255c24b858e158cff5367",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/prompts/scripts.md",
+      "role": "source",
+      "sha256": "4f91b274b8f1a7ece44890fe23565d2d9af4c6bd253f596976fcf22638876396",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/prompts/takeover.md",
+      "role": "source",
+      "sha256": "7af6341f0cb4d731af2ff1974d243e27759aaecc6923e708c49c01d03449c331",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/script-library/SKILL.md",
+      "role": "source",
+      "sha256": "a0d45a6b4c7a76119eb9107e2f441895e78a01ecc26af92c6c4a9d27ccb0d4c5",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/script-library/library.py",
+      "role": "source",
+      "sha256": "62c8a22c80a00d3e8a43ec609ad4e623d5fb1513dc862296b7f4dfaf08f50a8f",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/script-library/test_library.py",
+      "role": "source",
+      "sha256": "fecccb3a4e31323ac7b4dd16ce0239ae5fc7ee95c606b3abe58a49752211c4bd",
+      "source": "project-authored"
+    }
+  ]
+}

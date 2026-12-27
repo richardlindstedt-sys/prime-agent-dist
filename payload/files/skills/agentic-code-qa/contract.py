@@ -1,0 +1,1908 @@
+#!/usr/bin/env python3
+"""Keep a task's done-contract: acceptance criteria and their evidence.
+
+Stdlib only. A contract is a JSON file committed with the work under
+<repo>/.prime/agent/contracts/<YYYY-MM-DD>-<slug>.json. `report` is the single
+check of "done": it passes only when every criterion is passed or n/a and every
+part of the request has a criterion. `new` also adds a criterion for each
+documentation source that the project-docs skill finds, one for the checks that
+repo_scan.py finds and one for a missing ENVIRONMENT.md. `run` executes a check and stores its result; what it
+needs to repeat the check stays in the Git directory and is never committed.
+
+The only subprocesses are `git` and, for `run`, the given command. Nothing else
+here uses the network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import runpy
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import urlsplit
+
+CONTRACTS_DIR = ".prime/agent/contracts"
+VERSIONS = (1, 2)  # 2 adds the plan: request, out_of_scope, decisions, for, check
+STATUSES = ("pending", "passed", "failed", "blocked", "unknown", "n/a")
+DONE_STATUSES = ("passed", "n/a")
+TEXT_MAX = 300
+SLUG_MAX = 64
+ABANDONED_AFTER = timedelta(days=14)
+SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+FILE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.json")
+ISSUE_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*")
+# Surrogates stand for bytes that are not UTF-8; they cannot be stored or printed.
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+# Contracts are committed and pushed, so text that looks private is refused.
+# A placeholder or a number instead of a name is a web route: /Users/{id}/avatar.
+PATH_START = r"(?:(?<![\w.~-])|(?<=[\s'\"]-\w))"  # also directly after -I or -L
+HOME_RE = re.compile(
+    PATH_START + r"(?:/(?:home|Users)/(?![{:<]|\d+/)[^/\s]+/|/root/)"
+    r"|[A-Za-z]:\\(?i:users)\\[^\\\s]*"
+)
+# In a command, where hiding too much does no harm: without the last slash too.
+COMMAND_HOME_RE = re.compile(
+    PATH_START + r"(?:/(?:home|Users)/(?![{:<])['\"]*[^/\s'\"]+|/root(?![\w.-]))+"
+    r"|[A-Za-z]:\\(?i:users)\\[^\\\s'\"]*"
+)
+ROUTE_RE = re.compile(r"\b(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+/\S*")
+SECRET_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY"
+    r"|\b(?:gh[oprsu]_|github_pat_|glpat-|sk-|hf_)[A-Za-z0-9_-]{20,}"
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|\bnpm_[A-Za-z0-9]{36}|\bpypi-[A-Za-z0-9_-]{40,}|\bxox[a-z]-[A-Za-z0-9-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ"
+    r"|://[^/\s:@]+:[^/\s@]+@"
+    # NAME=value and "name": "value", also with escaped quotes.
+    r"|(?i:password|passwd|secret|token|(?:api|access|private|secret)[_-]?key)"
+    r"[\\\"']*\s*[=:]\s*[\\\"']*"
+    r"(?:(?=[A-Za-z+_=-]*[0-9])(?=[0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{12,}"
+    # Base64 can contain a slash; a path hardly ever looks like this.
+    r"|(?=[^\s0-9]*[0-9])(?=[^\sa-z]*[a-z])(?=[^\sA-Z]*[A-Z])[A-Za-z0-9+/]{30,})"
+    r"|(?i:authorization[\\\"']*\s*[=:]\s*[\\\"']*(?:bearer|token|basic))\s+"
+    r"(?=[^\s0-9=]*[0-9=])[\w+/.=~-]{12,}"
+    # curl -u name:password
+    r"|(?<!\S)(?:-[A-Za-z]*u|--user)[\s=]*[\\\"']*[^\s:\"']+:"
+    r"(?=[^\s0-9]*[0-9])(?=[^\sA-Za-z]*[A-Za-z])[^\s\"'$]{8,}"
+)
+REQUIRED_KEYS = ("version", "title", "created", "criteria")
+OPTIONAL_KEYS = ("issue",)
+CRITERION_KEYS = ("id", "text", "status", "evidence")
+PLAN_LISTS = {
+    "request": "request part",
+    "out_of_scope": "out of scope item",
+    "decisions": "decision",
+}
+PLAN_KEYS = ("for", "text", "check")  # of a criterion in a plan
+PLAN_FORM = (
+    '{"title": "...", "request": ["part 1"], "out_of_scope": [], "decisions": [], '
+    '"criteria": [{"for": "r1", "text": "...", "check": "..."}]}'
+)
+PART_RE = re.compile(r"r([1-9][0-9]{0,3})")
+FOR_WORDS = ("docs", "risk", "gate", "environment")
+DOCS_SCRIPT = Path(__file__).resolve().parents[1] / "project-docs" / "docs_sources.py"
+DOCS_CRITERION = (
+    'follows documentation source "{}" (evidence: pages read with revision or date '
+    "and the rules applied, or why none applies)"
+)
+DOCS_CONFIG_CRITERION = (
+    "documentation source configuration is valid and its rules are followed"
+)
+SCAN_SCRIPT = Path(__file__).resolve().parent / "repo_scan.py"
+GATE_CRITERION = (
+    "the project's own checks pass (found: {}; run those that the project requires)"
+)
+ENVIRONMENT_FILE = "ENVIRONMENT.md"
+DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc"}
+AGENT_NAMES = {"AGENTS.md", "CLAUDE.md", "SKILL.md"}
+ENVIRONMENT_CRITERION = (
+    f"{ENVIRONMENT_FILE} describes where the project runs, as ENGINEERING.md says "
+    "(n/a with the reason when this repository must not get one)"
+)
+CHECK_NAME_RE = re.compile(
+    r"(?:^|[-_.:/])(?:tests?|checks?|ci|verify|lint|gate|type-?check)(?:$|[-_.:/])",
+    re.I,
+)
+NOT_CHECK_RE = re.compile(r"(?:^|[-_.:/])(?:watch|fix)(?:$|[-_.:/])", re.I)
+# Names come from the repository, so only plain ones get into a contract.
+PLAIN_NAME_RE = re.compile(r"[\w@+.:/-]{1,80}")
+# `new` adds these criteria itself, so they do not show that the request is met.
+AUTOMATIC_TEXTS = (
+    DOCS_CRITERION.partition("{")[0],
+    DOCS_CONFIG_CRITERION,
+    GATE_CRITERION.partition("{")[0],
+    ENVIRONMENT_CRITERION,
+)
+# A model rarely asks for the next step by itself, so every result points to it.
+NEXT_STEP = (
+    "For the next step, run: python3 ~/.prime/agent/skills/agentic-code-qa/"
+    "next_step.py --contract {}"
+)
+RUNS_DIR = "prime-agent-contract"  # in the Git directory
+NEXT_DIR = "prime-agent-next"  # there too: what next_step.py remembers
+UNKNOWN_FILES = "(unknown, the tested commit is gone)"
+RUN_KEYS = {"argv", "folder", "exit", "time", "evidence", "head", "files", "wrote"}
+SHOWN_COMMAND_MAX = 180
+SHOWN_FOLDER_MAX = 60
+OUTPUT_LINES = 40
+OUTPUT_BYTES = 64_000
+NAMES_SHOWN = 5
+MORE_CHECKS_SHOWN = 40
+# Not worth hashing or staging when a repository forgot to ignore them.
+GENERATED_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
+GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
+
+
+class ContractError(Exception):
+    pass
+
+
+@dataclass
+class Repo:
+    root: Path
+    is_git: bool
+
+    @property
+    def contracts_dir(self) -> Path:
+        return self.root / CONTRACTS_DIR
+
+
+@dataclass
+class Result:
+    code: int
+    data: dict[str, Any]
+    text: str
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Job:
+    """A command and the criteria that its result proves."""
+
+    ids: list[str]
+    argv: list[str]
+    folder: str  # relative to the repository root
+
+
+@dataclass
+class Changes:
+    """What differs from HEAD, without the contracts."""
+
+    head: str | None
+    staged: dict[str, str | None]  # blob ID in the index, None when deleted
+    unstaged: set[str]  # the working tree differs from the index, or untracked
+    untracked: set[str]
+
+
+def _git(
+    cwd: Path, *args: str, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed git command, no shell
+            [*GIT, *args],
+            cwd=cwd,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1"),
+            input=stdin and stdin.encode("utf-8", "surrogateescape"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ContractError(f"cannot run git: {exc}") from exc
+    # Not in text mode, which would change a carriage return in a file name.
+    out, err = (
+        s.decode("utf-8", "surrogateescape") for s in (proc.stdout, proc.stderr)
+    )
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def find_repo(start: str | Path | None = None) -> Repo:
+    """Return the Git toplevel of start (default cwd), or start itself."""
+    base = Path.cwd() if start is None else Path(start)
+    if not base.is_dir():
+        raise ContractError(f"not a directory: {base}")
+    try:
+        proc = _git(base, "rev-parse", "--show-toplevel")
+    except ContractError:
+        return Repo(base.resolve(), False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return Repo(base.resolve(), False)
+    return Repo(Path(proc.stdout.rstrip("\n")).resolve(), True)
+
+
+def _is_private(text: str) -> bool:
+    """Whether text names a home folder. `GET /home/feed/` is a web route."""
+    home = str(Path.home())
+    return (home not in ("", "/") and home in text) or bool(
+        HOME_RE.search(ROUTE_RE.sub(" ", text))
+    )
+
+
+def validate_text(value: str, what: str) -> str:
+    """Return stripped, short, single-line text without private paths or secrets."""
+    text = value.strip()
+    if not text:
+        raise ContractError(f"{what} must not be empty")
+    if len(text) > TEXT_MAX:
+        raise ContractError(
+            f"{what} is {len(text)} characters; keep it to {TEXT_MAX} or fewer "
+            "(a short summary, not raw tool output)"
+        )
+    if CONTROL_RE.search(text):
+        raise ContractError(f"{what} must be a single line without control characters")
+    if _is_private(text):
+        raise ContractError(
+            f"{what} contains a private home path; use repo-relative paths, and "
+            "write a web route with its method, such as GET /home/feed/"
+        )
+    if SECRET_RE.search(text):
+        raise ContractError(
+            f"{what} looks like it contains a secret; describe the result without it"
+        )
+    return text
+
+
+def validate_slug(slug: str) -> str:
+    if len(slug) > SLUG_MAX or SLUG_RE.fullmatch(slug) is None:
+        raise ContractError(
+            f"invalid slug {slug!r}: use lowercase letters, digits and single "
+            f"hyphens, at most {SLUG_MAX} characters"
+        )
+    return slug
+
+
+def validate_issue(value: str) -> str:
+    """Accept owner/repo#n or an https URL without credentials."""
+    issue = validate_text(value, "issue")
+    if ISSUE_REF_RE.fullmatch(issue):
+        return issue
+    parts = urlsplit(issue)
+    if (
+        parts.scheme == "https"
+        and parts.hostname
+        and "@" not in parts.netloc
+        and " " not in issue
+    ):
+        return issue
+    raise ContractError(
+        f"invalid issue {issue!r}: use owner/repo#n or an https URL without credentials"
+    )
+
+
+def parse_for(value: str, parts: int) -> list[str]:
+    """Split a criterion's "r1, docs" and check that each request part exists."""
+    names = [name.strip() for name in value.split(",")]
+    for name in names:
+        match = PART_RE.fullmatch(name)
+        if match and not parts:
+            raise ContractError(
+                f"'for' names {name!r}, but the contract has no request parts yet; "
+                'give them as "request" in the same plan'
+            )
+        if name not in FOR_WORDS and (match is None or int(match[1]) > parts):
+            raise ContractError(
+                f"'for' names {name!r}; use a comma-separated list of request parts "
+                f"(there are {parts}: r1, r2, ...), {', '.join(FOR_WORDS)}"
+            )
+    return list(dict.fromkeys(names))
+
+
+def _parse_plan_lists(data: dict[str, Any]) -> None:
+    for key in PLAN_LISTS:
+        items = data.get(key, [])
+        if not isinstance(items, list) or not all(
+            isinstance(item, str) and item.strip() for item in items
+        ):
+            raise ContractError(f"{key!r} must be an array of non-empty strings")
+
+
+def parse_contract(data: Any) -> dict[str, Any]:
+    """Validate decoded contract JSON and return it. Raises ContractError."""
+    if not isinstance(data, dict):
+        raise ContractError("contract must be a JSON object")
+    if "version" in data and data["version"] not in VERSIONS:
+        raise ContractError(f"unsupported version {data['version']!r}")
+    planned = data.get("version") == 2
+    allowed = {*REQUIRED_KEYS, *OPTIONAL_KEYS, *(PLAN_LISTS if planned else ())}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ContractError(f"unknown key(s): {', '.join(unknown)}")
+    missing = [key for key in REQUIRED_KEYS if key not in data]
+    if missing:
+        raise ContractError(f"missing key(s): {', '.join(missing)}")
+    _parse_plan_lists(data)
+    if not isinstance(data["title"], str) or not data["title"].strip():
+        raise ContractError("'title' must be a non-empty string")
+    created = data["created"]
+    try:
+        datetime.fromisoformat(created)
+    except (TypeError, ValueError):
+        raise ContractError("'created' must be an ISO 8601 timestamp") from None
+    if "issue" in data:
+        if not isinstance(data["issue"], str):
+            raise ContractError("'issue' must be a string")
+        validate_issue(data["issue"])
+    criteria = data["criteria"]
+    if not isinstance(criteria, list):
+        raise ContractError("'criteria' must be an array")
+    seen: set[str] = set()
+    optional = {"for", "check"} if planned else set()
+    for index, item in enumerate(criteria):
+        label = f"criteria[{index}]"
+        if not isinstance(item, dict) or set(item) - optional != set(CRITERION_KEYS):
+            raise ContractError(
+                f"{label} must be an object with keys {', '.join(CRITERION_KEYS)}"
+                + (" and optionally for, check" if planned else "")
+            )
+        if not all(isinstance(value, str) for value in item.values()):
+            raise ContractError(f"{label}: all values must be strings")
+        if "for" in item:
+            try:
+                parse_for(item["for"], len(data.get("request", [])))
+            except ContractError as exc:
+                raise ContractError(f"{label}: {exc}") from None
+        if not item.get("check", "-").strip():
+            raise ContractError(f"{label}: 'check' must not be empty")
+        if re.fullmatch(r"c[1-9][0-9]*", item["id"]) is None:
+            raise ContractError(f"{label}: invalid id {item['id']!r}")
+        if item["id"] in seen:
+            raise ContractError(f"{label}: duplicate id {item['id']!r}")
+        seen.add(item["id"])
+        if not item["text"].strip():
+            raise ContractError(f"{label}: 'text' must not be empty")
+        if item["status"] not in STATUSES:
+            raise ContractError(f"{label}: invalid status {item['status']!r}")
+        if item["status"] != "pending" and not item["evidence"].strip():
+            raise ContractError(f"{label}: status {item['status']!r} requires evidence")
+    return data
+
+
+def open_criteria(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    return [c for c in contract["criteria"] if c["status"] not in DONE_STATUSES]
+
+
+def _for(criterion: dict[str, Any]) -> list[str]:
+    return [name.strip() for name in criterion.get("for", "").split(",")]
+
+
+def _is_automatic(criterion: dict[str, Any]) -> bool:
+    return set(_for(criterion)) <= {"docs", "gate", "environment"} or criterion[
+        "text"
+    ].startswith(AUTOMATIC_TEXTS)
+
+
+def _parts_without(
+    criteria: list[dict[str, Any]], contract: dict[str, Any]
+) -> list[str]:
+    """Request parts that none of the criteria is for."""
+    covered = {name for criterion in criteria for name in _for(criterion)}
+    parts = [f"r{n}" for n in range(1, len(contract.get("request", [])) + 1)]
+    return [part for part in parts if part not in covered]
+
+
+def plan_gaps(contract: dict[str, Any]) -> list[str]:
+    """What keeps the contract open besides its open criteria."""
+    criteria = contract["criteria"]
+    gaps = [f"{part} has no criterion" for part in _parts_without(criteria, contract)]
+    if (
+        criteria
+        and not open_criteria(contract)
+        and not any(c["status"] == "passed" and not _is_automatic(c) for c in criteria)
+    ):
+        gaps.append("no requested criterion has passed")
+    return gaps
+
+
+def is_done(contract: dict[str, Any], gaps: list[str]) -> bool:
+    return bool(contract["criteria"]) and not open_criteria(contract) and not gaps
+
+
+def only_blocked(contract: dict[str, Any], gaps: list[str]) -> bool:
+    """Everything is finished except what waits for the user."""
+    statuses = {c["status"] for c in open_criteria(contract)}
+    return statuses == {"blocked"} and not gaps
+
+
+def _load_text(text: str, label: str) -> dict[str, Any]:
+    try:
+        return parse_contract(json.loads(text))
+    except json.JSONDecodeError as exc:
+        raise ContractError(f"invalid JSON in {label}: {exc}") from None
+    except ContractError as exc:
+        raise ContractError(f"invalid contract {label}: {exc}") from None
+
+
+def load_contract(path: Path, label: str) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ContractError(f"{label} is a symbolic link; it is not read")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ContractError(f"cannot read {label}: {exc}") from None
+    return _load_text(text, label)
+
+
+def _file_mode(path: Path) -> int:
+    try:
+        return path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        return 0o666 & ~mask
+
+
+def write_contract(path: Path, contract: dict[str, Any]) -> None:
+    _write_text(path, json.dumps(contract, indent=2, ensure_ascii=False) + "\n")
+
+
+def _write_text(path: Path, text: str) -> None:
+    """Write atomically: temp file in the same directory, then os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = _file_mode(path)
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def _refuse_symlinked_dir(repo: Repo) -> None:
+    """Keep contracts inside the repository: never follow a symlinked directory."""
+    path = repo.root
+    for part in Path(CONTRACTS_DIR).parts:
+        path = path / part
+        if path.is_symlink():
+            raise ContractError(
+                f"{path.relative_to(repo.root).as_posix()} is a symbolic link; "
+                "contracts must stay inside the repository"
+            )
+
+
+@contextmanager
+def locked(repo: Repo) -> Generator[None, None, None]:
+    """Let one process at a time read and rewrite contracts.
+
+    The folder itself is locked, so no lock file can end up in a commit.
+    """
+    _refuse_symlinked_dir(repo)
+    if not repo.contracts_dir.is_dir():
+        yield
+        return
+    folder = os.open(repo.contracts_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with suppress(OSError):  # some network file systems cannot lock a folder
+            fcntl.flock(folder, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(folder)
+
+
+def worktree_names(repo: Repo) -> list[str]:
+    """Regular contract files; symbolic links are skipped."""
+    _refuse_symlinked_dir(repo)
+    try:
+        entries = sorted(repo.contracts_dir.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ContractError(f"cannot list {CONTRACTS_DIR}: {exc}") from None
+    return [
+        p.name
+        for p in entries
+        if FILE_RE.fullmatch(p.name) and not p.is_symlink() and p.is_file()
+    ]
+
+
+def _staged_names(repo: Repo) -> list[str]:
+    proc = _git(repo.root, "ls-files", "-z", "--cached", "--", f"{CONTRACTS_DIR}/")
+    if proc.returncode != 0:
+        raise ContractError(f"git ls-files failed: {proc.stderr.strip()}")
+    names = []
+    for rel in proc.stdout.split("\0"):
+        parent, _, name = rel.rpartition("/")
+        if parent == CONTRACTS_DIR and FILE_RE.fullmatch(name):
+            names.append(name)
+    return sorted(names)
+
+
+def resolve_name(names: list[str], ref: str, where: str = "") -> str:
+    """Match a file name, an exact slug, or a unique hyphen-bounded suffix."""
+    name = Path(ref).name
+    if name.endswith(".json"):
+        if name in names:
+            return name
+        raise ContractError(f"no {where}contract file named {name}")
+    exact = [n for n in names if _slug_of(n) == name]
+    if len(exact) == 1:
+        return exact[0]
+    matches = exact or [
+        n for n in names if n[:-5] == name or n[:-5].endswith("-" + name)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ContractError(f"no {where}contract matches {ref!r}; run `list`")
+    raise ContractError(f"{ref!r} is ambiguous: {', '.join(matches)}")
+
+
+def _slug_of(name: str) -> str:
+    match = FILE_RE.fullmatch(name)
+    return match.group(2) if match else ""
+
+
+def _rel(name: str) -> str:
+    return f"{CONTRACTS_DIR}/{name}"
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone().replace(microsecond=0)
+
+
+def _cell(value: str) -> str:
+    return value.replace("|", "\\|") or " "
+
+
+def _some(names: list[str], count: int = NAMES_SHOWN) -> str:
+    more = f" and {len(names) - count} more" if len(names) > count else ""
+    return ", ".join(names[:count]) + more
+
+
+def _printable(text: str) -> str:
+    """One line that can be printed and stored, whatever a file name contains."""
+    return CONTROL_RE.sub(" ", text)
+
+
+def _plan_lines(contract: dict[str, Any]) -> list[str]:
+    lines = []
+    for key in PLAN_LISTS:
+        items = contract.get(key)
+        if not items:
+            continue
+        lines += ["", f"{key.replace('_', ' ').capitalize()}:"]
+        for number, item in enumerate(items, 1):
+            lines.append(f"- r{number}: {item}" if key == "request" else f"- {item}")
+    return lines
+
+
+def _criterion_text(criterion: dict[str, Any]) -> str:
+    notes = []
+    if "for" in criterion:
+        notes.append(f"for {criterion['for']}")
+    if "check" in criterion:
+        notes.append(f"check: {criterion['check']}")
+    return criterion["text"] + (f" ({'; '.join(notes)})" if notes else "")
+
+
+def _done_line(contract: dict[str, Any]) -> str:
+    criteria = contract["criteria"]
+    line = f"**Done:** all {len(criteria)} criteria are passed or n/a."
+    skipped = [c["id"] for c in criteria if c["status"] == "n/a"]
+    if skipped:
+        line += f" Not applicable: {', '.join(skipped)}."
+    passed = [c for c in criteria if c["status"] == "passed"]
+    left_out = _parts_without(passed, contract)
+    if left_out:
+        line += f" Request parts with only n/a criteria: {', '.join(left_out)}."
+    return line
+
+
+def render_report(
+    contract: dict[str, Any],
+    rel: str,
+    staged: bool,
+    proofs: dict[str, str],
+    gaps: list[str],
+) -> str:
+    """Markdown suitable for an issue or pull request comment."""
+    lines = [f"## Contract: {contract['title']}", ""]
+    if "issue" in contract:
+        lines.append(f"Issue: {contract['issue']}")
+    lines.append(f"File: `{rel}`" + (" (staged)" if staged else ""))
+    lines += _plan_lines(contract)
+    lines += ["", "| ID | Status | Criterion | Evidence |", "| --- | --- | --- | --- |"]
+    for c in contract["criteria"]:
+        proof = f" ({proofs[c['id']]})" if c["id"] in proofs else ""
+        cells = (c["id"], c["status"] + proof, _criterion_text(c), c["evidence"])
+        lines.append("| " + " | ".join(_cell(v) for v in cells) + " |")
+    lines.append("")
+    if is_done(contract, gaps):
+        lines.append(_done_line(contract))
+    elif not contract["criteria"]:
+        lines.append("**Open:** the contract has no criteria.")
+    else:
+        names = [f"{c['id']} ({c['status']})" for c in open_criteria(contract)]
+        lines.append(f"**Open:** {', '.join(names + gaps)}.")
+        if only_blocked(contract, gaps):
+            lines.append("Only blocked work remains.")
+    return "\n".join(lines)
+
+
+def _summary(contract: dict[str, Any], gaps: list[str]) -> dict[str, Any]:
+    total = len(contract["criteria"])
+    done_count = total - len(open_criteria(contract))
+    return {
+        "title": contract["title"],
+        "issue": contract.get("issue"),
+        "created": contract["created"],
+        "done": is_done(contract, gaps),
+        "criteria_done": done_count,
+        "criteria_total": total,
+        "open": [c["id"] for c in open_criteria(contract)],
+        "gaps": gaps,
+        "only_blocked": only_blocked(contract, gaps),
+    }
+
+
+def docs_criteria(start: Path) -> tuple[list[str], list[str]]:
+    """Return a criterion per configured documentation source, and warnings."""
+    if not DOCS_SCRIPT.is_file():
+        return [], []
+    found = runpy.run_path(str(DOCS_SCRIPT))["resolve_sources"](start)
+    warnings = [f"warning: documentation sources: {e}" for e in found["errors"]]
+    criteria = [DOCS_CONFIG_CRITERION] if found["errors"] else []
+    for number, source in enumerate(found["sources"], 1):
+        label = source["label"]
+        for note in (source.get("problem"), source.get("hint")):
+            if note:
+                warnings.append(f'warning: documentation source "{label}": {note}')
+        try:
+            criteria.append(validate_text(DOCS_CRITERION.format(label), "criterion"))
+        except ContractError:  # a name that must not be committed
+            criteria.append(DOCS_CRITERION.format(f"{source['type']} source {number}"))
+    return criteria, warnings
+
+
+def project_checks(repo: Repo) -> tuple[list[str], list[str]]:
+    """The project's own check commands and, without any, its test folders.
+
+    Returns (commands, what to show for them).
+    """
+    scan = runpy.run_path(str(SCAN_SCRIPT))
+    # It shortens its lists for display, which could hide the one check among them.
+    scan["manifests"].__globals__["MAX_ITEMS"] = sys.maxsize
+    files, _ = scan["list_files"](repo.root, repo.is_git)
+    manifests = scan["manifests"](repo.root, files)
+    kinds = {item["kind"] for item in manifests}
+    node = next((n for n in ("pnpm", "yarn", "bun") if f"{n} lockfile" in kinds), "npm")
+    tools = {"scripts": f"{node} run ", "targets": "make ", "recipes": "just "}
+    found = [("", name, "") for name in scan["scripts"](repo.root)]
+    found += [
+        (tool, name, item["path"].rpartition("/")[0])
+        for item in manifests
+        for key, tool in tools.items()
+        for name in item.get(key, [])
+    ]
+    commands, shown = [], []
+    for tool, name, folder in found:
+        plain = all(PLAIN_NAME_RE.fullmatch(part) for part in (name, folder or "."))
+        if plain and CHECK_NAME_RE.search(name) and not NOT_CHECK_RE.search(name):
+            commands.append(tool + name)
+            shown.append(commands[-1] + (f" in {folder}" if folder else ""))
+    if not shown:
+        folders = filter(PLAIN_NAME_RE.fullmatch, scan["test_dirs"](files))
+        shown = [f"tests in {folder}/" for folder in folders]
+    return commands, shown
+
+
+def _names_command(criterion: dict[str, Any], commands: list[str]) -> bool:
+    text = f"{criterion['text']} {criterion.get('check', '')}"
+    for command in commands:
+        words = re.escape(command).replace(r"\ run\ ", r"\ (?:run\ )?")
+        if re.search(rf"(?<![\w/-])(?:\./)?{words}(?![\w-]|[.:/]\w)", text):
+            return True
+    return False
+
+
+def gate_criteria(
+    repo: Repo, planned: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """Return a criterion for the project's own checks, if needed, and messages."""
+    if any("gate" in _for(criterion) for criterion in planned):
+        return [], []
+    try:
+        commands, shown = project_checks(repo)
+        if any(_names_command(criterion, commands) for criterion in planned):
+            return [], []
+        if shown:
+            count = NAMES_SHOWN
+            while count > 1 and len(_some(shown, count)) > TEXT_MAX // 2:
+                count -= 1
+            text = GATE_CRITERION.format(_some(shown, count))
+            more = _some(shown[count:], MORE_CHECKS_SHOWN)
+            notes = [f"note: project checks: also found {more}"] if more else []
+            return [validate_text(text, "project checks")], notes
+        reason = "no check command or test folder found"
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        reason = _printable(f"the search failed with {type(exc).__name__}: {exc}")
+    return [], [
+        f"warning: project checks: {reason}; if the project has checks, add a "
+        "criterion for them"
+    ]
+
+
+def environment_criteria(repo: Repo, planned: list[dict[str, Any]]) -> list[str]:
+    """Return a criterion for a missing environment file, unless one is planned."""
+    exists = (repo.root / ENVIRONMENT_FILE).is_file()
+    if exists or any(_about_environment(criterion) for criterion in planned):
+        return []
+    return [ENVIRONMENT_CRITERION]
+
+
+def _about_environment(criterion: dict[str, Any]) -> bool:
+    text = f"{criterion['text']} {criterion.get('check', '')}"
+    return "environment" in _for(criterion) or ENVIRONMENT_FILE in text
+
+
+def environment_gaps(repo: Repo, contract: dict[str, Any], staged: bool) -> list[str]:
+    """Name changed files that say what the project runs on, when nothing in the
+    change or in the contract shows that the environment file still holds."""
+    exists = (repo.root / ENVIRONMENT_FILE).is_file()
+    if staged:
+        found_file = _git(repo.root, "cat-file", "-e", f":{ENVIRONMENT_FILE}")
+        exists = found_file.returncode == 0
+    criteria = contract["criteria"]
+    if not exists and any(
+        "environment" in _for(c) and c["status"] == "passed" for c in criteria
+    ):
+        where = "staged" if staged else "in the root of the project"
+        return [f"{ENVIRONMENT_FILE} is not {where}, although its criterion is passed"]
+    if not repo.is_git or any(_about_environment(criterion) for criterion in criteria):
+        return []
+    is_environment_file = runpy.run_path(str(SCAN_SCRIPT))["is_environment_file"]
+    changes = read_changes(repo)
+    paths = set(changes.staged) | (set() if staged else changes.unstaged)
+    if not exists:
+        return [f"{ENVIRONMENT_FILE} was removed"] if ENVIRONMENT_FILE in paths else []
+    found = {path for path in paths if is_environment_file(path)}
+    if not found or ENVIRONMENT_FILE in paths:
+        return []
+    return [
+        f"{_names(found)} changed, but not {ENVIRONMENT_FILE} (update it, or add and "
+        "close a criterion that names it and says why it still holds)"
+    ]
+
+
+def read_plan(source: str, allowed: set[str]) -> dict[str, Any]:
+    """Read the JSON object of `--from`."""
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text("utf-8")
+        plan = json.loads(text)
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"cannot read the plan: {exc}") from None
+    if not isinstance(plan, dict):
+        raise ContractError(f"the plan must be a JSON object: {PLAN_FORM}")
+    unknown = sorted(set(plan) - allowed)
+    if unknown:
+        raise ContractError(
+            f"the plan has unknown key(s) {', '.join(unknown)}; "
+            f"allowed here: {', '.join(sorted(allowed))}"
+        )
+    return plan
+
+
+def plan_lists(plan: dict[str, Any], known_parts: int = 0) -> dict[str, list[Any]]:
+    """Validate the lists of a plan. known_parts are already in the contract."""
+    lists: dict[str, list[Any]] = {}
+    for key, what in PLAN_LISTS.items():
+        items = plan.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+            raise ContractError(f"plan: {key!r} must be an array of strings")
+        lists[key] = [validate_text(i, f"{what} {n}") for n, i in enumerate(items, 1)]
+    criteria = plan.get("criteria", [])
+    if not isinstance(criteria, list):
+        raise ContractError(f"plan: 'criteria' must be an array: {PLAN_FORM}")
+    parts = known_parts + len(lists["request"])
+    lists["criteria"] = [
+        _plan_criterion(item, f"criterion {n}", parts)
+        for n, item in enumerate(criteria, 1)
+    ]
+    return lists
+
+
+def _plan_criterion(item: Any, what: str, parts: int) -> dict[str, str]:
+    if (
+        not isinstance(item, dict)
+        or set(item) != set(PLAN_KEYS)
+        or not all(isinstance(value, str) for value in item.values())
+    ):
+        raise ContractError(
+            f"plan: {what} needs exactly the strings for, text and check, such as "
+            '{"for": "r1", "text": "...", "check": "..."}'
+        )
+    try:
+        names = parse_for(item["for"], parts)
+    except ContractError as exc:
+        raise ContractError(f"plan: {what}: {exc}") from None
+    return {
+        "for": ", ".join(names),
+        "text": validate_text(item["text"], what),
+        "check": validate_text(item["check"], f"{what} check"),
+    }
+
+
+def _numbered(items: list[dict[str, str]], first: int) -> list[dict[str, Any]]:
+    return [
+        {"id": f"c{number}", **item, "status": "pending", "evidence": ""}
+        for number, item in enumerate(items, first)
+    ]
+
+
+def _short_items(criteria: list[str]) -> list[dict[str, str]]:
+    return [
+        {"text": validate_text(text, f"criterion {number}")}
+        for number, text in enumerate(criteria, 1)
+    ]
+
+
+def _criterion_lines(criteria: list[dict[str, Any]], prefix: str) -> list[str]:
+    lines = []
+    for item in criteria:
+        purpose = f" [{item['for']}]" if "for" in item else ""
+        lines.append(f"  {prefix}{item['id']}{purpose}: {item['text']}")
+    return lines
+
+
+def _uncovered_warnings(contract: dict[str, Any], slug: str) -> list[str]:
+    uncovered = _parts_without(contract["criteria"], contract)
+    if not uncovered:
+        return []
+    return [
+        f"warning: no criterion for {', '.join(uncovered)}; the contract stays open "
+        f"until you add one with `add {slug} --from FILE|-`"
+    ]
+
+
+def cmd_new(
+    repo: Repo,
+    slug: str,
+    title: str,
+    items: list[dict[str, str]],
+    lists: dict[str, list[Any]] | None,
+    issue: str | None,
+    docs_start: Path | None,
+) -> Result:
+    """Create a contract. lists are those of a plan, None for the short form."""
+    validate_slug(slug)
+    docs, warnings = docs_criteria(docs_start) if docs_start else ([], [])
+    gate, gate_warnings = gate_criteria(repo, items)
+    warnings += gate_warnings
+    # The short form is for small tasks, which need not start the file.
+    env = environment_criteria(repo, items) if lists is not None else []
+    for name, texts in (("docs", docs), ("gate", gate), ("environment", env)):
+        extra = {} if lists is None else {"for": name}
+        items = items + [{**extra, "text": text} for text in texts]
+    contract: dict[str, Any] = {
+        "version": 1 if lists is None else 2,
+        "title": validate_text(title, "title"),
+        "created": _now().isoformat(),
+    }
+    if issue is not None:
+        contract["issue"] = validate_issue(issue)
+    contract.update({key: lists[key] for key in PLAN_LISTS if lists and lists[key]})
+    contract["criteria"] = _numbered(items, 1)
+    name = f"{contract['created'][:10]}-{slug}.json"
+    _refuse_symlinked_dir(repo)
+    repo.contracts_dir.mkdir(parents=True, exist_ok=True)
+    with locked(repo):
+        existing = [n for n in worktree_names(repo) if _slug_of(n) == slug]
+        if existing:
+            raise ContractError(f"a contract for slug {slug!r} exists: {existing[0]}")
+        write_contract(repo.contracts_dir / name, contract)
+    warnings += _uncovered_warnings(contract, slug)
+    if not repo.is_git:
+        warnings.append(
+            f"warning: {repo.root} is not a Git repository; the contract cannot "
+            "be committed with the work"
+        )
+    elif _git(repo.root, "check-ignore", "-q", "--", _rel(name)).returncode == 0:
+        warnings.append(
+            f"warning: {_rel(name)} is ignored by Git; contracts are committed "
+            "with the work, so fix the ignore rule"
+        )
+    text = [f"Created {_rel(name)}", *_criterion_lines(contract["criteria"], "")]
+    return Result(
+        0,
+        {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
+        "\n".join(text),
+        warnings,
+    )
+
+
+def _load_worktree(repo: Repo, ref: str) -> tuple[str, dict[str, Any]]:
+    name = resolve_name(worktree_names(repo), ref)
+    return name, load_contract(repo.contracts_dir / name, _rel(name))
+
+
+def cmd_add(
+    repo: Repo, ref: str, criteria: list[str], plan: dict[str, Any] | None
+) -> Result:
+    """Add criteria or, with a plan, also request parts and the other lists."""
+    with locked(repo):
+        name, contract = _load_worktree(repo, ref)
+        items = _short_items(criteria)
+        if plan is not None:
+            lists = plan_lists(plan, len(contract.get("request", [])))
+            if not any(lists.values()):
+                raise ContractError(f"the plan adds nothing: {PLAN_FORM}")
+            items = lists["criteria"]
+            old = contract.pop("criteria")
+            contract["version"] = 2
+            for key in PLAN_LISTS:
+                if lists[key]:
+                    contract[key] = contract.get(key, []) + lists[key]
+            contract["criteria"] = old  # stays the last key of the file
+        numbers = [int(c["id"][1:]) for c in contract["criteria"]]
+        added = _numbered(items, max(numbers, default=0) + 1)
+        contract["criteria"].extend(added)
+        write_contract(repo.contracts_dir / name, contract)
+    warnings = _uncovered_warnings(contract, ref)
+    return Result(
+        0,
+        {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
+        "\n".join([f"Updated {_rel(name)}", *_criterion_lines(added, "added ")]),
+        warnings,
+    )
+
+
+def cmd_set(
+    repo: Repo, ref: str, criterion_id: str, status: str, evidence: str | None
+) -> Result:
+    with locked(repo):
+        name, contract = _load_worktree(repo, ref)
+        matches = _criteria_with(contract, name, [criterion_id])
+        if status != "pending" and (evidence is None or not evidence.strip()):
+            raise ContractError(f"status {status!r} requires --evidence")
+        matches[0]["status"] = status
+        matches[0]["evidence"] = (
+            validate_text(evidence, "evidence") if evidence and evidence.strip() else ""
+        )
+        write_contract(repo.contracts_dir / name, contract)
+    return Result(
+        0,
+        {"ok": True, "path": _rel(name), "contract": contract},
+        f"Updated {_rel(name)}: {criterion_id} is {status}",
+    )
+
+
+def _criteria_with(
+    contract: dict[str, Any], name: str, ids: list[str]
+) -> list[dict[str, Any]]:
+    known = {c["id"]: c for c in contract["criteria"]}
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        raise ContractError(f"{_rel(name)} has no criterion {', '.join(unknown)!r}")
+    return [known[i] for i in ids]
+
+
+def _shown(repo: Repo, text: str, limit: int) -> str:
+    """Text for the committed contract: short, one line, no private folders."""
+    text = _printable(text)
+    if str(repo.root) != "/":
+        text = re.sub(rf"{re.escape(str(repo.root))}(?![\w.-])", ".", text)
+    for home in (str(Path.home()), str(Path.home().resolve())):
+        if home != "/":
+            text = text.replace(home, "~")
+    text = COMMAND_HOME_RE.sub("<home>", text)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _shown_job(repo: Repo, job: Job) -> str:
+    """The command as evidence shows it. Refuses one that contains a secret."""
+    # `--token X` is as secret as `--token=X`, also inside `bash -c '...'`.
+    text = " ".join(job.argv)
+    words = text.split()
+    pairs = [f"{a}={b}" for a, b in zip(words, words[1:]) if a.startswith("-")]
+    if any(SECRET_RE.search(part) for part in (text, *pairs)):
+        raise ContractError(
+            "the command looks like it contains a secret, so it was not run; let "
+            "the command read the secret from the environment or a file"
+        )
+    shown = f"`{_shown(repo, shlex.join(job.argv), SHOWN_COMMAND_MAX)}`"
+    if job.folder != ".":
+        shown += f" in {_shown(repo, job.folder, SHOWN_FOLDER_MAX)}"
+    return validate_text(shown, "command")
+
+
+def execute(argv: list[str], folder: Path) -> tuple[int, str]:
+    """Run a command without a shell and return its exit code and last output.
+
+    The output goes to a file: with a pipe, a process that the command leaves in
+    the background would keep us waiting.
+    """
+    if not folder.is_dir():
+        return 127, (
+            f"the folder of this check no longer exists: {folder}\nRun the check "
+            "again with its command: contract.py run SLUG IDS -- COMMAND"
+        )
+    with tempfile.TemporaryFile() as output:
+        try:
+            code = subprocess.run(  # noqa: S603 - the caller's own check, no shell
+                argv,
+                cwd=folder,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                check=False,
+            ).returncode
+        except OSError as exc:
+            code = 127 if isinstance(exc, FileNotFoundError) else 126  # as in a shell
+            return code, (
+                f"cannot start the command: {exc}\nGive the program and its arguments "
+                "as separate words; for pipes or && use: bash -c '...'"
+            )
+        except KeyboardInterrupt:
+            raise ContractError(
+                "the check was interrupted; its criteria are unchanged. Last output:\n"
+                + _last_lines(output.fileno())
+            ) from None
+        return code, _last_lines(output.fileno())
+
+
+def _last_lines(output: int) -> str:
+    # pread, because a process in the background still shares the file position.
+    start = max(0, os.fstat(output).st_size - OUTPUT_BYTES)
+    text = os.pread(output, OUTPUT_BYTES, start).decode("utf-8", "replace")
+    lines = text.splitlines()
+    if start or len(lines) > OUTPUT_LINES:
+        lines = [f"(last {OUTPUT_LINES} lines)", *lines[-OUTPUT_LINES:]]
+    return "\n".join(lines)
+
+
+def _is_contract(path: str) -> bool:
+    return path.startswith(f"{CONTRACTS_DIR}/")
+
+
+def read_changes(repo: Repo) -> Changes:
+    proc = _git(
+        repo.root,
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--no-ahead-behind",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    )
+    if proc.returncode != 0:
+        raise ContractError(f"git status failed: {proc.stderr.strip()}")
+    changes = Changes(None, {}, set(), set())
+    for entry in filter(None, proc.stdout.split("\0")):
+        kind, _, rest = entry.partition(" ")
+        if kind == "#":
+            name, _, value = rest.partition(" ")
+            if name == "branch.oid" and value != "(initial)":
+                changes.head = value
+        elif kind == "?":
+            path = rest.rstrip("/")
+            if not (_is_contract(path) or GENERATED_DIRS & set(path.split("/"))):
+                changes.unstaged.add(path)
+                changes.untracked.add(path)
+        else:  # "1 XY sub mH mI mW hH hI path" or "u XY sub m1 m2 m3 mW h1 h2 h3 path"
+            fields = rest.split(" ", 9 if kind == "u" else 7)
+            state, path = fields[0], fields[-1]
+            if _is_contract(path):
+                continue
+            if kind == "u":
+                changes.staged[path] = "unmerged"
+            elif state[0] != ".":
+                blob = fields[6]
+                changes.staged[path] = blob if blob.strip("0") else None
+            if kind == "u" or state[1] != ".":
+                changes.unstaged.add(path)
+    return changes
+
+
+def _file_ids(repo: Repo, paths: set[str]) -> dict[str, str | None]:
+    """Blob IDs as `git add` would store the files, None for a missing file."""
+    ids: dict[str, str | None] = {}
+    regular = []
+    links = {}
+    folders = {path.rpartition("/")[0] for path in paths}
+    # Git does not look behind a link, so a file "below" one is gone.
+    linked = {f for f in folders if (repo.root / f).resolve() != repo.root / f}
+    for path in sorted(paths):
+        full = repo.root / path
+        if path.rpartition("/")[0] in linked:
+            ids[path] = None
+        elif full.is_symlink():
+            links[path] = os.fsencode(os.readlink(full))
+        elif (full / ".git").exists():  # a submodule or another repository
+            head = _git(full, "rev-parse", "--verify", "-q", "HEAD").stdout
+            ids[path] = head or "no commit"
+        elif not full.is_file():
+            ids[path] = None
+        elif os.access(full, os.R_OK):
+            regular.append(path)
+        else:
+            ids[path] = "unreadable"
+    if links:
+        algorithm = _git(repo.root, "rev-parse", "--show-object-format").stdout.strip()
+        for path, target in links.items():
+            blob = b"blob %d\0%b" % (len(target), target)
+            digest = hashlib.new(algorithm, blob, usedforsecurity=False)
+            ids[path] = digest.hexdigest()
+    if regular:
+        escapes = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n"})
+        names = "".join(f'"{path.translate(escapes)}"\n' for path in regular)
+        proc = _git(repo.root, "hash-object", "--stdin-paths", stdin=names)
+        blobs = proc.stdout.split()
+        if proc.returncode != 0 or len(blobs) != len(regular):
+            raise ContractError(f"git hash-object failed: {proc.stderr.strip()}")
+        ids.update(zip(regular, blobs))
+    return {path: blob and blob.strip() for path, blob in ids.items()}
+
+
+def tested_state(repo: Repo, changes: Changes) -> dict[str, Any]:
+    """The files as they are: a commit and the blob IDs of what differs from it."""
+    files = {**changes.staged, **_file_ids(repo, changes.unstaged)}
+    return {"head": changes.head, "files": files}
+
+
+def untracked_times(repo: Repo, changes: Changes) -> dict[str, int]:
+    """When each untracked file was last written."""
+    times = {}
+    for path in changes.untracked:
+        with suppress(OSError):
+            times[path] = (repo.root / path).lstat().st_ctime_ns
+    return times
+
+
+class Trees:
+    """The files of commits, read once each."""
+
+    def __init__(self, repo: Repo) -> None:
+        self.repo = repo
+        self.known: dict[str | None, dict[str, str]] = {None: {}}
+
+    def files(self, commit: str | None) -> dict[str, str]:
+        if commit not in self.known:
+            blobs = _tree_blobs(self.repo, str(commit), "")
+            self.known[commit] = {p: b for p, b in blobs.items() if not _is_contract(p)}
+        return self.known[commit]
+
+    def blob(self, state: dict[str, Any], path: str) -> str | None:
+        return state["files"].get(path, self.files(state["head"]).get(path))
+
+    def differing(self, then: dict[str, Any], now: dict[str, Any]) -> set[str]:
+        before, after = self.files(then["head"]), self.files(now["head"])
+        paths = {*then["files"], *now["files"]}
+        if before is not after:
+            paths |= {path for path, _ in before.items() ^ after.items()}
+        return {p for p in paths if self.blob(then, p) != self.blob(now, p)}
+
+
+def _runs_path(repo: Repo, name: str, folder: str = RUNS_DIR) -> Path:
+    proc = _git(repo.root, "rev-parse", "--git-path", f"{folder}/{name}")
+    if proc.returncode != 0:
+        raise ContractError(f"git rev-parse failed: {proc.stderr.strip()}")
+    return repo.root / proc.stdout.rstrip("\n")  # an absolute path stays as it is
+
+
+def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
+    """What `run` stored in this checkout, per criterion. Unusable data is ignored."""
+    if not repo.is_git:
+        return {}
+    try:
+        data = json.loads(_runs_path(repo, name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        criterion_id: run
+        for criterion_id, run in data.items()
+        if isinstance(run, dict) and set(run) == RUN_KEYS
+    }
+
+
+def _store_result(
+    repo: Repo,
+    name: str,
+    job: Job,
+    code: int,
+    evidence: str,
+    when: datetime,
+    before: dict[str, int],  # untracked_times() when the command started
+) -> list[str]:
+    """Set the criteria, remember locally how they were proven, return warnings."""
+    record = problem = None
+    if repo.is_git:
+        try:
+            changes = read_changes(repo)
+            after = untracked_times(repo, changes)
+            record = {
+                "argv": job.argv,
+                "folder": job.folder,
+                "exit": code,
+                "time": when.isoformat(),
+                "evidence": evidence,
+                "wrote": sorted(
+                    p for p, time in after.items() if before.get(p) != time
+                ),
+                **tested_state(repo, changes),
+            }
+        except ContractError as exc:
+            problem = exc
+    with locked(repo):
+        contract = load_contract(repo.contracts_dir / name, _rel(name))
+        for criterion in _criteria_with(contract, name, job.ids):
+            criterion["status"] = "failed" if code else "passed"
+            criterion["evidence"] = evidence
+        write_contract(repo.contracts_dir / name, contract)
+        if record:
+            runs = {**load_runs(repo, name), **dict.fromkeys(job.ids, record)}
+            try:
+                _write_text(_runs_path(repo, name), json.dumps(runs) + "\n")
+            except OSError as exc:
+                problem = exc
+    if problem is None:
+        return []
+    return [
+        "warning: the result is in the contract, but later changes to the tested "
+        f"files will not be noticed: {problem}"
+    ]
+
+
+def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Result:
+    commands = [_shown_job(repo, job) for job in jobs]
+    results, lines = [], []
+    for job, command in zip(jobs, commands):
+        before = {}
+        if repo.is_git:
+            with suppress(ContractError):  # storing the result reports the problem
+                before = untracked_times(repo, read_changes(repo))
+        try:
+            code, output = execute(job.argv, repo.root / job.folder)
+        except ContractError as exc:  # keep the results of the checks before it
+            raise ContractError("\n".join([*lines, str(exc)])) from None
+        when = _now()
+        ending = f"exit {code}" if code >= 0 else f"ended by signal {-code}"
+        evidence = f"{command}: {ending}, {when:%Y-%m-%d %H:%M:%S}"
+        lines += [output] if output else []
+        try:
+            warnings += _store_result(repo, name, job, code, evidence, when, before)
+        except ContractError as exc:
+            raise ContractError(
+                "\n".join([*lines, f"{evidence}; the result was not stored: {exc}"])
+            ) from None
+        status = "failed" if code else "passed"
+        lines.append(f"{', '.join(job.ids)} {status}: {evidence}")
+        results.append(
+            {
+                "criteria": job.ids,
+                "status": status,
+                "exit_code": code,
+                "evidence": evidence,
+                "output": output,
+            }
+        )
+    ok = all(result["status"] == "passed" for result in results)
+    data = {"ok": ok, "path": _rel(name), "runs": results, "warnings": warnings}
+    text = "\n".join(lines) or "Nothing to repeat."
+    return Result(0 if ok else 1, data, text, warnings)
+
+
+def cmd_run(repo: Repo, ref: str, ids: list[str], argv: list[str], at: Path) -> Result:
+    """Run a check in the folder `at` and set the criteria that it proves."""
+    name, contract = _load_worktree(repo, ref)
+    _criteria_with(contract, name, ids)
+    try:
+        folder = at.resolve().relative_to(repo.root).as_posix()
+    except ValueError:
+        raise ContractError(f"{at} is outside the repository") from None
+    return _run_jobs(repo, name, [Job(ids, argv, folder)], [])
+
+
+def cmd_run_again(repo: Repo, ref: str) -> Result:
+    """Repeat recorded commands that failed or whose files changed since."""
+    name, contract = _load_worktree(repo, ref)
+    # Only the local record says what to run. The committed contract may come from
+    # somebody else, so it only decides whether a record still applies.
+    stored = load_runs(repo, name)
+    runs = _recorded(contract, stored)
+    jobs: dict[tuple[str, ...], Job] = {}
+    if runs:
+        trees = Trees(repo)
+        changes = read_changes(repo)
+        now = tested_state(repo, changes)
+        output = _own_output(stored, changes, now, trees)
+        for criterion_id, run in runs.items():
+            changed = _changed_since(trees, run, now) - output
+            if run["exit"] or _affects(run, changed):
+                key = (run["folder"], *run["argv"])
+                jobs.setdefault(key, Job([], run["argv"], run["folder"]))
+                jobs[key].ids.append(criterion_id)
+    repeated = {criterion_id for job in jobs.values() for criterion_id in job.ids}
+    left = [
+        f"{c['id']} ({c['status']})"
+        for c in open_criteria(contract)
+        if c["id"] not in repeated and c["status"] != "blocked"
+    ]
+    warnings = [
+        f"warning: not repeated, because `run` has no current result for them: "
+        f"{', '.join(left)}; give their command with "
+        f"`contract.py run {_slug_of(name)} IDS -- COMMAND`"
+    ]
+    return _run_jobs(repo, name, list(jobs.values()), warnings if left else [])
+
+
+def _own_output(
+    runs: dict[str, dict[str, Any]],
+    changes: Changes,
+    now: dict[str, Any],
+    trees: Trees,
+) -> set[str]:
+    """Untracked files that are as a check left them, or gone again: test reports.
+
+    Checks that write the same file would otherwise outdate each other forever.
+    """
+    tracked = changes.staged.keys() | trees.files(changes.head).keys()
+    return {
+        path
+        for run in runs.values()
+        for path in run["wrote"]
+        if path not in tracked
+        and now["files"].get(path) in (None, run["files"].get(path))
+    }
+
+
+def _recorded(
+    contract: dict[str, Any], runs: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """The runs whose evidence is still that of their criterion."""
+    return {
+        c["id"]: runs[c["id"]]
+        for c in contract["criteria"]
+        if c["id"] in runs and runs[c["id"]]["evidence"] == c["evidence"]
+    }
+
+
+def _changed_since(trees: Trees, run: dict[str, Any], now: dict[str, Any]) -> set[str]:
+    try:
+        trees.files(run["head"])
+    except ContractError:
+        return {UNKNOWN_FILES}
+    return trees.differing(run, now)
+
+
+def check_proofs(
+    repo: Repo, name: str, contract: dict[str, Any], staged: bool
+) -> tuple[dict[str, str], list[str]]:
+    """Say which passed criteria `run` proved here, and warn when files changed."""
+    stored = load_runs(repo, name)
+    if not stored:
+        return {}, []
+    runs = _recorded(contract, stored)
+    passed = [c["id"] for c in contract["criteria"] if c["status"] == "passed"]
+    ran = {i: runs[i] for i in passed if i in runs and runs[i]["exit"] == 0}
+    proofs = {i: "ran" if i in ran else "stated" for i in passed}
+    if not ran:
+        return proofs, []
+    try:
+        changes = read_changes(repo)
+        trees = Trees(repo)
+        if staged:
+            return proofs, _staged_warnings(repo, name, ran, changes, trees)
+        now = tested_state(repo, changes)
+        output = _own_output(stored, changes, now, trees)
+        changed = {i: _changed_since(trees, ran[i], now) - output for i in ran}
+        return proofs, _changed_warnings(name, ran, changed)
+    except ContractError as exc:
+        return proofs, [f"warning: cannot tell whether files changed: {exc}"]
+
+
+def _names(paths: set[str]) -> str:
+    return _some([_printable(path) for path in sorted(paths)])
+
+
+def _by_files(found: dict[str, set[str]]) -> list[tuple[list[str], str]]:
+    """Criteria with the same files together: (criteria, names of the files)."""
+    groups: dict[str, list[str]] = {}
+    for criterion_id, paths in found.items():
+        if paths:
+            groups.setdefault(_names(paths), []).append(criterion_id)
+    return [(ids, names) for names, ids in groups.items()]
+
+
+def _is_documentation(path: str) -> bool:
+    name = PurePosixPath(path)
+    steers_agents = name.name in AGENT_NAMES or "skills" in name.parts
+    return name.suffix.lower() in DOC_SUFFIXES and not steers_agents
+
+
+def _affects(run: dict[str, Any], changed: set[str]) -> bool:
+    """Whether changed files can change the result: code, or what the command names."""
+    command = " ".join(run["argv"])
+    return any(
+        not _is_documentation(path) or PurePosixPath(path).name in command
+        for path in changed
+    )
+
+
+def _changed_warnings(
+    name: str, ran: dict[str, dict[str, Any]], changed: dict[str, set[str]]
+) -> list[str]:
+    slug = _slug_of(name)
+    repeat = {i: paths for i, paths in changed.items() if _affects(ran[i], paths)}
+    documentation = {i: paths for i, paths in changed.items() if i not in repeat}
+    return [
+        f"warning: {', '.join(ids)} {'was' if len(ids) == 1 else 'were'} proven "
+        f"before these files changed: {names}; repeat the check with "
+        f"`contract.py run {slug} --again`"
+        for ids, names in _by_files(repeat)
+    ] + [
+        f"warning: only documentation changed after the check of {', '.join(ids)}: "
+        f"{names}; repeat it only if it reads these files, with "
+        f"`contract.py run {slug} {','.join(ids)} -- COMMAND`"
+        for ids, names in _by_files(documentation)
+    ]
+
+
+def _staged_warnings(
+    repo: Repo,
+    name: str,
+    ran: dict[str, dict[str, Any]],
+    changes: Changes,
+    trees: Trees,
+) -> list[str]:
+    """Compare what was tested with what is going to be committed."""
+    now = {"head": changes.head, "files": changes.staged}
+    partly = _file_ids(repo, changes.unstaged & changes.staged.keys())
+    relevant = {*changes.staged, UNKNOWN_FILES}
+    changed, saw_more = {}, {}
+    also_seen: set[str] = set()
+    for criterion_id, run in ran.items():
+        differs = _changed_since(trees, run, now)
+        also_seen |= _seen_unstaged(differs, run, changes, trees)
+        # Tested as it is in the working tree: repeating the check changes nothing.
+        as_tested = {
+            path
+            for path in differs & partly.keys()
+            if trees.blob(run, path) == partly[path]
+        }
+        saw_more[criterion_id] = as_tested
+        changed[criterion_id] = (differs & relevant) - as_tested
+    warnings = _changed_warnings(name, ran, changed)
+    warnings += [
+        f"warning: {', '.join(ids)} saw {names} with changes that are not staged; "
+        "stage them if they belong to the commit, else run the check in a copy of the "
+        "staged files (`git checkout-index -a --prefix=FOLDER/`) and enter its result "
+        "with `set`"
+        for ids, names in _by_files(saw_more)
+    ]
+    if also_seen:
+        warnings.append(
+            f"warning: the checks also saw unstaged files: {_names(also_seen)}; stage "
+            "them if the commit needs them"
+        )
+    return warnings
+
+
+def _seen_unstaged(
+    changed: set[str], run: dict[str, Any], changes: Changes, trees: Trees
+) -> set[str]:
+    """Files that a check saw with content that is not going to be committed."""
+    head = trees.files(changes.head)
+    return {
+        path
+        for path in changed
+        if path in run["files"]
+        and path not in changes.staged
+        and (path in changes.unstaged or path not in head)
+    }
+
+
+def _validate_stored_text(contract: dict[str, Any]) -> None:
+    """A hand-edited contract must not carry private text into a commit either."""
+    validate_text(contract["title"], "title")
+    for key, what in PLAN_LISTS.items():
+        for number, item in enumerate(contract.get(key, []), 1):
+            validate_text(item, f"{what} {number}")
+    for item in contract["criteria"]:
+        for key in ("text", "check", "evidence"):
+            if item.get(key, "").strip():
+                validate_text(item[key], f"{item['id']} {key}")
+
+
+def cmd_report(repo: Repo, ref: str, staged: bool) -> Result:
+    warnings = []
+    if staged:
+        if not repo.is_git:
+            raise ContractError("--staged needs a Git repository")
+        name = resolve_name(_staged_names(repo), ref, "staged ")
+        proc = _git(repo.root, "cat-file", "blob", f":{_rel(name)}")
+        if proc.returncode != 0:
+            raise ContractError(f"{_rel(name)} is not staged: {proc.stderr.strip()}")
+        contract = _load_text(proc.stdout, f"{_rel(name)} (staged)")
+        _refuse_symlinked_dir(repo)
+        if _worktree_blob(repo, _rel(name)) != _index_blobs(repo).get(_rel(name)):
+            warnings.append(
+                f"warning: the working-tree {_rel(name)} differs from the staged "
+                "copy; this report checked the staged copy"
+            )
+    else:
+        name, contract = _load_worktree(repo, ref)
+    _validate_stored_text(contract)
+    proofs, proof_warnings = check_proofs(repo, name, contract, staged)
+    warnings += proof_warnings
+    gaps = plan_gaps(contract)
+    try:
+        gaps += environment_gaps(repo, contract, staged)
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        reason = _printable(f"{type(exc).__name__}: {exc}")
+        warnings.append(
+            f"warning: cannot tell whether {ENVIRONMENT_FILE} still holds: {reason}"
+        )
+    done = is_done(contract, gaps)
+    text = render_report(contract, _rel(name), staged, proofs, gaps)
+    data = {"ok": done, "path": _rel(name), "staged": staged, "warnings": warnings}
+    data.update(_summary(contract, gaps))
+    data["criteria"] = contract["criteria"]
+    data["proofs"] = proofs
+    data["markdown"] = text
+    return Result(0 if done else 1, data, text, warnings)
+
+
+def _scan(repo: Repo) -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, str]]]:
+    valid, invalid = [], []
+    for name in worktree_names(repo):
+        try:
+            valid.append((name, load_contract(repo.contracts_dir / name, _rel(name))))
+        except ContractError as exc:
+            invalid.append({"path": _rel(name), "error": str(exc)})
+    return valid, invalid
+
+
+def cmd_list(repo: Repo) -> Result:
+    valid, invalid = _scan(repo)
+    rows = [{"path": _rel(name), **_summary(c, plan_gaps(c))} for name, c in valid]
+    lines = []
+    for row in rows:
+        state = "done" if row["done"] else "open"
+        issue = f" [{row['issue']}]" if row["issue"] else ""
+        gaps = f" ({', '.join(row['gaps'])})" if row["gaps"] else ""
+        lines.append(
+            f"{state:4}  {row['criteria_done']}/{row['criteria_total']}  "
+            f"{row['path']}  {row['title']}{issue}{gaps}"
+        )
+    lines += [f"invalid  {item['error']}" for item in invalid]
+    if not lines:
+        lines.append(f"No contracts in {CONTRACTS_DIR}.")
+    return Result(
+        1 if invalid else 0,
+        {
+            "ok": not invalid,
+            "root": str(repo.root),
+            "contracts": rows,
+            "invalid": invalid,
+        },
+        "\n".join(lines),
+    )
+
+
+def _tree_blobs(repo: Repo, rev: str, folder: str = CONTRACTS_DIR) -> dict[str, str]:
+    """IDs of the files, and of the submodules, below a folder of a commit."""
+    where = ["--", f"{folder}/"] if folder else []
+    proc = _git(repo.root, "ls-tree", "-r", "-z", rev, *where)
+    if proc.returncode != 0:
+        raise ContractError(f"git ls-tree {rev} failed: {proc.stderr.strip()}")
+    blobs = {}
+    for entry in filter(None, proc.stdout.split("\0")):
+        meta, _, path = entry.partition("\t")
+        blobs[path] = meta.split(" ")[2]
+    return blobs
+
+
+def _index_blobs(repo: Repo) -> dict[str, str]:
+    proc = _git(repo.root, "ls-files", "-s", "-z", "--", f"{CONTRACTS_DIR}/")
+    if proc.returncode != 0:
+        raise ContractError(f"git ls-files failed: {proc.stderr.strip()}")
+    blobs = {}
+    for entry in filter(None, proc.stdout.split("\0")):
+        meta, _, path = entry.partition("\t")
+        _mode, oid, stage = meta.split(" ")
+        blobs[path] = oid if stage == "0" else "unmerged"
+    return blobs
+
+
+def _rev_exists(repo: Repo, rev: str) -> bool:
+    proc = _git(repo.root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
+    return proc.returncode == 0
+
+
+def _worktree_blob(repo: Repo, rel: str) -> str | None:
+    """Blob id of a regular working-tree file, without touching the index."""
+    path = repo.root / rel
+    if path.is_symlink() or not path.is_file():
+        return None
+    proc = _git(repo.root, "hash-object", "--no-filters", "--", rel)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _branch(repo: Repo) -> str | None:
+    head = _git(repo.root, "symbolic-ref", "-q", "HEAD")
+    return head.stdout.strip() if head.returncode == 0 else None
+
+
+def _upstream(repo: Repo, branch: str) -> str | None:
+    """Configured upstream ref of a branch, even if it is missing."""
+    proc = _git(repo.root, "for-each-ref", "--format=%(upstream)", branch)
+    return proc.stdout.strip() or None
+
+
+def cmd_prune(repo: Repo, dry_run: bool) -> Result:
+    """Delete finished contracts whose final commit is committed and pushed."""
+    if not repo.is_git:
+        raise ContractError("prune needs a Git repository")
+    valid, invalid = _scan(repo)
+    head = _tree_blobs(repo, "HEAD") if _rev_exists(repo, "HEAD") else {}
+    index = _index_blobs(repo)
+    branch = _branch(repo)
+    upstream = _upstream(repo, branch) if branch else None
+    remote = None
+    if upstream and _rev_exists(repo, upstream):
+        remote = _tree_blobs(repo, upstream)
+    done = [name for name, c in valid if is_done(c, plan_gaps(c))]
+    work: dict[str, str] = {}
+    if done:
+        paths = [_rel(name) for name in done]
+        proc = _git(repo.root, "hash-object", "--no-filters", "--", *paths)
+        if proc.returncode != 0:
+            raise ContractError(f"git hash-object failed: {proc.stderr.strip()}")
+        work = dict(zip(paths, proc.stdout.split()))
+    removed, kept, abandoned = [], [], []
+    now = _now()
+    for name, contract in valid:
+        rel = _rel(name)
+        if name not in done:
+            created = datetime.fromisoformat(contract["created"]).astimezone()
+            if now - created > ABANDONED_AFTER:
+                abandoned.append({"path": rel, "created": contract["created"]})
+            continue
+        reason = None
+        if rel not in head:
+            reason = "not committed in HEAD"
+        elif work.get(rel) != head[rel]:
+            reason = "working-tree file differs from HEAD"
+        elif index.get(rel) != head[rel]:
+            reason = "staged copy differs from HEAD"
+        elif branch is None:
+            reason = "HEAD is detached, so the push cannot be confirmed"
+        elif upstream is None:
+            reason = "the branch has no upstream, so the push cannot be confirmed"
+        elif remote is None:
+            reason = f"upstream {upstream} is not available locally"
+        elif remote.get(rel) != head[rel]:
+            reason = f"not in {upstream} with the same content"
+        if reason:
+            kept.append({"path": rel, "reason": reason})
+        else:
+            removed.append(rel)
+    if not dry_run:
+        for rel in removed:
+            (repo.root / rel).unlink()
+            for folder in (RUNS_DIR, NEXT_DIR):
+                _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
+    open_count = len(valid) - len(done)
+    verb = "Would remove" if dry_run else "Removed"
+    lines = [f"{verb} {len(removed)} finished contract(s)."]
+    lines += [f"  {rel}" for rel in removed]
+    if removed and not dry_run:
+        lines.append("Stage these deletions with the current task's changes.")
+    lines += [f"Kept {item['path']}: {item['reason']}" for item in kept]
+    lines.append(f"Open contracts (never pruned): {open_count}")
+    if abandoned:
+        lines.append(
+            "Possibly abandoned (open, created over 14 days ago); tell the user:"
+        )
+        lines += [f"  {item['path']} (created {item['created']})" for item in abandoned]
+    lines += [f"invalid  {item['error']}" for item in invalid]
+    return Result(
+        1 if invalid else 0,
+        {
+            "ok": not invalid,
+            "dry_run": dry_run,
+            "removed": removed,
+            "kept": kept,
+            "open": open_count,
+            "possibly_abandoned": abandoned,
+            "invalid": invalid,
+        },
+        "\n".join(lines),
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Repository directory (default: current directory; Git toplevel is used)",
+    )
+    common.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON",
+    )
+    parser = argparse.ArgumentParser(
+        description="Keep a task's done-contract in the repository.",
+        parents=[common],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    new = sub.add_parser("new", parents=[common], help="Create a contract")
+    new.add_argument("slug")
+    new.add_argument("--from", dest="source", metavar="FILE|-", help=PLAN_FORM)
+    new.add_argument("--title", help="Short form without a plan, with --criterion")
+    new.add_argument("--criterion", action="append")
+    new.add_argument("--issue", help="owner/repo#n or https URL of the issue")
+    new.add_argument(
+        "--no-docs-sources",
+        action="store_true",
+        help="Do not read the documentation source configuration",
+    )
+    add = sub.add_parser("add", parents=[common], help="Add to a contract")
+    add.add_argument("contract", help="Slug, unique suffix, or file name")
+    what = add.add_mutually_exclusive_group(required=True)
+    what.add_argument("--from", dest="source", metavar="FILE|-", help="Plan, no title")
+    what.add_argument("--criterion", action="append")
+    set_ = sub.add_parser("set", parents=[common], help="Set a criterion status")
+    set_.add_argument("contract", help="Slug, unique suffix, or file name")
+    set_.add_argument("criterion_id")
+    set_.add_argument("status", choices=STATUSES)
+    set_.add_argument("--evidence", help=f"Short evidence (max {TEXT_MAX} chars)")
+    check = sub.add_parser(
+        "run",
+        parents=[common],
+        help="Run a check and store its result",
+        usage="%(prog)s CONTRACT c1[,c2] -- COMMAND... | %(prog)s CONTRACT --again",
+        epilog="The command runs without a shell in --repo or the current directory.",
+    )
+    check.add_argument("contract", help="Slug, unique suffix, or file name")
+    check.add_argument("criterion_ids", nargs="?", metavar="c1[,c2]")
+    check.add_argument(
+        "--again",
+        action="store_true",
+        help="Repeat recorded checks that failed or whose files changed since",
+    )
+    report = sub.add_parser(
+        "report", parents=[common], help="Markdown report; exit 0 only when done"
+    )
+    report.add_argument("contract", help="Slug, unique suffix, or file name")
+    report.add_argument(
+        "--staged", action="store_true", help="Check the copy in the Git index"
+    )
+    sub.add_parser("list", parents=[common], help="List contracts")
+    prune = sub.add_parser(
+        "prune", parents=[common], help="Delete finished, committed contracts"
+    )
+    prune.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def _split_command(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Take the command of `run` away before argparse reads its options."""
+    if "--" in argv and "run" in argv[: argv.index("--")]:
+        split = argv.index("--")
+        return argv[:split], argv[split + 1 :]
+    return argv, []
+
+
+def _usage_error(
+    args: argparse.Namespace, command: list[str], extra: list[str]
+) -> str | None:
+    if extra:
+        hint = "; put `--` before the command" if args.command == "run" else ""
+        return f"unrecognized arguments: {' '.join(extra)}{hint}"
+    if args.command == "new":
+        short = args.title is not None or args.criterion is not None
+        if args.source is not None and short:
+            return "new: --from cannot be combined with --title or --criterion"
+        if args.source is None and not (args.title is not None and args.criterion):
+            return "new: give --from FILE|-, or --title and --criterion"
+    if args.command == "run":
+        if args.again and (args.criterion_ids or command):
+            return "run: --again takes no criteria and no command"
+        if not args.again and not (args.criterion_ids and command):
+            return "run: give the criteria, then `--` and the command, or --again"
+    return None
+
+
+def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
+    docs_start = None if args.no_docs_sources else start
+    if args.source is None:
+        items = _short_items(args.criterion)
+        return cmd_new(repo, args.slug, args.title, items, None, args.issue, docs_start)
+    plan = read_plan(args.source, {"title", "issue", "criteria", *PLAN_LISTS})
+    issue = args.issue if args.issue is not None else plan.get("issue")
+    if not isinstance(plan.get("title"), str):
+        raise ContractError(f"plan: 'title' must be a string: {PLAN_FORM}")
+    if issue is not None and not isinstance(issue, str):
+        raise ContractError("plan: 'issue' must be a string")
+    for key, meaning in (
+        ("request", "the parts of the user's request"),
+        ("criteria", "how each part is checked"),
+    ):
+        if not plan.get(key):
+            raise ContractError(f"plan: {key!r} is missing, {meaning}: {PLAN_FORM}")
+    lists = plan_lists(plan)
+    return cmd_new(
+        repo, args.slug, plan["title"], lists["criteria"], lists, issue, docs_start
+    )
+
+
+def run(args: argparse.Namespace, command: list[str]) -> Result:
+    start = Path(getattr(args, "repo", None) or Path.cwd())
+    repo = find_repo(start)
+    if args.command == "new":
+        return _new(repo, args, start)
+    if args.command == "add":
+        plan = None
+        if args.source is not None:
+            plan = read_plan(args.source, {"criteria", *PLAN_LISTS})
+        return cmd_add(repo, args.contract, args.criterion or [], plan)
+    if args.command == "set":
+        return cmd_set(
+            repo, args.contract, args.criterion_id, args.status, args.evidence
+        )
+    if args.command == "run":
+        if args.again:
+            return cmd_run_again(repo, args.contract)
+        ids = [i.strip() for i in args.criterion_ids.split(",")]
+        return cmd_run(repo, args.contract, list(dict.fromkeys(ids)), command, start)
+    if args.command == "report":
+        return cmd_report(repo, args.contract, args.staged)
+    if args.command == "list":
+        return cmd_list(repo)
+    with locked(repo):
+        return cmd_prune(repo, args.dry_run)
+
+
+def main(argv: list[str] | None = None) -> int:
+    options, command = _split_command(sys.argv[1:] if argv is None else argv)
+    parser = _parser()
+    args, extra = parser.parse_known_args(options)
+    problem = _usage_error(args, command, extra)
+    if problem:
+        parser.error(problem)
+    json_output = getattr(args, "json_output", False)
+    try:
+        result = run(args, command)
+    except (ContractError, OSError) as exc:
+        if json_output:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        print(f"contract.py: error: {exc}", file=sys.stderr)
+        return 1
+    if json_output:
+        print(json.dumps(result.data, indent=2, ensure_ascii=False))
+    else:
+        print(result.text)
+        for warning in result.warnings:
+            print(warning, file=sys.stderr)
+        if args.command in ("new", "add", "set", "run"):
+            print(NEXT_STEP.format(_slug_of(Path(result.data["path"]).name)))
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

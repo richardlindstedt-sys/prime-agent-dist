@@ -1,0 +1,1382 @@
+#!/usr/bin/env python3
+"""Check that the work you commit or finish is the snapshot that was reviewed.
+
+Stdlib only. `record` stores the staged snapshot's tree id before review or
+QA, `review` adds the reviewer's verdict on that tree, `verify` checks both
+immediately before a plain `git commit`, and `check-commit` compares the new
+commit afterwards. For work that stays uncommitted, `record --worktree` stores
+the tree id that staging every file would give, and `finish` is the final check.
+A verdict is what the caller reports: the script cannot prove who reviewed, only
+that a verdict exists for this exact tree. Records live in the Git directory
+(`git rev-parse --git-path prime-agent-guard/<label>.json`), so they are local
+and untracked. This script never stages, commits, amends, pushes or edits hooks:
+`--worktree` and `finish` use a temporary index and object folder. The only
+subprocesses are `git` and the sibling contract checker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+GUARD_DIR = "prime-agent-guard"
+VERSION = 1
+LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+COMMIT_HOOKS = ("pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg")
+CONTRACT_SCRIPT = (
+    Path(__file__).resolve().parent.parent / "agentic-code-qa" / "contract.py"
+)
+SCAN_SCRIPT = CONTRACT_SCRIPT.with_name("repo_scan.py")
+PUSH_SCAN = (
+    "python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py "
+    "--commit {} --outgoing <remote>"
+)
+NEXT_STEP = (
+    "For the next step, run this with the same options as the last time: "
+    "python3 ~/.prime/agent/skills/agentic-code-qa/next_step.py"
+)
+GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
+# With a temporary index: run no index hook, write no shared index file into the
+# real Git directory, and do not spend time on compressing objects.
+TEMP_OPTIONS = (
+    *("-c", f"core.hooksPath={os.devnull}"),
+    *("-c", "core.splitIndex=false"),
+    *("-c", "core.compression=0"),
+)
+TEMP_PREFIX = "worktree-"
+STALE_SECONDS = 3600
+INDEX_LOCK_SECONDS = 5
+# Prime Agent does not repeat a failed gate while `git status` stays the same, and
+# a new record or verdict changes only the Git directory.
+GATE_HINT = (
+    "an autonomous gate runs `finish` again only after a file changed, so repeat a "
+    "check with `contract.py run` before you record"
+)
+LIST_MAX = 50
+TEXT_MAX = 300
+VERDICTS = ("approved", "changes-requested")
+# After this many rounds of fixes, more patching rarely ends the review.
+MAX_FIX_ROUNDS = 2
+# Everything else counts as code. `.txt` does too: requirements.txt, CMakeLists.txt.
+DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif"}
+DOC_NAMES = {"LICENSE", "COPYING", "NOTICE", "AUTHORS", "CHANGELOG"}
+# Text that steers agents is code, wherever it is.
+AGENT_NAMES = {"AGENTS.md", "CLAUDE.md", "SKILL.md"}
+CONTRACTS_DIR = ".prime/agent/contracts/"
+CONTRACT_RE = re.compile(
+    re.escape(CONTRACTS_DIR) + r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.json"
+)
+BREACH = (
+    "committed tree differs from recorded snapshot: pre-commit-review breach; stop push"
+)
+
+
+class GuardError(Exception):
+    pass
+
+
+@dataclass
+class Result:
+    code: int
+    data: dict[str, Any]
+    lines: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Staged:
+    """How to run git with the temporary index of `staged_copy`."""
+
+    env: dict[str, str]
+    options: list[str]
+    unread: list[str] = field(default_factory=list)
+
+
+def _git(
+    cwd: Path, *args: str, temp: Staged | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
+    try:
+        return subprocess.run(  # noqa: S603 - fixed git command, no shell
+            [*GIT, *(temp.options if temp else ()), *args],
+            cwd=cwd,
+            env={**env, **(temp.env if temp else {})},
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+        )
+    except OSError as exc:
+        raise GuardError(f"cannot run git: {exc}") from exc
+
+
+def _out(root: Path, *args: str, temp: Staged | None = None) -> str:
+    proc = _git(root, *args, temp=temp)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit {proc.returncode}"
+        raise GuardError(f"git {args[0]} failed: {detail}")
+    return proc.stdout.rstrip("\n")
+
+
+def repo_root(start: str | Path | None = None) -> Path:
+    base = Path.cwd() if start is None else Path(start)
+    if not base.is_dir():
+        raise GuardError(f"not a directory: {base}")
+    proc = _git(base, "rev-parse", "--show-toplevel")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise GuardError(f"not inside a Git worktree: {base}")
+    return Path(proc.stdout.rstrip("\n")).resolve()
+
+
+def _git_path(root: Path, name: str) -> Path:
+    path = Path(_out(root, "rev-parse", "--git-path", name))
+    return path if path.is_absolute() else root / path
+
+
+def validate_label(label: str) -> str:
+    if LABEL_RE.fullmatch(label) is None:
+        raise GuardError(
+            f"invalid label {label!r}: use letters, digits, '.', '_' or '-' "
+            "(at most 64 characters, starting with a letter or digit)"
+        )
+    return label
+
+
+def _quoted(path: str) -> str:
+    """Quote a name that cannot be printed as it is."""
+    return path if path.isprintable() else repr(path)
+
+
+def _names(paths: Iterable[str]) -> str:
+    """A bounded list of paths."""
+    shown = [_quoted(path) for path in paths]
+    more = f" and {len(shown) - LIST_MAX} more" if len(shown) > LIST_MAX else ""
+    return ", ".join(shown[:LIST_MAX]) + more
+
+
+def unmerged_paths(root: Path) -> list[str]:
+    paths = []
+    for entry in filter(None, _out(root, "ls-files", "-u", "-z").split("\0")):
+        path = entry.partition("\t")[2]
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _refuse_unmerged(root: Path) -> None:
+    unmerged = unmerged_paths(root)
+    if unmerged:
+        raise GuardError(f"unmerged index entries: {_names(unmerged)}")
+
+
+def index_tree(root: Path, temp: Staged | None = None) -> str:
+    """The tree of the index. Waits while another Git command has it locked."""
+    deadline = time.monotonic() + INDEX_LOCK_SECONDS
+    while True:
+        try:
+            return _out(root, "write-tree", temp=temp)
+        except GuardError as exc:
+            if "index.lock" not in str(exc) or time.monotonic() > deadline:
+                raise
+        time.sleep(0.05)
+
+
+@contextmanager
+def locked(root: Path) -> Generator[None, None, None]:
+    """Let one command at a time change records, so that no verdict is lost."""
+    folder = _git_path(root, GUARD_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _remove_stale(parent: Path) -> None:
+    """Delete the temporary folders of runs that were killed."""
+    for folder in parent.glob(f"{TEMP_PREFIX}*"):
+        with suppress(FileNotFoundError):  # its own run has just removed it
+            age = time.time() - folder.stat().st_mtime
+            if folder.is_dir() and age > STALE_SECONDS:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+def _add_failure(stderr: str) -> str:
+    """Say why `git add --all` failed and what to do about it."""
+    said = [line for line in stderr.splitlines() if not line.startswith("hint: ")]
+    reasons = [line for line in said if line.startswith(("error: ", "fatal: "))]
+    reason = "; ".join(reasons) or " ".join(said) or "git add failed"
+    if any(os.strerror(code) in reason for code in (errno.ENOSPC, errno.EDQUOT)):
+        return (
+            "not enough disk space for a temporary copy of the changed files in the "
+            "Git directory: free some or ignore large files, then run this again "
+            f"({reason})"
+        )
+    return (
+        f"cannot read every file: {reason}; fix or ignore that path, then run this "
+        "again"
+    )
+
+
+@contextmanager
+def staged_copy(root: Path) -> Generator[Staged, None, None]:
+    """A temporary index in which every file is staged, as by `git add --all`.
+
+    The index is a copy and new objects go to a temporary folder. Both are in the
+    Git directory, where they cannot become part of the files themselves.
+    """
+    index = _git_path(root, "index")
+    # Quoted, because Git splits this list at colons.
+    stores = [json.dumps(str(_git_path(root, "objects").resolve()), ensure_ascii=False)]
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        stores.append(os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"])
+    parent = _git_path(root, GUARD_DIR)
+    parent.mkdir(parents=True, exist_ok=True)
+    _remove_stale(parent)
+    options = list(TEMP_OPTIONS)
+    # core.hooksPath does not switch off hooks that are defined in Git config.
+    for name in _config_hooks(root, "post-index-change"):
+        options += ["-c", f"hook.{name}.enabled=false"]
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, dir=parent) as folder:
+        copy, objects = Path(folder).resolve() / "index", Path(folder).resolve() / "new"
+        objects.mkdir()
+        if index.is_file():
+            # copy2 keeps the time stamp: Git needs it to notice a file that was
+            # changed in the same instant as the index.
+            shutil.copy2(index, copy)
+        env = {
+            "GIT_INDEX_FILE": str(copy),
+            "GIT_OBJECT_DIRECTORY": str(objects),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(stores),
+        }
+        temp = Staged(env, options)
+        proc = _git(root, "add", "--all", temp=temp)
+        if proc.returncode != 0:
+            raise GuardError(_add_failure(proc.stderr))
+        # Git skips a folder that it cannot open, and still succeeds.
+        temp.unread = [
+            line.removeprefix("warning: ")
+            for line in proc.stderr.splitlines()
+            if os.strerror(errno.EACCES) in line
+        ]
+        yield temp
+
+
+def changed_files(
+    root: Path, base: str | None, temp: Staged | None = None
+) -> dict[str, str | None]:
+    """Files in the index that differ from base: "mode blob", or None if deleted."""
+    output = _out(
+        root,
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        "--no-renames",
+        "--ignore-submodules=none",
+        base or _empty_tree(root),
+        "--",
+        temp=temp,
+    )
+    fields = output.split("\0")
+    files: dict[str, str | None] = {}
+    for meta, path in zip(fields[::2], fields[1::2]):
+        _, mode, _, blob, status = meta.split(" ")
+        files[path] = None if status == "D" else f"{mode} {blob}"
+    return files
+
+
+def _uncovered(root: Path, temp: Staged) -> list[str]:
+    """Warn about what the tree id does not show.
+
+    That is what Git cannot read, and changes inside submodules and nested
+    repositories, of which a tree id holds only the commit.
+    """
+    warnings = []
+    if temp.unread:
+        warnings.append(f"not covered, because unreadable: {_names(temp.unread)}")
+    output = _out(
+        root, "diff-files", "--raw", "-z", "--ignore-submodules=none", temp=temp
+    )
+    fields = output.split("\0")
+    dirty = [
+        path
+        for meta, path in zip(fields[::2], fields[1::2])
+        if meta.startswith(":160000")
+    ]
+    if dirty:
+        warnings.append(
+            "uncommitted changes inside other repositories are not covered: "
+            f"{_names(dirty)}; check them there with --repo"
+        )
+    return warnings
+
+
+def head_commit(root: Path) -> str | None:
+    proc = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def first_parent(root: Path, commit: str) -> str | None:
+    proc = _git(root, "rev-parse", "--verify", "-q", f"{commit}^1")
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _empty_tree(root: Path) -> str:
+    return _out(root, "hash-object", "-t", "tree", os.devnull)
+
+
+def staged_changes(root: Path, base: str | None) -> list[tuple[str, str]]:
+    """(status, path) of what the next commit changes relative to its parent."""
+    output = _out(
+        root,
+        "diff",
+        "--cached",
+        base or _empty_tree(root),
+        "--name-status",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+    )
+    fields = output.split("\0")
+    return list(zip(fields[::2], fields[1::2]))
+
+
+def merged_code(root: Path) -> list[str]:
+    """Code that the other side of an open merge changed and that is not taken as it is.
+
+    Compared with HEAD alone, a merge that drops their change has no change at all.
+    """
+    theirs = _git(root, "diff", "--name-only", "-z", "HEAD...MERGE_HEAD", "--")
+    if theirs.returncode != 0:  # no merge is open, or the histories are unrelated
+        return []
+    names = set(theirs.stdout.split("\0"))
+    differs = [path for _, path in staged_changes(root, "MERGE_HEAD")]
+    return [path for path in differs if path in names and is_code(path)]
+
+
+def is_code(path: str) -> bool:
+    name = Path(path)
+    if name.name in AGENT_NAMES or _in_skill(name):
+        return True
+    return not (
+        CONTRACT_RE.fullmatch(path)
+        or name.suffix.lower() in DOC_SUFFIXES
+        or name.name in DOC_NAMES
+    )
+
+
+def _in_skill(path: Path) -> bool:
+    """Markdown below a skills/<name>/ folder is read by agents as instructions."""
+    markdown = path.suffix.lower() in (".md", ".markdown")
+    return markdown and "skills" in path.parts[:-2]
+
+
+def _config_hooks(root: Path, event: str) -> list[str]:
+    """Enabled hooks that `git hook list` reports; [] if none or unsupported."""
+    proc = _git(root, "hook", "list", "-z", event)
+    if proc.returncode == 0:
+        return [
+            entry
+            for entry in proc.stdout.split("\0")
+            if entry and not entry.startswith(("disabled\t", "event-disabled\t"))
+        ]
+    unsupported = proc.returncode == 129 or "is not a git command" in proc.stderr
+    if unsupported or "no hooks found" in proc.stderr:
+        return []
+    raise GuardError(f"cannot list {event} hooks: {proc.stderr.strip()}")
+
+
+def enabled_commit_hooks(root: Path) -> list[str]:
+    """Commit-time hooks Git would run: hook-directory files and config hooks."""
+    hooks_dir = _git_path(root, "hooks")
+    found = []
+    for event in COMMIT_HOOKS:
+        path = hooks_dir / event
+        in_dir = path.is_file() and os.access(path, os.X_OK)
+        if in_dir:
+            found.append(str(path))
+        for name in _config_hooks(root, event):
+            if not (in_dir and name == "hook from hookdir"):
+                found.append(f"{event} hook {name!r} from Git config")
+    return found
+
+
+def _record_path(root: Path, label: str) -> Path:
+    return _git_path(root, f"{GUARD_DIR}/{validate_label(label)}.json")
+
+
+def load_record(root: Path, label: str) -> dict[str, Any]:
+    path = _record_path(root, label)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise GuardError(
+            f"no record for label {label!r}; run `record {label}` first (with "
+            "--worktree when the work stays uncommitted)"
+        ) from None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise GuardError(f"cannot read record {label!r}: {exc}") from None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != VERSION
+        or data.get("label") != label
+        or not isinstance(data.get("index_tree"), str)
+        or OID_RE.fullmatch(data["index_tree"]) is None
+        or not (data.get("head") is None or isinstance(data.get("head"), str))
+        or not isinstance(data.get("reviews", {}), dict)
+        or not all(isinstance(item, dict) for item in data.get("reviews", {}).values())
+        or not isinstance(data.get("rounds", 0), int)
+        or not isinstance(data.get("follow_ups", []), list)
+        or not all(isinstance(item, str) for item in data.get("follow_ups", []))
+        or not isinstance(data.get("files", {}), dict)
+        or not all(
+            value is None or isinstance(value, str)
+            for value in data.get("files", {}).values()
+        )
+    ):
+        raise GuardError(f"invalid record for label {label!r}: {path}")
+    return data
+
+
+def records_of(root: Path, tree: str) -> dict[str, dict[str, Any]]:
+    """Every valid record of this content, by label."""
+    found = {}
+    for path in sorted(_git_path(root, GUARD_DIR).glob("*.json")):
+        try:
+            record = load_record(root, path.stem)
+        except GuardError:
+            continue
+        if record["index_tree"] == tree:
+            found[record["label"]] = record
+    return found
+
+
+def _verdicts(
+    named: dict[str, dict[str, Any]], others: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """All verdicts in the named records, and open findings in the others."""
+    reviews = {label: r["reviews"] for label, r in named.items() if r.get("reviews")}
+    for label, record in others.items():
+        found = {
+            reviewer: review
+            for reviewer, review in record.get("reviews", {}).items()
+            if review.get("verdict") != "approved"
+        }
+        if found and label not in named:
+            reviews[label] = found
+    return reviews
+
+
+def _differing(
+    root: Path, record: dict[str, Any], temp: Staged | None = None
+) -> list[str]:
+    """Files in the index that are not as recorded; [] if that cannot be told."""
+    # The tree of a `--worktree` record was never stored, so its files are.
+    recorded = record.get("files")
+    base = record["index_tree"] if recorded is None else record["head"]
+    try:
+        current = changed_files(root, base, temp)
+    except GuardError:  # Git has removed the recorded tree or commit
+        return []
+    return sorted({path for path, _ in (recorded or {}).items() ^ current.items()})
+
+
+def _head_moved(label: str, record: dict[str, Any], head: str | None) -> list[str]:
+    if record["head"] == head:
+        return []
+    return [
+        f"HEAD moved since {label!r} was recorded "
+        f"({_short(record['head'])} -> {_short(head)})"
+    ]
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def _short(oid: str | None) -> str:
+    return oid[:12] if oid else "unborn"
+
+
+def _reviewed_before(
+    root: Path, previous: dict[str, Any], record: dict[str, Any]
+) -> list[str]:
+    """What a reviewer of the earlier snapshot still has to look at."""
+    old, new = previous["index_tree"], record["index_tree"]
+    start = f"Tree {old} was already reviewed, so only the changes since then and "
+    start += "what they affect need a look"
+    if "files" in previous and "files" in record:
+        changed = {
+            path for path, _ in previous["files"].items() ^ record["files"].items()
+        }
+        return [f"{start}: {_names(sorted(changed))}."]
+    if "files" in previous or "files" in record:
+        return []  # the tree of a `--worktree` record was never stored
+    if _git(root, "cat-file", "-e", f"{old}^{{tree}}").returncode:
+        return []
+    return [f"{start}: `git diff {old} {new}`."]
+
+
+def _follow_ups(records: Iterable[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """What reviewers noted without blocking, and the line that says so."""
+    found = list(
+        dict.fromkeys(text for r in records for text in r.get("follow_ups", []))
+    )
+    if not found:
+        return [], []
+    return found, [
+        "Follow-ups that did not block; list them in the final answer: "
+        + "; ".join(found)
+    ]
+
+
+def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], list[str]]:
+    """Basic checks that the project lacks, and what to do about them.
+
+    This is only a reminder: whatever happens here, it blocks nothing.
+    """
+    missing, no_secret_scan, lines = None, True, []
+    try:
+        find = runpy.run_path(str(SCAN_SCRIPT))["find_missing_checks"]
+        missing, no_secret_scan = find(root)
+    except (Exception, SystemExit) as exc:
+        lines = [f"Note: did not look for missing checks: {type(exc).__name__}"]
+    if missing:
+        ask = "do not ask about it now."
+        if commit:
+            ask = (
+                "if a push follows and the user was not yet asked, ask once before it "
+                "whether to add them (ENGINEERING.md, Basic checks of a repository). "
+                "When nobody can answer, skip the question."
+            )
+        lines = [
+            f"Note: the project lacks these basic checks: {', '.join(missing)}. Say so "
+            f"in the final answer; {ask}"
+        ]
+    data: dict[str, Any] = {"missing_checks": missing}
+    if commit:
+        scan = PUSH_SCAN.format(_short(commit)) if no_secret_scan else None
+        data["before_push"] = scan
+        lines += [f"Note: before a push, look for secrets: {scan}"] if scan else []
+    return data, lines
+
+
+def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
+    validate_label(label)
+    _refuse_unmerged(root)
+    head = head_commit(root)
+    record: dict[str, Any] = {
+        "version": VERSION,
+        "label": label,
+        "head": head,
+        "time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+    }
+    warnings: list[str] = []
+    if worktree:
+        with staged_copy(root) as temp:
+            tree = index_tree(root, temp)
+            record["files"] = changed_files(root, head, temp)
+            warnings = _uncovered(root, temp)
+    else:
+        tree = index_tree(root)
+    record["index_tree"] = tree
+    kind = "files as they are, tree" if worktree else "index tree"
+    lines = [f"Recorded {label!r}: {kind} {tree} (HEAD {_short(head)})."]
+    with locked(root):
+        try:
+            previous = load_record(root, label)
+        except GuardError:
+            previous = None
+        if previous and previous["index_tree"] != tree:
+            lines.append(
+                f"Replaced the previous {label!r} record "
+                f"(tree {previous['index_tree']})."
+            )
+        elif previous and previous["head"] == head and previous.get("reviews"):
+            record["reviews"] = previous["reviews"]
+            lines.append("Same snapshot: its review verdicts still apply.")
+        if previous and previous["head"] == head:
+            for key in ("rounds", "follow_ups"):
+                if key in previous:
+                    record[key] = previous[key]
+            if previous["index_tree"] != tree and previous.get("reviews"):
+                lines += _reviewed_before(root, previous, record)
+                verdicts = previous["reviews"].values()
+                if any(review.get("verdict") != "approved" for review in verdicts):
+                    record["rounds"] = record.get("rounds", 0) + 1
+        _write_json(_record_path(root, label), record)
+    if worktree:
+        # `:/` lists the whole repository from any folder.
+        how = "`git diff HEAD`, and new files from `git ls-files -o --exclude-standard :/`"
+        if head is None:
+            how = "all of `git ls-files -co --exclude-standard :/`"
+        listed = _out(root, "ls-files", "-o", "--exclude-standard", "-z")
+        new = list(filter(None, listed.split("\0")))
+        if new:
+            lines.append(
+                f"New files: {_names(new)}. If a check only generated one of them, "
+                "delete it and record again; a file of the user stays."
+            )
+        lines += [
+            f"The reviewer must confirm reviewing tree {tree}: the files as they are "
+            f"({how}).",
+            f"Change nothing until `finish {label}`; after a change, record again.",
+        ]
+    else:
+        lines.append(
+            f"The reviewer must confirm reviewing exactly tree {tree} "
+            f"(`git diff --cached`, or `git diff HEAD {tree}`)."
+        )
+    return Result(0, {"ok": True, **record, "warnings": warnings}, lines, warnings)
+
+
+def _one_line(value: str, what: str) -> str:
+    text = value.strip()
+    if not text or len(text) > TEXT_MAX or not text.isprintable():
+        raise GuardError(f"{what} must be one line of 1 to {TEXT_MAX} characters")
+    return text
+
+
+def cmd_review(
+    root: Path,
+    label: str,
+    tree: str,
+    reviewer: str,
+    verdict: str,
+    summary: str,
+    follow_ups: Iterable[str] = (),
+) -> Result:
+    """Store a reviewer's verdict on the recorded tree.
+
+    Each reviewer has one current verdict. It ends an earlier `verify`. Follow-ups
+    do not block; they stay with the record until HEAD moves.
+    """
+    record = load_record(root, label)
+    if tree != record["index_tree"]:
+        raise GuardError(
+            f"the review covers tree {tree}, but {label!r} records "
+            f"{record['index_tree']}; review the recorded tree"
+        )
+    reviewer = _one_line(reviewer, "--reviewer")
+    record.pop("parent", None)
+    record.setdefault("reviews", {})[reviewer] = {
+        "verdict": verdict,
+        "summary": _one_line(summary, "--summary"),
+        "time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+    }
+    noted = [_one_line(text, "--follow-up") for text in follow_ups]
+    if noted:
+        known = record.get("follow_ups", [])
+        record["follow_ups"] = list(dict.fromkeys([*known, *noted]))
+    _write_json(_record_path(root, label), record)
+    lines = [f"Review of {label!r} tree {tree} by {reviewer}: {verdict}."]
+    if verdict != "approved":
+        if record.get("rounds", 0) >= MAX_FIX_ROUNDS:
+            lines.append(
+                f"Still open after {record['rounds']} rounds of fixes: stop patching. "
+                "Choose a simpler approach, or take this part out, set its criterion "
+                "to `blocked` and tell the user."
+            )
+        else:
+            lines.append("Fix what blocks and nothing else, then record again.")
+    return Result(0, {"ok": True, **record}, lines)
+
+
+def _check_review(
+    current: str,
+    reviews: dict[str, dict[str, dict[str, Any]]],
+    exception: str | None = None,
+    subject: str = "staged code",
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (output lines, errors, warnings) for the verdicts on this tree."""
+    lines, errors, warnings = [], [], []
+    verdicts = [
+        (label, reviewer, review)
+        for label, by_reviewer in reviews.items()
+        for reviewer, review in by_reviewer.items()
+    ]
+    for label, reviewer, review in verdicts:
+        said = f"{reviewer}: {review.get('summary')}"
+        if review.get("verdict") == "approved":
+            lines.append(f"Approved in the {label!r} record by {said}")
+        elif exception is None:
+            errors.append(f"unresolved review findings in {label!r} by {said}")
+        else:
+            warnings.append(
+                f"unresolved review findings in {label!r} by {said}; "
+                f"user-authorized exception: {exception}"
+            )
+    if not reviews:
+        errors.append(
+            f"{subject} has no review verdict for tree {current}: have a reviewer "
+            "other than the implementer check it, then run `review`"
+        )
+    return lines, errors, warnings
+
+
+def _contract_report(root: Path, slug: str, staged: bool = True) -> dict[str, Any]:
+    """`contract.py report --json`; an "error" key means no report."""
+    if not CONTRACT_SCRIPT.is_file():
+        return {"ok": False, "error": f"contract checker not found: {CONTRACT_SCRIPT}"}
+    proc = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(CONTRACT_SCRIPT),
+            "--repo",
+            str(root),
+            "report",
+            slug,
+            *(["--staged"] if staged else []),
+            "--json",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict) or ("error" not in data and "markdown" not in data):
+        detail = proc.stderr.strip() or f"exit {proc.returncode}"
+        return {"ok": False, "error": f"contract checker failed: {detail}"}
+    data["ok"] = proc.returncode == 0 and data.get("ok") is True
+    return data
+
+
+def _why_open(report: dict[str, Any]) -> str:
+    """For example " (open: c1 (pending); r3 has no criterion)"."""
+    statuses = {c["id"]: c["status"] for c in report.get("criteria", [])}
+    open_items = ", ".join(f"{i} ({statuses.get(i)})" for i in report["open"])
+    reasons = [f"open: {open_items}"] if open_items else []
+    reasons += report.get("gaps", [])
+    return f" ({'; '.join(reasons)})" if reasons else ""
+
+
+def _only_parts_blocked(report: dict[str, Any]) -> bool:
+    """Whether only parts of the request wait for the user. A blocked check of the
+    project or a documented rule still needs an exception."""
+    waiting = [c for c in report.get("criteria", []) if c["id"] in report["open"]]
+    return bool(report.get("only_blocked")) and all(
+        re.fullmatch(r"r\d+(\s*,\s*r\d+)*", c.get("for", "")) for c in waiting
+    )
+
+
+def _check_contract(
+    root: Path,
+    slug: str,
+    base: str | None,
+    exception: str | None = None,
+    temp: Staged | None = None,
+) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
+    """Return (report data, output lines, errors, warnings).
+
+    With a temporary index (`finish`) this checks the contract file as it is, and
+    blocked criteria do not count as a failure when nothing else is open.
+    """
+    report = _contract_report(root, slug, staged=temp is None)
+    if "error" in report:
+        return report, [], [f"contract {slug!r}: {report['error']}"], []
+    title = "Staged contract report:" if temp is None else "Contract report:"
+    lines = [title, report["markdown"]]
+    warnings = [w.removeprefix("warning: ") for w in report.get("warnings", [])]
+    errors = []
+    path = report["path"]
+    blob = ("rev-parse", "--verify", "-q")
+    now = _git(root, *blob, f":{path}", temp=temp).stdout.strip()
+    before = _git(root, *blob, f"{base}:{path}").stdout.strip()
+    if base and now and now == before:
+        subject = f"the staged {path}" if temp is None else path
+        errors.append(
+            f"{subject} is unchanged from the previous commit, so it does "
+            "not cover this change: update its criteria and evidence, or use this "
+            "task's contract; after a merge or follow-up change, rerun the checks "
+            "(`contract.py run`) and name the new state in the evidence"
+        )
+    if not report["ok"] and not (temp is not None and report.get("only_blocked")):
+        where = " in the staged snapshot" if temp is None else ""
+        problem = f"contract {slug!r} is not done{where}{_why_open(report)}"
+        if _only_parts_blocked(report):
+            warnings.append(f"{problem}; say in the final answer what is missing")
+        elif exception is None:
+            errors.append(problem)
+        else:
+            warnings.append(f"{problem}; user-authorized exception: {exception}")
+    return report, lines, errors, warnings
+
+
+def _other_contracts(
+    root: Path, changes: list[tuple[str, str]], reports: list[dict[str, Any]]
+) -> list[str]:
+    """Warn about staged contracts that were not named and are open or invalid."""
+    paths = {report.get("path") for report in reports}
+    errors = {report.get("error") for report in reports}
+    others = [
+        path
+        for status, path in changes
+        if status != "D" and CONTRACT_RE.fullmatch(path) and path not in paths
+    ]
+    warnings = []
+    for path in others[:LIST_MAX]:
+        report = _contract_report(root, Path(path).name)
+        if "error" not in report and not report["ok"]:
+            warnings.append(
+                f"this commit also contains {path}, which is not done"
+                f"{_why_open(report)}; if it belongs to this work, finish it and add "
+                "--contract for it"
+            )
+        elif "error" in report and report["error"] not in errors:
+            warnings.append(
+                f"this commit also contains {path}, which cannot be checked: "
+                f"{report['error']}"
+            )
+    if len(others) > LIST_MAX:
+        warnings.append(f"{len(others) - LIST_MAX} more staged contracts not checked")
+    return warnings
+
+
+def _need_reason(option: str, value: str | None) -> None:
+    if value is not None and not value.strip():
+        raise GuardError(f"{option} needs a non-empty reason")
+
+
+def cmd_verify(
+    root: Path,
+    labels: list[str],
+    contracts: list[str],
+    no_contract: str | None,
+    hooks_checked: str | None,
+    contract_exception: str | None = None,
+    review_exception: str | None = None,
+    amend: str | None = None,
+) -> Result:
+    for label in labels:
+        validate_label(label)
+    _need_reason("--no-contract", no_contract)
+    _need_reason("--hooks-checked", hooks_checked)
+    _need_reason("--contract-exception", contract_exception)
+    _need_reason("--review-exception", review_exception)
+    _need_reason("--amend", amend)
+    if contract_exception is not None and not contracts:
+        raise GuardError("--contract-exception needs --contract")
+    errors: list[str] = []
+    warnings: list[str] = []
+    lines: list[str] = []
+    unmerged = unmerged_paths(root)
+    current = None
+    if unmerged:
+        errors.append(f"unmerged index entries: {_names(unmerged)}")
+    else:
+        current = index_tree(root)
+        lines.append(f"Index tree: {current}")
+    head = head_commit(root)
+    if amend is not None and head is None:
+        raise GuardError("--amend needs an existing commit")
+    parent = first_parent(root, "HEAD") if amend is not None else head
+    changes = [] if unmerged else staged_changes(root, parent)
+    staged = [f"{status} {path}" for status, path in changes]
+    code = [path for _, path in changes if is_code(path)]
+    merged = [] if unmerged else [p for p in merged_code(root) if p not in code]
+    if not unmerged and not changes and not _git_path(root, "MERGE_HEAD").exists():
+        errors.append("nothing is staged to commit")
+    if amend is not None:
+        warnings.append(f"the commit will replace HEAD {_short(head)}: {amend}")
+    records = {}
+    recorded = {}
+    reviews: dict[str, dict[str, dict[str, Any]]] = {}
+    for label in labels:
+        try:
+            record = load_record(root, label)
+        except GuardError as exc:
+            errors.append(str(exc))
+            continue
+        recorded[label] = record["index_tree"]
+        # Only a `verify` that passes now may vouch for the next commit.
+        if record.pop("parent", None) is not None:
+            _write_json(_record_path(root, label), record)
+        if current is not None and record["index_tree"] != current:
+            differing = _differing(root, record)
+            names = f" (different: {_names(differing)})" if differing else ""
+            errors.append(
+                f"index tree differs from the {label!r} record "
+                f"({record['index_tree']}): the staged snapshot changed after it "
+                f"was recorded{names}; re-record it and repeat that review or QA"
+            )
+        elif current is not None:
+            lines.append(f"Matches the {label!r} record.")
+            records[label] = record
+        warnings += _head_moved(label, record, head)
+
+    if current is not None:
+        same = records_of(root, current)
+        others = {name: r for name, r in same.items() if r["head"] == head}
+        reviews = _verdicts(records, others)
+    if current is not None and (code or merged or reviews):
+        review_lines, review_errors, review_warnings = _check_review(
+            current, reviews, review_exception
+        )
+        lines += review_lines
+        errors += review_errors
+        warnings += review_warnings
+
+    contract_data: dict[str, Any] | None = None
+    reports = []
+    for slug in dict.fromkeys(contracts):
+        report, report_lines, report_errors, report_warnings = _check_contract(
+            root, slug, parent, contract_exception
+        )
+        if any(report.get("path", "") == other.get("path") for other in reports):
+            continue  # the same contract under another name
+        reports.append({"slug": slug, "exception": contract_exception, **report})
+        lines += report_lines
+        errors += report_errors
+        warnings += report_warnings
+    if len(reports) == 1:
+        contract_data = reports[0]
+    warnings += _other_contracts(root, changes, reports)
+    if no_contract is not None:
+        if merged:
+            errors.append(
+                "the open merge changes or leaves out code of others, which needs a "
+                f"contract: {_names(merged)}"
+            )
+        elif code:
+            errors.append(
+                "--no-contract is only for commits without code or agent "
+                f"instructions; staged code: {_names(code)}"
+            )
+        contract_data = {"slug": None, "reason": no_contract, "staged": staged}
+        lines.append(f"No contract: {no_contract}")
+        lines.append(f"Staged changes ({len(staged)}):")
+        lines += [f"  {status} {_quoted(path)}" for status, path in changes[:LIST_MAX]]
+        if len(staged) > LIST_MAX:
+            lines.append(f"  ... {len(staged) - LIST_MAX} more")
+
+    hooks = enabled_commit_hooks(root)
+    if hooks and hooks_checked is None:
+        errors.append(
+            "enabled commit-time hooks can change the committed snapshot: "
+            f"{', '.join(hooks)}; inspect them, then rerun with --hooks-checked REASON"
+        )
+    elif hooks:
+        warnings.append(
+            f"enabled commit-time hooks: {', '.join(hooks)}; checked: {hooks_checked}"
+        )
+
+    ok = not errors
+    follow_ups, follow_up_lines = _follow_ups(records.values())
+    lines += follow_up_lines
+    lines += [f"FAILED: {error}" for error in errors]
+    if ok:
+        for label, record in records.items():
+            _write_json(_record_path(root, label), {**record, "parent": parent or ""})
+        command = "git commit --amend" if amend is not None else "git commit"
+        forbidden = "" if amend is not None else "--amend, "
+        lines.append(
+            f"OK: commit now with plain `{command}` (no -a, paths, --include, "
+            f"--only, {forbidden}or --no-verify), then run `check-commit "
+            f"{' '.join(labels)}`."
+        )
+    else:
+        lines.append("BLOCKED: do not commit.")
+    data = {
+        "ok": ok,
+        "index_tree": current,
+        "head": head,
+        "recorded": recorded,
+        "reviews": reviews,
+        "contract": contract_data,
+        "contracts": reports,
+        "follow_ups": follow_ups,
+        "hooks": hooks,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    return Result(0 if ok else 1, data, lines, warnings)
+
+
+def _contracts_since_head(files: dict[str, str | None], code: list[str]) -> list[str]:
+    """Names of the contracts that are new or changed since HEAD."""
+    names = [
+        Path(path).name
+        for path, blob in files.items()
+        if blob is not None and CONTRACT_RE.fullmatch(path)
+    ]
+    if names:
+        return sorted(names)
+    advice = "name this task's contract with --contract, or create it"
+    if not code:
+        advice += '; without changed code, --no-contract "<reason>" is enough'
+    raise GuardError(f"no contract is new or changed since HEAD: {advice}")
+
+
+def cmd_finish(
+    root: Path, label: str, contract: str | None, no_contract: str | None
+) -> Result:
+    """The final check of work that stays uncommitted."""
+    validate_label(label)
+    _need_reason("--no-contract", no_contract)
+    _refuse_unmerged(root)
+    with staged_copy(root) as temp:
+        return _finish(root, temp, label, contract, no_contract)
+
+
+def _finish(
+    root: Path,
+    temp: Staged,
+    label: str,
+    contract: str | None,
+    no_contract: str | None,
+) -> Result:
+    head = head_commit(root)
+    tree = index_tree(root, temp)
+    files = changed_files(root, head, temp)
+    warnings = _uncovered(root, temp)
+    if not files:
+        raise GuardError(
+            "nothing is uncommitted, so `finish` has nothing to check: committed work "
+            "is checked by `verify` before and `check-commit` after the commit"
+            + "".join(f"; {warning}" for warning in warnings)
+        )
+    code = [path for path in files if is_code(path)]
+    try:
+        record = load_record(root, label)
+    except GuardError as exc:
+        raise GuardError(f"{exc}; note: {GATE_HINT}") from None
+    lines, errors, changed = [f"Files as they are: tree {tree}"], [], []
+    reviews: dict[str, dict[str, dict[str, Any]]] = {}
+    if record["index_tree"] != tree:
+        changed = _differing(root, record, temp)
+        errors.append(
+            f"files changed since the {label!r} record: "
+            f"{_names(changed) or 'unknown'}; delete new files that only a check "
+            "generated and run `finish` again; after any other change, run "
+            f"`record {label} --worktree` again and repeat the review"
+        )
+    else:
+        lines.append(f"Matches the {label!r} record.")
+        reviews = _verdicts({label: record}, records_of(root, tree))
+        if code or reviews:
+            review_lines, review_errors, review_warnings = _check_review(
+                tree, reviews, subject="changed code"
+            )
+            lines += review_lines
+            errors += review_errors
+            warnings += review_warnings
+    warnings += _head_moved(label, record, head)
+
+    contract_data: dict[str, Any] | None = None
+    contracts: list[dict[str, Any]] = []
+    blocked: list[str] = []
+    if no_contract is not None:
+        if code:
+            errors.append(
+                "--no-contract is only for work without code or agent "
+                f"instructions; changed code: {_names(code)}; if this task changed "
+                "none of it, `finish` does not apply: leave these files alone and "
+                "say in the final answer that they were already changed"
+            )
+        contract_data = {"slug": None, "reason": no_contract}
+        lines += [f"No contract: {no_contract}", f"Changed files: {_names(files)}"]
+    else:
+        try:
+            slugs = [contract] if contract else _contracts_since_head(files, code)
+        except GuardError as exc:
+            slugs = []
+            errors.append(str(exc))
+        # Work of earlier tasks can still be uncommitted: then all must be done.
+        for slug in slugs:
+            report, report_lines, report_errors, report_warnings = _check_contract(
+                root, slug, head, temp=temp
+            )
+            contracts.append({"slug": slug, **report})
+            if report.get("only_blocked"):
+                of = f" of {slug}" if len(slugs) > 1 else ""
+                blocked += [f"{criterion}{of}" for criterion in report["open"]]
+            lines += report_lines
+            if len(slugs) > 1:
+                advice = "if it belongs to other work, name this task's contract with"
+                report_errors = [f"{e}; {advice} --contract" for e in report_errors]
+            errors += report_errors
+            warnings += report_warnings
+        contract_data = contracts[0] if len(contracts) == 1 else None
+
+    follow_ups, follow_up_lines = _follow_ups([record])
+    lines += follow_up_lines
+    missing, missing_lines = _missing_checks(root, None)
+    lines += missing_lines
+    lines += [f"FAILED: {error}" for error in errors]
+    if errors:
+        lines.append("NOT FINISHED: resolve this, then run `finish` again.")
+        lines.append(f"Note: {GATE_HINT}.")
+    elif blocked:
+        lines.append(
+            f"OK: finished, except for the blocked criteria: {', '.join(blocked)}"
+        )
+    else:
+        lines.append("OK: finished.")
+    data = {
+        "ok": not errors,
+        "index_tree": tree,
+        "head": head,
+        "recorded": {label: record["index_tree"]},
+        "files": sorted(files),
+        "changed_since_record": changed,
+        "reviews": reviews,
+        "contract": contract_data,
+        "contracts": contracts,
+        "blocked": blocked,
+        "follow_ups": follow_ups,
+        **missing,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    return Result(1 if errors else 0, data, lines, warnings)
+
+
+def cmd_check_commit(root: Path, labels: list[str], rev: str) -> Result:
+    if not rev or rev.startswith("-"):
+        raise GuardError(f"invalid revision {rev!r}")
+    proc = _git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
+    if proc.returncode != 0:
+        raise GuardError(f"cannot resolve commit {rev!r}")
+    commit = proc.stdout.strip()
+    tree = _out(root, "rev-parse", "--verify", "-q", f"{commit}^{{tree}}")
+    parent = first_parent(root, commit) or ""
+    differing, errors = [], []
+    lines = [f"Commit {commit} has tree {tree}."]
+    records = [load_record(root, label) for label in labels]
+    for label, record in zip(labels, records):
+        if record["index_tree"] != tree:
+            differing.append(f"{label!r} recorded {record['index_tree']}")
+        elif "parent" not in record:
+            errors.append(
+                f"`verify {label}` did not pass before this commit; stop push"
+            )
+        elif record["parent"] != parent:
+            errors.append(
+                f"the commit's parent is {_short(parent)}, not the "
+                f"{_short(record['parent'])} that `verify {label}` checked (amended, "
+                "or committed elsewhere); stop push"
+            )
+        else:
+            lines.append(f"Matches the {label!r} record.")
+    follow_ups, follow_up_lines = _follow_ups(records)
+    lines += follow_up_lines
+    missing, missing_lines = _missing_checks(root, commit)
+    lines += missing_lines
+    if differing:
+        errors.insert(0, f"{BREACH} ({'; '.join(differing)})")
+    lines += [f"FAILED: {error}" for error in errors]
+    if not errors:
+        lines.append("OK: the commit is the recorded snapshot.")
+    data = {"ok": not errors, "commit": commit, "tree": tree, "errors": errors}
+    data |= {"follow_ups": follow_ups, **missing}
+    return Result(1 if errors else 0, data, lines)
+
+
+def _parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Directory inside the Git worktree (default: current directory)",
+    )
+    common.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON",
+    )
+    parser = argparse.ArgumentParser(
+        description="Check that committed or finished work is what was reviewed.",
+        parents=[common],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    record = sub.add_parser(
+        "record", parents=[common], help="Record the tree id of the work"
+    )
+    record.add_argument(
+        "label", nargs="?", default="reviewed", help="'reviewed' (default) or 'qa'"
+    )
+    record.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Record the files as they are instead of the staged snapshot, for work "
+        "that stays uncommitted",
+    )
+    review = sub.add_parser(
+        "review", parents=[common], help="Store the reviewer's verdict on that tree"
+    )
+    review.add_argument("label", nargs="?", default="reviewed")
+    review.add_argument("--tree", required=True, help="Tree id the reviewer reported")
+    review.add_argument("--reviewer", required=True, help="Not the implementer")
+    review.add_argument("--verdict", required=True, choices=VERDICTS)
+    review.add_argument("--summary", required=True, help="One line: scope and findings")
+    review.add_argument(
+        "--follow-up",
+        action="append",
+        metavar="TEXT",
+        help="A finding that does not block; repeatable",
+    )
+    verify = sub.add_parser(
+        "verify", parents=[common], help="Check immediately before `git commit`"
+    )
+    verify.add_argument("labels", nargs="*", default=["reviewed"], metavar="label")
+    choice = verify.add_mutually_exclusive_group(required=True)
+    choice.add_argument(
+        "--contract",
+        metavar="SLUG",
+        action="append",
+        help="Repeat it when the commit finishes several contracts",
+    )
+    choice.add_argument(
+        "--no-contract",
+        metavar="REASON",
+        help="Only for commits without code; staged code is refused (AGENTS.md, "
+        "CLAUDE.md and Markdown in skills count as code)",
+    )
+    verify.add_argument(
+        "--hooks-checked",
+        metavar="REASON",
+        help="Allow enabled commit-time hooks after inspecting them",
+    )
+    verify.add_argument(
+        "--contract-exception",
+        metavar="REASON",
+        help="User-authorized exception: a named contract that is not done only warns",
+    )
+    verify.add_argument(
+        "--review-exception",
+        metavar="REASON",
+        help="User-authorized exception: unresolved review findings only warn",
+    )
+    verify.add_argument(
+        "--amend",
+        metavar="REASON",
+        help="User-authorized `git commit --amend` that replaces HEAD",
+    )
+    finish = sub.add_parser(
+        "finish", parents=[common], help="Final check of work that stays uncommitted"
+    )
+    finish.add_argument(
+        "label",
+        nargs="?",
+        default="reviewed",
+        help="Made with `record LABEL --worktree`",
+    )
+    choice = finish.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--contract",
+        metavar="SLUG",
+        help="Default: every contract that is new or changed since HEAD",
+    )
+    choice.add_argument(
+        "--no-contract",
+        metavar="REASON",
+        help="Only for work without code; changed code is refused",
+    )
+    check = sub.add_parser(
+        "check-commit", parents=[common], help="Compare a new commit with the record"
+    )
+    check.add_argument("labels", nargs="*", default=["reviewed"], metavar="label")
+    check.add_argument("--rev", default="HEAD")
+    return parser
+
+
+def run(args: argparse.Namespace) -> Result:
+    root = repo_root(getattr(args, "repo", None))
+    if args.command == "record":
+        return cmd_record(root, args.label, args.worktree)
+    if args.command == "review":
+        with locked(root):
+            return cmd_review(
+                root,
+                args.label,
+                args.tree,
+                args.reviewer,
+                args.verdict,
+                args.summary,
+                args.follow_up or (),
+            )
+    if args.command == "verify":
+        with locked(root):
+            return cmd_verify(
+                root,
+                args.labels,
+                args.contract or [],
+                args.no_contract,
+                args.hooks_checked,
+                args.contract_exception,
+                args.review_exception,
+                args.amend,
+            )
+    if args.command == "finish":
+        return cmd_finish(root, args.label, args.contract, args.no_contract)
+    return cmd_check_commit(root, args.labels, args.rev)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    json_output = getattr(args, "json_output", False)
+    try:
+        result = run(args)
+    except (GuardError, OSError) as exc:
+        if json_output:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        print(f"commit_guard.py: error: {exc}", file=sys.stderr)
+        return 1
+    if json_output:
+        print(json.dumps(result.data, indent=2))
+    else:
+        print("\n".join(result.lines))
+        for warning in result.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        # After these two the next step is in their own last line.
+        if result.code or args.command not in ("verify", "finish"):
+            print(NEXT_STEP)
+    return result.code
+
+
+if __name__ == "__main__":
+    # Leave normally when a timeout ends this: that stops git and removes its copies.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    sys.exit(main())

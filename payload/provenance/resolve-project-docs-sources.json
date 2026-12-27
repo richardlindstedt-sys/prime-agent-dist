@@ -1,0 +1,38 @@
+{
+  "adaptations": [],
+  "derived": false,
+  "entry": {
+    "arguments": {
+      "repo_root": {
+        "description": "Repository root to check for .prime/agent/docs-source.json",
+        "required": true,
+        "type": "string"
+      }
+    },
+    "content": "Resolve and validate the configured project documentation sources for a repository without fetching remote documents. The call pattern uses Python standard-library `runpy` to call the existing installed `project-docs` resolver; it does not install packages or duplicate the resolver. The stored call pattern accepts `repo_root`. For fixture testing, the underlying helper callable also accepts an optional `home` when invoked directly; it is not bound by the stored pattern. The returned dictionary contains `ok`, `scope`, `config_path`, `sources`, and `errors`; invalid repo configuration fails closed. Config validation checks shape/precedence, not source trust, content accessibility, redirect safety or authorization. Follow the installed `project-docs` skill before using sources. The call requires the global agent directory to contain that skill and helper; report it unavailable if missing. The `runpy` pattern executes the installed helper in the current Python kernel; inspect/trust that helper and do not treat it as a sandbox. For stronger import-path isolation use the documented CLI with the platform interpreter in isolated mode where supported. Before using this default resolver, discover and follow any applicable project-local `project-docs` skill or instructions; this global call pattern does not detect or enforce a project-local skill override.",
+    "id": "resolve-project-docs-sources",
+    "kind": "skill",
+    "metadata": {
+      "portable": true,
+      "requires_skill": "project-docs"
+    },
+    "path": "documentation",
+    "reference": {
+      "call_pattern": "runpy.run_path(str(rlm.get_harness_state(global_=True).file_path.parent.parent / 'skills' / 'project-docs' / 'docs_sources.py'))['resolve_sources'](repo_root)",
+      "import": "runpy",
+      "type": "python"
+    },
+    "title": "Resolve project documentation sources",
+    "version": 5
+  },
+  "format": "portable-harness-entry-snapshot-v1",
+  "source": {
+    "content_sha256": "a3401833b8102b0d700dd157fbe1db1aeb54b24687fc30f443e2b3e70c3fb20f",
+    "fields_sha256": "1219d40d196c14e00dd89cf3a8311ecbdba41cacaccd9c54923fa5e846c817a3",
+    "id": "resolve-project-docs-sources",
+    "kind": "skill",
+    "scope": "global",
+    "version": 5
+  },
+  "status": "provenance-only"
+}

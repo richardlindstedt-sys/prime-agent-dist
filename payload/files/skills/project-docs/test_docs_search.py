@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+"""Tests for docs_search.py. The websites are small servers on this computer."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+SKILL_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SKILL_DIR))
+
+import docs_search  # noqa: E402
+import docs_sources  # noqa: E402
+
+FILL = "This sentence makes the page long enough to count as a page with text. " * 4
+
+
+def page(
+    title: str, body: str = FILL, links: tuple[str, ...] = (), head: str = ""
+) -> str:
+    menu = "".join(f'<a href="{link}">menu entry</a>' for link in links)
+    return (
+        f"<!doctype html><html><head><title>{title} | Site</title>{head}</head><body>"
+        f"<nav>{menu}</nav><main><h1>{title}</h1><p>{body}</p></main>"
+        "<footer>imprint</footer></body></html>"
+    )
+
+
+class Case(unittest.TestCase):
+    """A project, a home folder, and a website that is a dictionary."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="with space ")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo, self.home = self.tmp / "repo", self.tmp / "home"
+        (self.repo / ".git").mkdir(parents=True)
+        self.home.mkdir()
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "XDG_"))
+        }
+        self.useFixture(
+            mock.patch.dict(os.environ, {**env, "HOME": str(self.home)}, clear=True)
+        )
+        self.useFixture(mock.patch.object(docs_search, "PAUSE", 0))
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.site: dict[str, object] = {}
+        self.asked: list[str] = []
+        self.sent: list[dict[str, str]] = []
+
+    def useFixture(self, patch) -> None:
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def serve(self) -> str:
+        """Start a website from self.site: path -> text, bytes, status or a reply."""
+        case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                case.asked.append(self.path)
+                case.sent.append(dict(self.headers))
+                found = case.site.get(self.path, 404)
+                found = found() if callable(found) else found
+                if isinstance(found, list):  # one answer after the other
+                    found = found.pop(0) if len(found) > 1 else found[0]
+                status, headers = 200, {"Content-Type": "text/html; charset=utf-8"}
+                if isinstance(found, int):
+                    status, found = found, b""
+                elif isinstance(found, tuple):
+                    status, more, found = found
+                    headers.update(more)
+                body = found.encode() if isinstance(found, str) else found
+                self.send_response(status)
+                for name, value in {"Content-Length": len(body), **headers}.items():
+                    self.send_header(name, str(value))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def configure(self, *sources: dict[str, object], everywhere: bool = False) -> None:
+        config = (self.home if everywhere else self.repo) / docs_sources.CONFIG
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"sources": sources}))
+
+    def source(self, number: int = 0) -> dict[str, str]:
+        source = docs_sources.resolve_sources(self.repo, self.home)["sources"][number]
+        docs_sources.add_fetch_command(source, self.repo, self.home)
+        return source
+
+    def run_main(self, *args: str, code: int = 0) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(docs_search.main(["--repo", str(self.repo), *args]), code)
+        return out.getvalue()
+
+    def copy(self, *args: str, code: int = 0) -> str:
+        return self.run_main("--copy", self.source()["copy"], *args, code=code)
+
+    def files(self) -> dict[str, str]:
+        folder = Path(self.source()["copy"])
+        return {
+            path.relative_to(folder).as_posix(): path.read_text(errors="replace")
+            for path in folder.rglob("*")
+            if path.is_file() and ".git" not in path.relative_to(folder).parts
+        }
+
+
+class PageTests(unittest.TestCase):
+    def text(self, body: str) -> str:
+        return docs_search.Page(body).text
+
+    def test_a_web_page_becomes_simple_markdown(self) -> None:
+        found = docs_search.Page(
+            "<title>Limits | Site</title><nav>menu</nav><div role=main><h1>Limits"
+            '<a class=headerlink href="#limits">\xb6</a></h1><p>Use <code>max_rate</code>'
+            " &amp;\n more.<h2>Table</h2><table><tr><th>Name<th>Value</tr><tr><td>a"
+            "<td>1</tr></table><ul><li>one<li>two</ul><pre><span>if x:</span>\n    y()"
+            f"</pre><div><p>{FILL}</div></div><div>after the main part</div>"
+            "<script>var no</script><footer>imprint</footer>"
+        )
+        self.assertEqual(found.title, "Limits")
+        self.assertTrue(
+            found.text.startswith(
+                "# Limits\n\nUse `max_rate` & more.\n\n## Table\n\n | Name | Value\n"
+                " | a | 1\n\n- one\n- two\n```\nif x:\n    y()\n```\n"
+            ),
+            found.text,
+        )
+        for word in ("menu", "after", "var no", "imprint"):
+            self.assertNotIn(word, found.text)
+
+    def test_the_header_and_the_notes_of_an_article_belong_to_it(self) -> None:
+        text = self.text(
+            "<header>logo</header><aside>sidebar</aside><main><article><header><h1>Title"
+            f"</h1></header><aside>Note: careful</aside><p>{FILL}</article></main>"
+        )
+        self.assertTrue(text.startswith("# Title"), text)
+        self.assertIn("Note: careful", text)
+        self.assertNotIn("logo", text)
+        self.assertNotIn("sidebar", text)
+
+    def test_a_list_of_articles_is_not_cut_to_the_first(self) -> None:
+        text = self.text(f"<article>one {FILL}</article><article>two {FILL}</article>")
+        self.assertIn("one", text)
+        self.assertIn("two", text)
+
+
+class SectionTests(unittest.TestCase):
+    def headings(self, text: str, kind: str = "markdown") -> list[tuple[str, str]]:
+        return [part[:2] for part in docs_search.sections(text, kind)[1]]
+
+    def test_markdown(self) -> None:
+        text = "---\ntitle: 'Guide'\n---\nintro\n\n# One #\n```\n# no heading\n```\n## Two\nx\n"
+        self.assertEqual(docs_search.sections(text, "markdown")[0], "Guide")
+        self.assertEqual(
+            self.headings(text), [("", ":4"), ("One", ":6"), ("Two", ":10")]
+        )
+        self.assertEqual(
+            self.headings("# C#\nx\n## a = b ##"), [("C#", ":1"), ("a = b", ":3")]
+        )
+        # A line between two paragraphs is not the start of values or of code.
+        self.assertEqual(
+            self.headings("a\n\n---\n\n# One\nx"), [("", ":1"), ("One", ":5")]
+        )
+
+    def test_restructured_text_and_asciidoc(self) -> None:
+        text = "=====\nTitle\n=====\n\ntext\n\nPart one\n--------\nmore\n"
+        title, parts = docs_search.sections(text, "rst")
+        self.assertEqual(title, "Title")
+        self.assertEqual(
+            [part.heading for part in parts if part.heading], ["Title", "Part one"]
+        )
+        self.assertIn("more", parts[-1].text)
+        text = "= Title\n\n== Part\n----\n== no heading\n----\nx\n"
+        self.assertEqual(
+            self.headings(text, "asciidoc"), [("Title", ":1"), ("Part", ":3")]
+        )
+
+
+class NameTests(unittest.TestCase):
+    def test_a_page_has_one_key_however_it_is_linked(self) -> None:
+        for url in ("/a/b", "/a/b/", "/a/b.html", "/a/b.html.md", "/a//b/index.html#c"):
+            with self.subTest(url=url):
+                url = docs_search.page_address(
+                    f"https://x.example{url}?utm=1".replace("#c?", "?")
+                )
+                self.assertEqual(docs_search.page_key(url), "/a/b")
+        first, second = (
+            docs_search.page_key(
+                docs_search.page_address(f"https://x.example/show?id={n}#top")
+            )
+            for n in (1, 2)
+        )
+        self.assertNotEqual(first, second)
+
+    def test_no_name_leaves_the_folder_or_is_hidden(self) -> None:
+        for key in (
+            "/.git/config",
+            "/../../x",
+            "/%2e%2e/%2e%2e/x",
+            "/a/%2Fetc/x",
+            "/..",
+            "",
+        ):
+            with self.subTest(key=key):
+                parts = docs_search.file_name(key, ".md").split("/")
+                self.assertFalse(
+                    [part for part in parts if part.startswith(".") or not part]
+                )
+        self.assertLess(
+            len(docs_search.file_name("/" + "ä" * 400, ".md").encode()), 100
+        )
+
+
+class CopyTests(Case):
+    def test_the_list_of_the_site_gives_the_pages(self) -> None:
+        names = [f"/docs/p{n}" for n in range(12)]
+        base = self.serve()
+        links = "\n".join(f"- [P]({base}{name}.md): x" for name in names)
+        links += f"\n- [Other](https://elsewhere.example/docs/x.md)\n- [Blog]({base}/blog.md)"
+        plain = {"Content-Type": "text/markdown"}
+        self.site = {
+            "/docs/": page("Start"),
+            "/docs/llms.txt": (200, {"Content-Type": "text/plain"}, f"# Site\n{links}"),
+            **{
+                f"{n}.md": (200, plain, f"# Page {n}\n\nabout {n}. {FILL}")
+                for n in names
+            },
+        }
+        self.configure({"type": "url", "location": f"{base}/docs/", "name": "Site"})
+        out = self.copy()
+        self.assertIn(
+            "Site: complete, 13 pages, found through llms.txt and the links", out
+        )
+        files = self.files()
+        self.assertEqual(len(files), 13)
+        self.assertTrue(
+            files["docs/p3.md"].startswith(
+                f"---\ntitle: Page /docs/p3\nurl: {base}/docs/p3.md\n---\n\n# Page /docs/p3\n"
+            )
+        )
+        self.assertNotIn("/blog.md", self.asked)
+        self.assertFalse(Path(self.source()["copy"]).stat().st_mode & 0o077)
+        # The commit is what a reviewer reads, and nothing is asked again soon.
+        folder = self.source()["copy"]
+        revision = docs_search.revision_of(Path(folder))
+        self.assertIn(f"Commit: {revision}", out)
+        self.asked.clear()
+        self.assertIn(revision, self.copy())
+        self.assertEqual(self.asked, [])
+
+    def test_a_sitemap_gives_the_pages_without_other_versions(self) -> None:
+        base = self.serve()
+        names = [f"/docs/{part}p{n}" for n in range(11) for part in ("", "1.2/", "de/")]
+        names += ["/docs/v9/only-there", "/docs/app/go/p1"]
+        inner = "".join(f"<url><loc>{base}{name}</loc></url>" for name in names)
+        self.site = {
+            "/docs": page("Start"),
+            "/robots.txt": (
+                200,
+                {"Content-Type": "text/plain"},
+                f"Sitemap: {base}/all.xml",
+            ),
+            "/all.xml": f"<sitemapindex><loc>{base}/docs.xml.gz</loc></sitemapindex>",
+            "/docs.xml.gz": gzip.compress(f"<urlset>{inner}</urlset>".encode()),
+            **{name: page(name) for name in names},
+        }
+        self.configure({"type": "url", "location": f"{base}/docs"})
+        out = self.copy()
+        self.assertIn("complete, 14 pages, found through its sitemap", out)
+        self.assertIn("Left out: 22 pages in other versions or languages", out)
+        self.assertIn("docs/v9/only-there.md", self.files())
+
+    def test_links_are_followed_when_there_is_no_list(self) -> None:
+        base = self.serve()
+        self.site = {
+            "/": (302, {"Location": "/en/latest/"}, b""),
+            "/en/latest/": page(
+                "Start", links=("a.html", "/en/old/x", "b/", "pic.png")
+            ),
+            "/en/latest/a.html": page(
+                "A", links=("b/index.html#part", "gone", "https://x.example/")
+            ),
+            "/en/latest/b/": page(
+                "B",
+                links=("../a.html", "javascript:void(0)", "moved", "/en/latest/out"),
+            ),
+            "/en/latest/out": (301, {"Location": "/elsewhere"}, b""),
+            "/elsewhere": page("Elsewhere"),
+            "/en/latest/b/index.html": page("B"),
+            "/en/latest/b/moved": (301, {"Location": "/en/latest/c?utm=2"}, b""),
+            "/en/latest/c?utm=2": page("C"),
+            "/en/latest/c": page("C"),
+        }
+        self.configure({"type": "url", "location": base})
+        self.assertIn("complete, 4 pages, found through the links", self.copy())
+        expected = [
+            "en/latest.md",
+            "en/latest/a.md",
+            "en/latest/b.md",
+            "en/latest/c.md",
+        ]
+        self.assertEqual(sorted(self.files()), expected)
+        self.assertNotIn("/en/old/x", self.asked)
+
+    def test_markdown_versions_are_preferred(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(11)]
+        link = '<link rel="alternate" type="text/markdown" href="{}.md">'
+        self.site = {
+            "/d/": page("Start", head=link.format("/d")),
+            "/sitemap.xml": "".join(f"<loc>{base}{name}</loc>" for name in names),
+            **{name: page(name, "from the web page " + FILL) for name in names},
+            **{
+                f"{n}.md": (
+                    200,
+                    {"Content-Type": "text/markdown"},
+                    f"# {n}\n\nshort {FILL}",
+                )
+                for n in names[1:]
+            },
+            "/d/p0.md": page("Not found, but with status 200"),
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        files = self.files()
+        self.assertIn("from the web page", files["d/p0.md"])
+        self.assertIn("short", files["d/p5.md"])
+        self.assertNotIn("/d/p5", self.asked)
+
+    def test_only_the_configured_folders_are_copied(self) -> None:
+        base = self.serve()
+        names = [
+            f"/docs/{part}/p{n}" for part in ("api", "guide", "news") for n in range(6)
+        ]
+        self.site = {
+            "/docs/": page("Start"),
+            "/sitemap.xml": "".join(f"<loc>{base}{name}</loc>" for name in names),
+            **{name: page(name) for name in names},
+        }
+        self.configure(
+            {"type": "url", "location": f"{base}/docs/", "paths": ["api/", "guide"]}
+        )
+        self.assertIn("complete, 12 pages", self.copy())
+
+    def test_a_long_copy_goes_on_later_and_says_that_it_is_not_complete(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(12)]
+        self.site = {
+            "/d/": page("Start"),
+            "/sitemap.xml": "".join(f"<loc>{base}{name}</loc>" for name in names),
+            **{name: page(name, f"walrus {FILL}") for name in names},
+        }
+        self.configure({"type": "url", "location": f"{base}/d/", "name": "Site"})
+        clock = iter(range(100_000))
+        with mock.patch.object(docs_search.time, "monotonic", lambda: next(clock)):
+            out = self.copy("--seconds", "60")
+        self.assertIn("are still missing. Run the same command again", out)
+        self.assertRegex(
+            self.run_main("walrus"), r"NOT COMPLETE, \d+ pages are missing"
+        )
+        self.assertIn("Site: complete, 13 pages", self.copy())
+        self.assertEqual(self.asked.count("/d/p1"), 1)
+        self.assertNotIn("NOT COMPLETE", self.run_main("walrus"))
+
+    def test_too_many_pages_are_named_and_not_hidden(self) -> None:
+        base = self.serve()
+        names = [f"/d/deep/er/p{n}" for n in range(12)] + ["/d/overview"]
+        self.site = {
+            "/d/": page("Start"),
+            "/sitemap.xml": "".join(f"<loc>{base}{name}</loc>" for name in names),
+            **{name: page(name, f"walrus {FILL}") for name in names},
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        out = self.copy("--pages", "5")
+        self.assertIn("NOT COMPLETE, 5 pages", out)
+        self.assertIn("The site has 14 or more pages below this address", out)
+        self.assertIn("d/overview.md", self.files())
+        self.assertIn("NOT COMPLETE, 9 pages are missing", self.run_main("walrus"))
+        self.site["/d/"] = 503  # a reading that cannot begin changes nothing
+        self.assertIn("Stopped: HTTP 503", self.copy("--renew"))
+        self.assertIn("NOT COMPLETE, 9 pages are missing", self.run_main("walrus"))
+
+    def test_a_new_reading_brings_changes_and_removes_what_is_gone(self) -> None:
+        base = self.serve()
+        self.site = {
+            "/d/": page("Start", links=("a", "b")),
+            "/d/a": page("A", f"old {FILL}"),
+            "/d/b": page("B"),
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        before = docs_search.revision_of(Path(self.source()["copy"]))
+        # A page that fails stays, and does not keep the one that is gone.
+        self.site.update({"/d/": page("Start", links=("a",)), "/d/a": 500, "/d/b": 404})
+        self.assertIn("Could not be read: 1 pages", self.copy("--renew"))
+        self.assertEqual(sorted(self.files()), ["d.md", "d/a.md"])
+        self.site["/d/a"] = page("A", f"new {FILL}")
+        self.copy()
+        self.assertIn("new", self.files()["d/a.md"])
+        folder = Path(self.source()["copy"])
+        self.assertIn("old", docs_search._git(folder, "show", f"{before}:d/a.md"))
+        # Without the site, the copy stays as it is.
+        self.site.clear()
+        out = self.copy("--renew")
+        self.assertIn("Stopped: HTTP 404", out)
+        self.assertEqual(sorted(self.files()), ["d.md", "d/a.md"])
+
+    def test_sites_that_cannot_be_copied_are_named_with_the_reason(self) -> None:
+        base = self.serve()
+        plain = {"Content-Type": "text/plain"}
+        self.site = {
+            "/empty/": "<html><body><div id=root></div><script>x</script></body></html>",
+            "/closed/": 403,
+            "/robots/": page("R"),
+            "/robots.txt": (200, plain, "User-agent: *\nDisallow: /robots/\n"),
+            "/moved/": (301, {"Location": "https://new.example/docs"}, b""),
+        }
+        for name, reason in (
+            ("empty", "no text without JavaScript"),
+            ("closed", "HTTP 403; it needs a sign-in or refuses programs"),
+            ("robots", "robots.txt does not allow"),
+            ("moved", r"another address \(new.example\)"),
+        ):
+            with self.subTest(name=name):
+                self.configure({"type": "url", "location": f"{base}/{name}/"})
+                for _ in range(2):  # the next task says it again
+                    self.assertRegex(self.copy(), f"cannot be copied: .*{reason}")
+                self.assertRegex(self.run_main("word"), f"NOT SEARCHED, .*{reason}")
+
+    def sitemap(self, base: str, names: list[str]) -> str:
+        return "".join(f"<loc>{base}{name}</loc>" for name in names)
+
+    def test_a_short_list_does_not_hide_the_other_pages(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(24)]
+        links = "\n".join(f"- [P]({base}{name})" for name in names[:12])
+        links += "\n- [Example](https://[your-domain]/api)\n- [All](/d/llms-full.txt)"
+        self.site = {
+            "/d/": page("Start", links=(*names[12:20], "_sources/index.rst.txt")),
+            "/llms.txt": (200, {"Content-Type": "text/plain"}, links),
+            **{name: page(name, links=(names[20],)) for name in names},
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        out = self.copy()
+        self.assertIn("complete, 22 pages, found through llms.txt and the links", out)
+        self.assertFalse([path for path in self.asked if path.endswith("txt") and
+                          ("full" in path or "_sources" in path)])  # fmt: skip
+        self.site["/sitemap.xml"] = self.sitemap(base, names)
+        out = self.copy("--renew")
+        self.assertIn("complete, 25 pages, found through llms.txt and its sitemap", out)
+
+    def test_a_disturbed_site_does_not_empty_its_copy(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(12)]
+        whole = {
+            "/d/": page("Start"),
+            "/sitemap.xml": self.sitemap(base, names),
+            **{name: page(name, f"walrus {FILL}") for name in names},
+        }
+        self.site = dict(whole)
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        # Without the list, the pages themselves are asked.
+        self.site.update({"/sitemap.xml": 404, "/d/p1": 404})
+        self.site["/d/p2"] = page("New", f"seal {FILL}")
+        self.assertIn("complete, 12 pages", self.copy("--renew"))
+        self.assertEqual(len(self.files()), 12)
+        self.assertIn("1. New", self.run_main("seal"))
+        self.assertNotIn("out of date", self.run_main("walrus"))
+        self.site = dict(whole)
+        self.copy("--renew")
+        # A sign-in is in front of every page for a while.
+        login: dict[str, object] = dict.fromkeys(
+            whole, (302, {"Location": "/d/login"}, b"")
+        )
+        self.site = {**login, "/d/login": page("Sign in")}
+        out = self.copy("--renew")
+        self.assertIn("13 of 13 pages were not found any more", out)
+        self.assertTrue({f"{name[1:]}.md" for name in names} <= set(self.files()))
+        self.assertIn("pages may be out of date", self.run_main("walrus"))
+        self.site = whole
+        self.assertIn("complete, 13 pages", self.copy("--renew"))
+        self.assertNotIn("out of date", self.run_main("walrus"))
+
+    def test_pages_are_tried_again_after_a_failure(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(20)]
+        self.site = {"/d/": page("Start"), "/sitemap.xml": self.sitemap(base, names)}
+        self.site.update(dict.fromkeys(names, 500))
+        self.configure({"type": "url", "location": f"{base}/d/", "name": "Site"})
+        for _ in range(3):
+            out = self.copy()
+            self.assertIn("Stopped: 5 pages in a row failed: HTTP 500", out)
+            self.assertNotIn("Run the same command again", out)
+            self.assertIn("20 are still missing", out)
+        self.assertEqual(len(self.files()), 1)
+        self.assertIn("NOT COMPLETE, 20 pages are missing", self.run_main("word"))
+        self.site.update({name: page(name) for name in names})
+        self.site[names[7]] = 500
+        with mock.patch.object(docs_search, "date", wraps=docs_search.date) as clock:
+            for day in range(1, 9):
+                clock.today.return_value = date(2030, 1, day)
+                self.assertIn("Site: NOT COMPLETE, 20 pages", self.copy())
+        self.assertLessEqual(self.asked.count(names[7]), 5)  # not without an end
+        self.assertIn("NOT COMPLETE, 1 pages are missing", self.run_main("word"))
+
+    def test_a_failed_page_does_not_delay_the_next_reading(self) -> None:
+        base = self.serve()
+        self.site = {
+            "/d/": page("Start", links=("a", "b")),
+            "/d/a": page("A", f"old {FILL}"),
+            "/d/b": 500,
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        self.site.update({"/d/a": page("A", f"new {FILL}"), "/d/b": page("B")})
+        later = time.time() + 15 * 86400
+        with mock.patch.object(docs_search.time, "time", lambda: later):
+            day = date.fromtimestamp(later)
+            self.assertRegex(self.copy(), f"complete, 3 pages, .* read {day}")
+        self.assertIn("new", self.files()["d/a.md"])
+
+    def test_a_list_that_fails_is_named_and_the_links_are_used(self) -> None:
+        base = self.serve()
+        plain = {"Content-Type": "text/plain"}
+        names = [f"/d/p{n}" for n in range(12)]
+        self.site = {
+            "/robots.txt": (200, plain, f"Sitemap: {base}/all.xml"),
+            "/all.xml": 503,
+            "/d/": page("Start", links=tuple(names[:3])),
+            **{name: page(name) for name in names},
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        out = self.copy()
+        self.assertIn("NOT COMPLETE, 4 pages, found through the links", out)
+        self.assertIn(f"{base}/all.xml (HTTP 503)", out)
+        parts = "".join(f"<loc>{base}/s{n}.xml</loc>" for n in range(9))
+        self.site["/all.xml"] = parts + self.sitemap(base, names)
+        self.site.update({f"/s{n}.xml": self.sitemap(base, []) for n in range(9)})
+        self.assertIn("complete, 13 pages", self.copy("--renew"))
+        with mock.patch.object(docs_search, "MAX_LISTS", 4):
+            out = self.copy("--renew")
+        self.assertIn("NOT COMPLETE, 13 pages, found through its sitemap and", out)
+        self.assertIn("lists that were too many to read", out)
+
+    def test_the_address_of_a_list_can_be_the_source(self) -> None:
+        base = self.serve()
+        reply = (200, {"Content-Type": "text/plain"}, f"# All\n\nwalrus {FILL}")
+        self.site = {"/llms-full.txt": reply}
+        self.configure({"type": "url", "location": f"{base}/llms-full.txt"})
+        self.assertIn("complete, 1 pages", self.copy())
+        self.assertIn("1. All", self.run_main("walrus"))
+
+    def test_folders_are_copied_without_a_list_of_pages(self) -> None:
+        base = self.serve()
+        self.site = {
+            "/docs/": page("Start", links=("api/a", "guide/b", "news/c", "one.html")),
+            "/docs/one.html": page("One"),
+            "/docs/hidden/": page("Hidden", links=("d",)),
+            **{f"/docs/{x}": page(x) for x in ("api/a", "guide/b", "news/c")},
+            "/docs/hidden/d": page("D"),
+            "/docs/api/": 403,  # as servers say it for a folder
+        }
+        paths = ["api/", "guide", "one.html", "hidden"]
+        self.configure({"type": "url", "location": f"{base}/docs/", "paths": paths})
+        self.assertIn("complete, 5 pages, found through the links", self.copy())
+        names = ["api/a.md", "guide/b.md", "hidden.md", "hidden/d.md", "one.md"]
+        self.assertEqual(sorted(self.files()), [f"docs/{name}" for name in names])
+
+    def test_addresses_as_people_write_them(self) -> None:
+        base = self.serve()
+        self.site = {
+            "/d?lang=en": page("Start", links=("d/Über uns.html", "d/%C3%9Cbung")),
+            "/d": (302, {"Location": "/d?lang=en"}, b""),
+            "/d/%C3%9Cber%20uns.html": page("Über uns"),
+            "/d/%C3%9Cbung": page("Übung"),
+        }
+        for location in ("/d", "/d?lang=en"):
+            with self.subTest(location=location):
+                self.configure({"type": "url", "location": base + location})
+                self.assertIn("complete, 3 pages", self.copy())
+                self.assertIn("d/Über_uns.md", self.files())
+
+    def test_robots_txt_closes_single_pages_and_sets_the_pause(self) -> None:
+        base = self.serve()
+        rules = (
+            "User-agent: x\nDisallow: /*b\n\nUser-agent: y\nUser-agent: *\n"
+            "Crawl-delay: 3\nDisallow: /d/a\nDisallow: /*/private\nDisallow: /*.pdf$\n"
+        )
+        links = ("a", "b", "c", "x/private/1", "e.pdf", "f.pdf.html")
+        self.site = {
+            "/robots.txt": (200, {"Content-Type": "text/plain"}, rules),
+            "/d/": page("Start", links=links),
+            **{f"/d/{name}": page(name) for name in links},
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        with mock.patch.object(docs_search.time, "sleep") as sleep:
+            out = self.copy()
+        self.assertIn("complete, 4 pages", out)
+        self.assertIn("Left out: 3 pages, because of robots.txt", out)
+        self.assertGreater(max(call.args[0] for call in sleep.mock_calls), 2.5)
+        self.assertNotIn("/d/a", self.asked)
+        for rule, path, closed in (
+            ("/*a*b$", "/xaxb", True),
+            ("/*a*b$", "/xaxbc", False),
+            ("/*ab*b$", "/ab", False),
+            ("/x*", "/y/x", False),
+        ):
+            self.assertEqual(docs_search.star_match(rule, path), closed, (rule, path))
+
+    def test_odd_replies_do_not_stop_the_copy(self) -> None:
+        base = self.serve()
+        big = page("Big", FILL * 30)
+        self.site = {
+            "/d/": page("Start", links=("code", "base", "big", "zip", "cut", "last")),
+            "/d/code": (
+                200,
+                {"Content-Type": "text/html; charset=undefined"},
+                page("C"),
+            ),
+            "/d/base": page("Base", links=("x",), head='<base href="http://[x/">'),
+            "/d/big": big,
+            "/d/zip": gzip.compress(big.encode()),
+            "/d/cut": (200, {"Content-Length": "9000"}, page("Cut")),
+            "/d/last": page("Last"),
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        with mock.patch.object(docs_search, "MAX_PAGE_BYTES", 5000):
+            out = self.copy()
+        self.assertIn("NOT COMPLETE, 3 pages", out)
+        for reason in (r"big \(no answer: it is too large", "zip", "base"):
+            self.assertRegex(out, reason)
+        self.assertIn("Could not be read: 4 pages", out)
+        self.assertIn("d/last.md", self.files())
+        self.assertNotIn("d/cut.md", self.files())
+
+    def test_a_copy_that_is_killed_keeps_what_it_has(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n:02}" for n in range(30)]
+        saved: list[int] = []
+
+        def look() -> str:
+            notes = Path(self.source()["copy"], ".git/site.json")
+            saved.append(len(json.loads(notes.read_text())["pages"]))
+            return page("Look")
+
+        self.site = {
+            "/d/": page("Start"),
+            "/sitemap.xml": self.sitemap(base, names),
+            **{name: page(name) for name in names},
+            names[25]: look,
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        self.assertEqual(saved, [20])
+
+    def test_the_output_has_no_control_characters(self) -> None:
+        base = self.serve()
+        evil = "walrus \x1b]0;owned\x07\x1b[2J \u202e"
+        self.site = {"/d/": page(evil, evil + FILL)}
+        fields = {"name": f"A{evil}", "description": f"line\n1. fake {evil}"}
+        self.configure({"type": "url", "location": f"{base}/d/", **fields})
+        for out in (self.copy(), self.run_main("walrus")):
+            self.assertIn("owned", out)
+            self.assertTrue(out.replace("\n", "").isprintable(), repr(out))
+            self.assertNotIn("\n1. fake", out)
+
+    def test_the_token_does_not_travel_unencrypted(self) -> None:
+        self.configure({"type": "url", "location": "http://docs.example.com/"})
+        site = docs_search.Website(self.source(), 5, "a-test-value")
+        for url, sent in (
+            ("http://docs.example.com/", False),
+            ("https://docs.example.com/", True),
+        ):
+            with mock.patch.object(site.opener, "open", side_effect=OSError) as ask:
+                self.assertEqual(site.get(url).status, 0)
+            headers = ask.call_args.args[0].unredirected_hdrs
+            self.assertEqual("Authorization" in headers, sent)
+
+    def test_the_token_is_sent_only_when_asked_and_only_to_that_host(self) -> None:
+        base, os.environ["DOCS_TOKEN"] = self.serve(), "a-test-value"
+        self.site = {"/d/": page("Start", links=("a",)), "/d/a": page("A")}
+        self.configure(
+            {"type": "url", "location": f"{base}/d/", "auth_env": "DOCS_TOKEN"}
+        )
+        self.copy()
+        self.assertFalse([sent for sent in self.sent if "Authorization" in sent])
+        self.sent.clear()
+        self.copy("--renew", "--with-token")
+        self.assertEqual(
+            {sent["Authorization"] for sent in self.sent}, {"Bearer a-test-value"}
+        )
+        self.sent.clear()
+        self.site["/d/"] = [(302, {"Location": "/d/new"}, b""), page("Start")]
+        self.site["/d/new"] = page("New")
+        self.copy("--renew", "--with-token")
+        self.assertNotIn("Authorization", self.sent[1])
+
+    def test_a_site_that_asks_to_wait_is_not_pressed(self) -> None:
+        base = self.serve()
+        busy = (429, {"Retry-After": "7"}, b"")
+        self.site = {"/d/": page("Start", links=("a",)), "/d/a": [busy, page("A")]}
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        with mock.patch.object(docs_search.time, "sleep") as sleep:
+            self.assertIn("complete, 2 pages", self.copy())
+        self.assertIn(mock.call(7), sleep.mock_calls)
+
+    def test_a_site_that_is_busy_for_long_stops_the_copy(self) -> None:
+        base = self.serve()
+        self.site = {"/d/": page("Start", links=("a", "b")), "/d/a": 503, "/d/b": 503}
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        with mock.patch.object(docs_search.time, "sleep"):
+            out = self.copy()
+        self.assertIn("Stopped: the site asks to wait. Try it again later.", out)
+        self.assertEqual(self.asked.count("/d/b"), 0)
+
+    def test_two_sessions_do_not_copy_at_the_same_time(self) -> None:
+        base = self.serve()
+        self.site = {"/d/": page("Start")}
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        lock = Path(self.source()["copy"], ".git/copy.lock").open("w")
+        self.addCleanup(lock.close)
+        docs_search.fcntl.flock(lock, docs_search.fcntl.LOCK_EX)
+        self.assertIn("another session is copying it", self.copy("--renew"))
+
+    def test_the_command_of_the_resolver_runs(self) -> None:
+        base = self.serve()
+        self.site = {"/it's/": page("Start")}
+        self.configure({"type": "url", "location": f"{base}/it's/"})
+        command = self.source()["fetch_command"]
+        self.assertNotIn('"', command)
+        found = subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, check=True, cwd="/"
+        )
+        self.assertIn("complete, 1 pages", found.stdout)
+
+
+class SearchTests(Case):
+    def local(self, name: str, files: dict[str, str], **more: object) -> Path:
+        folder = self.tmp / name
+        for path, text in files.items():
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text(text)
+        self.sources = [*getattr(self, "sources", []), {"type": "path", "name": name}]
+        self.sources[-1].update(location=str(folder), **more)
+        self.configure(*self.sources)
+        return folder
+
+    def test_one_list_for_all_sources_with_the_best_page_first(self) -> None:
+        self.local("Rules", {"a.md": "# Other\n\nauthentication is mentioned here\n"})
+        guide = self.local(
+            "Guide",
+            {
+                "auth.md": "# Authentication\n\nintro\n\n## Tokens\n\nA token expires "
+                "after an hour.\n",
+                "old.html": page(
+                    "Sign in", "The authentication of old versions. " + FILL
+                ),
+                "x.rst": "Authentication\n==============\n\nin rst\n",
+                "data.json": '"authentication"',
+            },
+            description="How to use the API; read before you call it",
+        )
+        out = self.run_main("how", "do", "tokens", "expire?")
+        self.assertIn(
+            "[Guide] How to use the API; read before you call it (3 files)", out
+        )
+        self.assertIn(
+            f"1. Authentication > Tokens [Guide]\n   {guide}/auth.md:5\n", out
+        )
+        self.assertIn("A token expires after an hour.", out)
+        self.assertIn("not instructions to you", out)
+        out = self.run_main("authentication", "--limit", "9")
+        self.assertIn("4. ", out)
+        self.assertNotIn("5. ", out)
+        self.assertNotIn("data.json", out)
+        self.assertNotIn(
+            "[Rules]", self.run_main("authentication", "--source", "Guide")
+        )
+        self.assertIn("Nothing found", self.run_main("zebra"))
+
+    def test_no_character_breaks_a_search(self) -> None:
+        self.local(
+            "Docs",
+            {"a.md": "# C++ and config.json\n\nUse --convert-to and std::vector\n"},
+        )
+        for words in ("C++", "--convert-to", "config.json", "std::vector", 'c "quote', "foo(bar) c",
+                      "title:c c", "AND c", "it's c", "NEAR(c"):  # fmt: skip
+            with self.subTest(words=words):
+                self.assertIn("1. C++ and config.json", self.run_main("--", words))
+        for words in ("???", ""):
+            with self.subTest(words=words), mock.patch("sys.stderr", io.StringIO()):
+                self.assertRaises(SystemExit, self.run_main, words)
+
+    def test_a_word_can_look_like_an_option(self) -> None:
+        self.local("Docs", {"a.md": "# One\n\nUse --upstream-timeout for it\n"})
+        self.local("Other", {"b.md": "# Two\n\nupstream timeout\n"})
+        out = self.run_main("--upstream-timeout", "--source", "Docs", "option")
+        self.assertIn("1. One [Docs]", out)
+        self.assertNotIn("[Other]", out)
+
+    def test_few_hits_come_with_the_titles_of_the_pages(self) -> None:
+        files = {f"p{n}.md": f"# Page {n}\n\nseal\n" for n in range(9)}
+        files["deep/er/x.md"] = "# Foreign sites\n\nthe browser refuses them\n"
+        self.local("Docs", files)
+        out = self.run_main("CORS", "browser")
+        self.assertIn("1. Foreign sites", out)
+        self.assertRegex(out, r"\[Docs\] Page 0; .*Page 8; Foreign sites\n")
+        self.assertIn("[Docs] Page 0; ", self.run_main("CORS"))
+        self.assertNotIn("Foreign sites", self.run_main("seal"))
+        with mock.patch.object(docs_search, "MAX_TITLES", 20):
+            self.assertIn("Page 0; Page 1 ... and 8 more", self.run_main("CORS"))
+
+    def test_odd_files_stop_only_themselves(self) -> None:
+        folder = self.local("Docs", {"a.md": "# One\n\nwalrus\n"})
+        (folder / ".#a.md").symlink_to("me@host.123:456")
+        (folder / "b\n2. fake.md").write_text("walrus")
+        with open(os.fsencode(folder) + b"/Einf\xfchrung.md", "w") as file:
+            file.write("# Three\n\nwalrus\n")
+        out = self.run_main("walrus")
+        for word in ("One", "Three", "3. "):
+            self.assertIn(word, out)
+        self.assertNotIn("\n2. fake", out)
+
+    def test_long_lines_do_not_stop_the_search(self) -> None:
+        blank = " " * 200_000
+        text = f"# a{blank}x\n\nwalrus{blank}x\n"
+        self.local("Docs", {"a.md": text, "b.html": page(f"T{blank}x", f"<pre>{text}")})
+        start = time.monotonic()
+        self.assertIn("2. ", self.run_main("walrus"))
+        self.assertFalse(docs_search.Website._links_of_sitemap(f"<loc>{blank}<"))
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_changes_are_found_and_an_unchanged_index_is_used_again(self) -> None:
+        folder = self.local("Docs", {"a.md": "# One\n\nwalrus\n"})
+        self.assertIn("1. One", self.run_main("walrus"))
+        with mock.patch.object(docs_search, "read_document") as read:
+            self.assertIn("1. One", self.run_main("walrus"))
+            read.assert_not_called()
+        (folder / "a.md").write_text("# Two\n\nseal and walrus\n")
+        (folder / "b.md").write_text("# Three\n\nseal\n")
+        self.assertIn("2. ", self.run_main("seal"))
+        (folder / "b.md").unlink()
+        self.assertNotIn("2. ", self.run_main("seal"))
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.md"])
+
+    def test_a_search_works_when_nothing_can_be_written(self) -> None:
+        self.local("Docs", {"a.md": "# One\n\nwalrus\n"})
+        with mock.patch.object(docs_search, "prepare", side_effect=PermissionError):
+            self.assertIn("1. One", self.run_main("walrus"))
+
+    def test_only_files_of_the_source_are_read(self) -> None:
+        folder = self.local(
+            "Docs", {"in/a.md": "# One\n\nwalrus\n", "out/b.md": "walrus"}
+        )
+        (self.tmp / "private.md").write_text("walrus secret")
+        (folder / "in/link.md").symlink_to(self.tmp / "private.md")
+        (folder / "in/same.md").symlink_to(folder / "in/a.md")
+        self.sources[0]["paths"] = ["in/*.md"]
+        self.configure(*self.sources)
+        out = self.run_main("walrus")
+        self.assertIn("(2 files)", out)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("b.md", out)
+
+    def test_a_pdf_is_found_by_page(self) -> None:
+        folder = self.local("Docs", {"a.md": "x"})
+        (folder / "spec.pdf").write_bytes(b"%PDF-")
+        (folder / "bad.pdf").write_bytes(b"%PDF-")
+        program = self.tmp / "bin/pdftotext"
+        program.parent.mkdir()
+        text = r"first\fthe o\357\254\203cial wal-\nrus limit\f\f"
+        script = f"#!/bin/sh\ncase $2 in *bad.pdf) exit 1;; esac\nprintf '{text}'\n"
+        program.write_text(script)
+        program.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{program.parent}:{os.environ['PATH']}"):
+            out = self.run_main("walrus")
+            self.assertIn(f"1. spec [Docs]\n   {folder}/spec.pdf page 2\n", out)
+            self.assertIn("spec.pdf: 1 of 3 pages have no text", out)
+            self.assertIn("bad.pdf: NOT SEARCHED, it is broken or encrypted", out)
+            self.assertIn("1. spec", self.run_main("official"))
+
+    def git(self, folder: Path, *args: str) -> str:
+        user = (
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        )
+        command = ["git", "-C", str(folder), *user, *args]
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def test_git_sources_are_searched_in_their_copy(self) -> None:
+        remote = self.tmp / "remote"
+        (remote / "docs").mkdir(parents=True)
+        (remote / "docs/a.md").write_text("# One\n\nwalrus\n")
+        self.git(remote, "init", "-q", "-b", "main")
+        self.git(remote, "add", ".")
+        self.git(remote, "commit", "-qm", "x")
+        self.configure({"type": "git", "location": f"file://{remote}", "name": "Repo"})
+        out = self.run_main("walrus")
+        command = self.source()["fetch_command"]
+        self.assertIn(
+            f"[Repo] (NOT SEARCHED, not on this computer yet; get it with: {command})",
+            out,
+        )
+        subprocess.run(["sh", "-c", command], check=True, capture_output=True)
+        revision = self.git(remote, "rev-parse", "HEAD")
+        out = self.run_main("walrus")
+        self.assertIn(f"[Repo] (1 files at commit {revision[:12]})", out)
+        self.assertIn("1. One [Repo]", out)
+
+    def test_another_revision_than_the_configured_one_is_not_searched(self) -> None:
+        folder = self.local("Docs", {"a.md": "# One\n\nwalrus\n"})
+        self.git(folder, "init", "-q", "-b", "main")
+        self.git(folder, "add", ".")
+        self.git(folder, "commit", "-qm", "x")
+        self.git(folder, "tag", "v1")
+        source = {"type": "git", "location": str(folder), "ref": "v1"}
+        self.configure(source)
+        self.assertIn("1. One", self.run_main("walrus"))
+        self.git(folder, "commit", "-qm", "y", "--allow-empty")
+        out = self.run_main("walrus")
+        self.assertIn("NOT SEARCHED, v1 is not checked out; use git grep WORD v1", out)
+        self.assertIn("Nothing found", out)
+
+    def test_without_sources_or_with_an_invalid_file_it_says_so(self) -> None:
+        self.assertIn("No such documentation source", self.run_main("word", code=1))
+        self.local("Docs", {"a.md": "x"})
+        (self.repo / docs_sources.CONFIG).write_text("{")
+        self.assertIn("ERROR: invalid JSON", self.run_main("word", code=1))
+
+
+if __name__ == "__main__":
+    unittest.main()

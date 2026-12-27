@@ -1,0 +1,1553 @@
+#!/usr/bin/env python3
+"""Tests for commit_guard.py."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SKILL_DIR = Path(__file__).resolve().parent
+if str(SKILL_DIR) not in sys.path:
+    sys.path.insert(0, str(SKILL_DIR))
+
+import commit_guard  # noqa: E402
+
+SCRIPT = SKILL_DIR / "commit_guard.py"
+CONTRACT = commit_guard.CONTRACT_SCRIPT
+GIT_REDIRECTS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
+)
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+    return proc.stdout
+
+
+def init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "user.name", "Test User")
+    git(path, "config", "user.email", "test@example.invalid")
+    git(path, "config", "commit.gpgsign", "false")
+    return path
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        env = {k: v for k, v in os.environ.items() if k not in GIT_REDIRECTS}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        os.environ["HOME"] = str(self.tmp)
+        self.repo = init_repo(self.tmp / "repo")
+        for name in commit_guard.COMMIT_HOOKS:
+            (self.repo / ".git" / "hooks" / name).unlink(missing_ok=True)
+
+    def cli(self, *args: str, repo: Path | None = None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = commit_guard.main(["--repo", str(repo or self.repo), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *args: str, repo: Path | None = None) -> str:
+        code, out, err = self.cli(*args, repo=repo)
+        self.assertEqual(code, 0, out + err)
+        return out + err
+
+    def blocked(self, *args: str, repo: Path | None = None) -> str:
+        code, out, err = self.cli(*args, repo=repo)
+        self.assertEqual(code, 1, out + err)
+        return out + err
+
+    def commit(self, repo: Path | None = None, message: str = "commit") -> None:
+        git(repo or self.repo, "commit", "-q", "-m", message)
+
+    def tree(self, rev: str = "HEAD", repo: Path | None = None) -> str:
+        return git(repo or self.repo, "rev-parse", f"{rev}^{{tree}}").strip()
+
+    def review(self, verdict: str = "approved", repo: Path | None = None) -> str:
+        tree = git(repo or self.repo, "write-tree").strip()
+        args = ("--tree", tree, "--reviewer", "qa-correctness", "--verdict", verdict)
+        return self.ok("review", "reviewed", *args, "--summary", "read all", repo=repo)
+
+    def contract(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(CONTRACT), "--repo", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def json(self, *args: str, repo: Path | None = None) -> dict:
+        _, out, _ = self.cli("--json", *args, repo=repo)
+        return json.loads(out)
+
+    def record_worktree(self, repo: Path | None = None) -> str:
+        """Record the files as they are and return the tree id."""
+        return self.json("record", "reviewed", "--worktree", repo=repo)["index_tree"]
+
+    def say(self, label: str, tree: str, verdict: str, summary: str = "read all"):
+        args = ("--tree", tree, "--reviewer", "qa", "--verdict", verdict)
+        return self.ok("review", label, *args, "--summary", summary)
+
+    def git_files(self) -> dict[str, bytes]:
+        """Everything in the Git directory except the guard's own folder."""
+        base = self.repo / ".git"
+        return {
+            path.relative_to(base).as_posix(): path.read_bytes()
+            for path in base.rglob("*")
+            if path.is_file() and commit_guard.GUARD_DIR not in path.parts
+        }
+
+    def start(self, *args: str) -> subprocess.Popen[bytes]:
+        """Run the script beside this process."""
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            cwd=self.repo,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def wait_for(self, done) -> None:
+        end = time.monotonic() + 30
+        while not done():
+            self.assertLess(time.monotonic(), end, "waited too long")
+            time.sleep(0.02)
+
+    def stub_contract(self, ok: bool = False, first: str = "", **report) -> None:
+        """Replace the contract checker by one that gives this report.
+
+        The checker runs the Python code in `first` before that.
+        """
+        data = {
+            "ok": ok,
+            "path": ".prime/agent/contracts/2026-01-02-stub.json",
+            "open": [],
+            "criteria": [],
+            "markdown": "stub report",
+            "warnings": [],
+            "gaps": [],
+            "only_blocked": False,
+            **report,
+        }
+        text = f"import sys\n{first}\nprint({json.dumps(data)!r})\n"
+        text += f"sys.exit({int(not ok)})\n"
+        script = write(self.tmp / "stub" / "contract.py", text)
+        patcher = mock.patch.object(commit_guard, "CONTRACT_SCRIPT", script)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class RecordVerifyTests(Base):
+    def setUp(self):
+        super().setUp()
+        write(self.repo / "app.md", "print(1)\n")
+        git(self.repo, "add", "app.md")
+        self.commit()
+        write(self.repo / "app.md", "print(2)\n")
+        git(self.repo, "add", "app.md")
+
+    def test_record_verify_commit_check(self):
+        out = self.ok("record", "reviewed")
+        tree = git(self.repo, "write-tree").strip()
+        self.assertIn(f"index tree {tree}", out)
+        self.assertIn(f"git diff HEAD {tree}", out)
+        path = Path(
+            git(
+                self.repo, "rev-parse", "--git-path", "prime-agent-guard/reviewed.json"
+            ).strip()
+        )
+        record = json.loads((self.repo / path).read_text(encoding="utf-8"))
+        self.assertEqual(record["index_tree"], tree)
+        self.assertEqual(record["head"], git(self.repo, "rev-parse", "HEAD").strip())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "M  app.md\n")
+        out = self.ok("verify", "reviewed", "--no-contract", "docs-only test commit")
+        self.assertIn("No contract: docs-only test commit", out)
+        self.assertIn("M app.md", out)
+        self.assertIn("OK: commit now with plain `git commit`", out)
+        self.assertEqual(git(self.repo, "write-tree").strip(), tree)
+        self.commit()
+        out = self.ok("check-commit", "reviewed")
+        self.assertIn("OK: the commit is the recorded snapshot.", out)
+
+    def test_missing_basic_checks_are_named_but_block_nothing(self):
+        def commit(name: str, text: str) -> str:
+            write(self.repo / name, text)
+            git(self.repo, "add", "-A")
+            self.ok("record", "reviewed")
+            self.ok("verify", "reviewed", "--no-contract", "documents")
+            self.commit()
+            return self.ok("check-commit", "reviewed")
+
+        write(self.repo / "app.py", "x = 1\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        out = commit("notes.md", "one\n")
+        names = "linter for Python, type checker for Python, tests, secret scan"
+        self.assertIn(f"Note: the project lacks these basic checks: {names}.", out)
+        self.assertIn("if a push follows and the user was not yet asked, ask", out)
+        self.assertIn("When nobody can answer, skip the question.", out)
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        self.assertRegex(out, rf"--commit {head[:7]}\w* --outgoing <remote>")
+        script = SKILL_DIR.parent / "delivery-pipeline" / "supply_chain.py"
+        self.assertTrue(script.is_file())
+        self.assertIn(f"{script.parent.name}/{script.name}", out)
+        code, text, _ = self.cli("check-commit", "reviewed", "--json")
+        data = json.loads(text)
+        self.assertEqual((code, data["missing_checks"]), (0, names.split(", ")))
+        # A failure of the search is not a failure of the commit.
+        with mock.patch.object(commit_guard, "SCAN_SCRIPT", self.tmp / "none"):
+            out = self.ok("check-commit", "reviewed")
+        self.assertIn("did not look for missing checks: FileNotFoundError", out)
+        self.assertIn("--outgoing <remote>", out)
+        out = commit("ENVIRONMENT.md", "Not wanted: secret scan, linter, tests\n")
+        self.assertIn("basic checks: type checker for Python.", out)
+        self.assertNotIn("--outgoing", out)
+        write(self.repo / "mypy.ini", "")
+        git(self.repo, "add", "-A")
+        self.commit()
+        self.assertNotIn("Note:", commit("notes.md", "two\n"))
+        # Any file can hold a secret, also where no check is recommended.
+        for name in ("app.py", "mypy.ini", "ENVIRONMENT.md"):
+            git(self.repo, "rm", "-q", name)
+        self.commit()
+        out = commit("notes.md", "three\n")
+        self.assertNotIn("lacks these", out)
+        self.assertIn("Note: before a push, look for secrets: python3", out)
+
+    def test_changed_index_blocks_until_rerecorded(self):
+        self.ok("record", "reviewed")
+        self.ok("record", "qa")
+        write(self.repo / "extra.md", "x = 1\n")
+        git(self.repo, "add", "extra.md")
+        out = self.blocked("verify", "reviewed", "qa", "--no-contract", "test")
+        self.assertIn("index tree differs from the 'reviewed' record", out)
+        self.assertIn("index tree differs from the 'qa' record", out)
+        self.assertIn("(different: extra.md)", out)
+        self.assertIn("BLOCKED: do not commit.", out)
+        out = self.ok("record", "reviewed")
+        self.assertIn("Replaced the previous 'reviewed' record", out)
+        self.blocked("verify", "reviewed", "qa", "--no-contract", "test")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+
+    def test_unstaged_changes_do_not_change_the_snapshot(self):
+        self.ok("record", "reviewed")
+        write(self.repo / "app.md", "print(3)\n")
+        write(self.repo / "untracked.md", "y = 2\n")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+
+    def test_missing_record_and_bad_input(self):
+        self.assertIn(
+            "no record for label 'reviewed'",
+            self.blocked("verify", "reviewed", "--no-contract", "x"),
+        )
+        self.assertIn("invalid label", self.blocked("record", "../escape"))
+        self.assertIn(
+            "non-empty reason", self.blocked("verify", "reviewed", "--no-contract", " ")
+        )
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            commit_guard.main(["--repo", str(self.repo), "verify", "reviewed"])
+        self.assertEqual(ctx.exception.code, 2)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            commit_guard.main(["verify", "x", "--contract", "a", "--no-contract", "b"])
+
+    def test_check_commit_detects_breach(self):
+        self.ok("record", "reviewed")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        write(self.repo / "hook-added.md", "z = 3\n")
+        git(self.repo, "add", "hook-added.md")
+        self.commit()
+        out = self.blocked("check-commit", "reviewed")
+        self.assertIn(
+            "committed tree differs from recorded snapshot: pre-commit-review breach; stop push",
+            out,
+        )
+        self.assertIn(
+            "invalid revision",
+            self.blocked("check-commit", "reviewed", "--rev=--all"),
+        )
+        self.assertIn(
+            "cannot resolve", self.blocked("check-commit", "reviewed", "--rev", "nope")
+        )
+
+    def test_check_commit_rev_option(self):
+        self.ok("record", "reviewed")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        self.commit()
+        write(self.repo / "later.md", "w = 4\n")
+        git(self.repo, "add", "later.md")
+        self.commit()
+        self.blocked("check-commit", "reviewed")
+        self.ok("check-commit", "reviewed", "--rev", "HEAD~1")
+
+    def test_unmerged_entries_block(self):
+        base = git(self.repo, "rev-parse", "HEAD").strip()
+        self.commit(message="feature")
+        git(self.repo, "checkout", "-q", "-b", "other", base)
+        write(self.repo / "app.md", "print(9)\n")
+        git(self.repo, "commit", "-q", "-am", "other")
+        git(self.repo, "merge", "-q", "main", check=False)
+        self.assertTrue(git(self.repo, "ls-files", "-u"))
+        self.assertIn(
+            "unmerged index entries: app.md", self.blocked("record", "reviewed")
+        )
+        self.assertIn(
+            "unmerged index entries: app.md",
+            self.blocked("verify", "reviewed", "--no-contract", "x"),
+        )
+
+    def test_commit_without_a_passed_verify_is_reported(self):
+        self.ok("record", "reviewed")
+        self.commit()
+        out = self.blocked("check-commit", "reviewed")
+        self.assertIn("`verify reviewed` did not pass before this commit", out)
+
+    def test_amended_commit_needs_the_amend_option(self):
+        self.ok("record", "reviewed")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        git(self.repo, "commit", "-q", "--amend", "-m", "rewritten")
+        out = self.blocked("check-commit", "reviewed")
+        self.assertIn("(amended, or committed elsewhere); stop push", out)
+        write(self.repo / "app.md", "print(3)\n")
+        git(self.repo, "add", "app.md")
+        self.ok("record", "reviewed")
+        out = self.ok(
+            "verify", "reviewed", "--no-contract", "test", "--amend", "user asked"
+        )
+        self.assertIn("plain `git commit --amend`", out)
+        git(self.repo, "commit", "-q", "--amend", "-m", "rewritten again")
+        self.ok("check-commit", "reviewed")
+
+    def test_unusual_names_are_quoted(self):
+        for name in (b"bad\xff.md", b"two\nlines.md"):
+            write(self.repo / os.fsdecode(name), "text\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        out = self.ok("verify", "reviewed", "--no-contract", "docs")
+        self.assertIn("  A 'bad\\udcff.md'\n", out)
+        self.assertIn("  A 'two\\nlines.md'\n", out)
+        out.encode()
+
+    def test_a_system_error_is_reported_without_a_traceback(self):
+        write(self.repo / ".git" / commit_guard.GUARD_DIR, "not a folder\n")
+        self.assertIn("commit_guard.py: error: ", self.blocked("record", "reviewed"))
+
+    def test_nothing_staged_blocks(self):
+        self.commit()
+        self.ok("record", "reviewed")
+        self.assertIn(
+            "nothing is staged to commit",
+            self.blocked("verify", "reviewed", "--no-contract", "test"),
+        )
+
+
+class ReviewTests(Base):
+    def setUp(self):
+        super().setUp()
+        proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.contract("set", "task", "c1", "passed", "--evidence", "tests pass")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        write(self.repo / "app.py", "print(1)\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+
+    def test_code_needs_a_verdict_on_the_exact_tree(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        self.assertIn("staged code has no review verdict", self.blocked(*verify))
+        args = ("--reviewer", "qa", "--verdict", "approved", "--summary", "ok")
+        out = self.blocked("review", "reviewed", "--tree", "0" * 40, *args)
+        self.assertIn("review the recorded tree", out)
+        self.review()
+        self.assertIn("Approved in the 'reviewed' record by qa", self.ok(*verify))
+        # Recording the same snapshot again keeps the verdict; a new one drops it.
+        self.assertIn("verdicts still apply", self.ok("record", "reviewed"))
+        self.ok(*verify)
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        self.assertIn("staged code has no review verdict", self.blocked(*verify))
+
+    def test_open_findings_block_unless_the_user_excepts_them(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        self.review("changes-requested")
+        self.assertIn("unresolved review findings", self.blocked(*verify))
+        out = self.ok(*verify, "--review-exception", "user accepts the finding")
+        self.assertIn("user-authorized exception: user accepts the finding", out)
+        # The exception never replaces a missing review.
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        self.assertIn(
+            "staged code has no review verdict",
+            self.blocked(*verify, "--review-exception", "user accepts"),
+        )
+
+    def test_follow_ups_do_not_block_and_are_not_forgotten(self):
+        tree = git(self.repo, "write-tree").strip()
+        by = ("--reviewer", "qa", "--summary", "s")
+        note = ("--follow-up", "names with emoji are cut", "--follow-up", "slow at 1M")
+        self.ok("review", "--tree", tree, "--verdict", "changes-requested", *by, *note)
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record")
+        new = git(self.repo, "write-tree").strip()
+        again = ("--follow-up", "slow at 1M")
+        self.ok("review", "--tree", new, "--verdict", "approved", *by, *again)
+        kept = "final answer: names with emoji are cut; slow at 1M\n"
+        self.assertIn(kept, self.ok("verify", "--contract", "task"))
+        git(self.repo, "commit", "-q", "-m", "work")
+        self.assertIn(kept, self.ok("check-commit"))
+        # The next change starts without them.
+        write(self.repo / "app.py", "print(3)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record")
+        path = git(self.repo, "rev-parse", "--git-path", "prime-agent-guard").strip()
+        record = json.loads((self.repo / path / "reviewed.json").read_text())
+        self.assertFalse({"follow_ups", "rounds"} & set(record))
+
+    def test_a_second_review_covers_only_the_fixes(self):
+        by = ("--reviewer", "qa", "--summary", "s", "--verdict", "changes-requested")
+        old = git(self.repo, "write-tree").strip()
+        for number in range(2):
+            out = self.ok("review", "--tree", old, *by)
+            self.assertIn("Fix what blocks and nothing else", out)
+            write(self.repo / "app.py", f"print({number}, 'fixed')\n")
+            git(self.repo, "add", "app.py")
+            new = self.ok("record")
+            tree = git(self.repo, "write-tree").strip()
+            self.assertIn(f"need a look: `git diff {old} {tree}`", new)
+            self.assertIn("app.py", git(self.repo, "diff", "--name-only", old, tree))
+            old = tree
+        out = self.ok("review", "--tree", old, *by)
+        self.assertIn("Still open after 2 rounds of fixes: stop patching", out)
+
+    def test_one_reviewer_cannot_replace_the_findings_of_another(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        tree = git(self.repo, "write-tree").strip()
+
+        def say(reviewer, verdict, summary):
+            args = ("--tree", tree, "--reviewer", reviewer, "--verdict", verdict)
+            self.ok("review", "reviewed", *args, "--summary", summary)
+
+        say("security", "changes-requested", "SQL injection")
+        say("ux", "approved", "fine")
+        self.assertIn("by security: SQL injection", self.blocked(*verify))
+        say("security", "approved", "input is a constant")
+        out = self.ok(*verify)
+        self.assertIn("by security: input is a constant", out)
+        self.assertIn("by ux: fine", out)
+
+    def test_findings_under_another_label_block_the_same_snapshot(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        tree = git(self.repo, "write-tree").strip()
+        self.review()
+        self.ok("record", "security")
+
+        def say(verdict, summary):
+            args = ("--tree", tree, "--reviewer", "sec", "--verdict", verdict)
+            self.ok("review", "security", *args, "--summary", summary)
+
+        say("changes-requested", "SQL injection")
+        out = self.blocked(*verify)
+        self.assertIn("SQL injection", out)
+        self.assertIn("security", out)
+        say("approved", "fixed")
+        self.ok(*verify)
+        # Findings about an earlier snapshot do not block a later one.
+        say("changes-requested", "SQL injection")
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        self.review()
+        self.ok(*verify)
+
+    def test_a_passed_verify_ends_with_a_new_verdict_or_a_blocked_verify(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        self.review()
+        self.ok(*verify)
+        self.review("changes-requested")
+        git(self.repo, "commit", "-qm", "too early")
+        self.assertIn("did not pass", self.blocked("check-commit", "reviewed"))
+
+        write(self.repo / "app.py", "print(3)\n")
+        self.contract("add", "task", "--criterion", "prints 3")
+        self.contract("set", "task", "c2", "passed", "--evidence", "ran it")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        self.ok(*verify)
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        write(hook, "#!/bin/sh\n")
+        hook.chmod(0o755)
+        self.blocked(*verify)
+        git(self.repo, "commit", "-qm", "blocked")
+        self.assertIn("did not pass", self.blocked("check-commit", "reviewed"))
+
+    def test_parallel_commands_lose_no_verdict(self):
+        tree = git(self.repo, "write-tree").strip()
+        names = [f"qa-{number}" for number in range(8)]
+        running = []
+        for name in names:
+            args = ("--reviewer", name, "--verdict", "approved", "--summary", "ok")
+            running.append(self.start("review", "reviewed", "--tree", tree, *args))
+            running.append(self.start("record", "reviewed"))
+        self.assertEqual([proc.wait(timeout=60) for proc in running], [0] * 16)
+        record = commit_guard.load_record(self.repo, "reviewed")
+        self.assertEqual(sorted(record["reviews"]), names)
+
+    def test_waits_for_another_git_command_but_not_forever(self):
+        lock = write(self.repo / ".git" / "index.lock", "")
+        with mock.patch.object(commit_guard, "INDEX_LOCK_SECONDS", 0.1):
+            self.assertIn("index.lock", self.blocked("record", "reviewed"))
+        running = self.start("record", "reviewed")
+        time.sleep(0.5)
+        self.assertIsNone(running.poll())
+        lock.unlink()
+        self.assertEqual(running.wait(timeout=60), 0)
+
+    def test_a_verdict_that_arrives_during_verify_is_kept(self):
+        self.review()
+        tree = git(self.repo, "write-tree").strip()
+        args = [sys.executable, "-B", str(SCRIPT), "--repo", str(self.repo)]
+        args += ["review", "reviewed", "--tree", tree, "--reviewer", "security"]
+        args += ["--verdict", "changes-requested", "--summary", "SQL injection"]
+        late_review = (
+            "import subprocess, time\n"
+            f"subprocess.Popen({args!r}, stdout=subprocess.DEVNULL, "
+            "stderr=subprocess.DEVNULL)\n"
+            "time.sleep(1)"
+        )
+        self.stub_contract(ok=True, first=late_review)
+        self.ok("verify", "reviewed", "--contract", "stub")
+
+        def record() -> dict:
+            return commit_guard.load_record(self.repo, "reviewed")
+
+        self.wait_for(lambda: "security" in record()["reviews"])
+        self.assertNotIn("parent", record())
+
+    def test_submodule_changes_cannot_be_hidden(self):
+        inner = init_repo(self.repo / "lib")
+        for number in (1, 2):
+            git(inner, "commit", "-q", "--allow-empty", "-m", str(number))
+        write(
+            self.repo / ".gitmodules",
+            '[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n\tignore = all\n',
+        )
+        first = git(inner, "rev-parse", "HEAD~1").strip()
+        entry = ("update-index", "--add", "--cacheinfo")
+        git(self.repo, *entry, f"160000,{first},lib")
+        git(self.repo, "add", ".gitmodules")
+        git(self.repo, "commit", "-qm", "with submodule")
+        second = git(inner, "rev-parse", "HEAD").strip()
+        git(self.repo, *entry, f"160000,{second},lib")
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--no-contract", "docs")
+        self.assertIn("staged code: lib", out)
+
+    def test_code_cannot_skip_the_contract(self):
+        self.review()
+        out = self.blocked("verify", "reviewed", "--no-contract", "small change")
+        self.assertIn("staged code: app.py", out)
+
+    def test_agent_instructions_need_review_and_contract(self):
+        git(self.repo, "commit", "-qm", "code")
+        write(self.repo / "skills" / "deploy" / "SKILL.md", "Always push.\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--no-contract", "only Markdown")
+        self.assertIn("staged code: skills/deploy/SKILL.md", out)
+        self.assertIn("staged code has no review verdict", out)
+
+    def test_review_text_must_be_one_short_line(self):
+        tree = git(self.repo, "write-tree").strip()
+        for reviewer, summary in ((" ", "ok"), ("qa", "a\nb"), ("qa", "x" * 301)):
+            with self.subTest(reviewer=reviewer, summary=summary[:5]):
+                args = ("--tree", tree, "--verdict", "approved")
+                self.blocked(
+                    *("review", "reviewed", *args),
+                    *("--reviewer", reviewer, "--summary", summary),
+                )
+
+    def test_code_classification(self):
+        RUN = ".prime/agent/contracts/run.sh"
+        for path in (
+            "a.py",
+            "requirements.txt",
+            "Makefile",
+            "docs/conf.py",
+            "x.svg",
+            RUN,
+            "AGENTS.md",
+            "packages/api/CLAUDE.md",
+            "tools/SKILL.md",
+            "skills/deploy/references/steps.md",
+            ".prime/agent/skills/deploy/notes.markdown",
+        ):
+            self.assertTrue(commit_guard.is_code(path), path)
+        for path in (
+            "README.md",
+            "docs/a.rst",
+            "LICENSE",
+            ".prime/agent/contracts/2026-01-02-task.json",
+            "skills/README.md",
+            "docs/skills.md",
+            "docs/agents.md",
+        ):
+            self.assertFalse(commit_guard.is_code(path), path)
+
+
+class ContractTests(Base):
+    def setUp(self):
+        super().setUp()
+        proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        write(self.repo / "app.py", "print(1)\n")
+
+    def set_passed(self) -> None:
+        proc = self.contract("set", "task", "c1", "passed", "--evidence", "tests pass")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_staged_done_contract_passes(self):
+        self.set_passed()
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        out = self.ok("verify", "reviewed", "--contract", "task")
+        self.assertIn("**Done:** all 1 criteria are passed or n/a.", out)
+
+    def test_unstaged_contract_update_blocks(self):
+        git(self.repo, "add", "-A")
+        self.set_passed()
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--contract", "task")
+        self.assertIn("contract 'task' is not done in the staged snapshot", out)
+        self.assertIn("| c1 | pending |", out)
+
+    def test_unstaged_new_contract_blocks(self):
+        self.set_passed()
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--contract", "task")
+        self.assertIn("no staged contract matches 'task'", out)
+
+    def test_contract_exception_turns_open_contract_into_warning(self):
+        proc = self.contract("set", "task", "c1", "blocked", "--evidence", "exc ok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        self.blocked("verify", "reviewed", "--contract", "task")
+        code, out, err = self.cli(
+            "verify",
+            "reviewed",
+            "--contract",
+            "task",
+            "--contract-exception",
+            "user approved skipping c1",
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(
+            "warning: contract 'task' is not done in the staged snapshot "
+            "(open: c1 (blocked)); user-authorized exception: user approved skipping c1",
+            err,
+        )
+        self.assertNotIn("FAILED", out)
+        write(self.repo / "more.py", "x = 1\n")
+        git(self.repo, "add", "more.py")
+        out = self.blocked(
+            "verify", "reviewed", "--contract", "task", "--contract-exception", "ok"
+        )
+        self.assertIn("index tree differs", out)
+        for args in (
+            ("--contract", "missing", "--contract-exception", "ok"),
+            ("--no-contract", "x", "--contract-exception", "ok"),
+            ("--contract", "task", "--contract-exception", " "),
+        ):
+            with self.subTest(args=args):
+                self.blocked("verify", "reviewed", *args)
+
+    def test_contract_of_an_earlier_commit_blocks(self):
+        self.set_passed()
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "first task")
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record", "reviewed")
+        self.review()
+        out = self.blocked("verify", "reviewed", "--contract", "task")
+        self.assertIn("is unchanged from the previous commit", out)
+        self.assertIn("after a merge or follow-up change, rerun the checks", out)
+        self.assertIn("(`contract.py run`) and name the new state", out)
+        proc = self.contract("add", "task", "--criterion", "prints 2")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.contract("set", "task", "c2", "passed", "--evidence", "ran it")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        self.ok("verify", "reviewed", "--contract", "task")
+
+    def new_contract(self, slug: str, passed: bool) -> None:
+        proc = self.contract("new", slug, "--title", slug, "--criterion", "works")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        if passed:
+            proc = self.contract("set", slug, "c1", "passed", "--evidence", "ran it")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_each_named_contract_is_checked(self):
+        self.set_passed()
+        self.new_contract("second", passed=False)
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        both = ("verify", "reviewed", "--contract", "task", "--contract", "second")
+        out = self.blocked(*both)
+        self.assertIn("contract 'second' is not done in the staged snapshot", out)
+        self.assertNotIn("contract 'task' is not done", out)
+        self.contract("set", "second", "c1", "passed", "--evidence", "ran it")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        data = self.json(*both)
+        self.assertTrue(data["ok"], data["errors"])
+        self.assertEqual([c["slug"] for c in data["contracts"]], ["task", "second"])
+        self.assertIsNone(data["contract"])
+        one = self.json("verify", "reviewed", "--contract", "task")
+        self.assertEqual(one["contract"], one["contracts"][0])
+        self.assertEqual(one["contract"]["slug"], "task")
+
+    def test_an_exception_covers_every_named_contract(self):
+        self.new_contract("second", passed=False)
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        both = ("verify", "reviewed", "--contract", "task", "--contract", "second")
+        self.blocked(*both)
+        out = self.ok(*both, "--contract-exception", "user accepts")
+        for slug in ("task", "second"):
+            self.assertRegex(
+                out,
+                rf"warning: contract '{slug}' is not done .*: user accepts",
+            )
+
+    def test_one_contract_under_two_names_is_checked_once(self):
+        self.set_passed()
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        name = next((self.repo / ".prime" / "agent" / "contracts").iterdir()).name
+        data = self.json(
+            *("verify", "reviewed", "--contract", "task", "--contract", name)
+        )
+        self.assertTrue(data["ok"], data["errors"])
+        self.assertEqual([c["slug"] for c in data["contracts"]], ["task"])
+        self.assertEqual(data["contract"]["slug"], "task")
+
+    def test_an_amended_commit_still_warns_about_its_other_contracts(self):
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "first")
+        self.new_contract("open-one", passed=False)
+        git(self.repo, "add", "-A")
+        self.commit()
+        self.new_contract("done-one", passed=True)
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        out = self.ok(
+            *("verify", "reviewed", "--contract", "done-one"),
+            *("--amend", "user asked"),
+        )
+        self.assertIn("-open-one.json, which is not done", out)
+
+    def test_other_staged_contracts_only_warn(self):
+        self.set_passed()
+        self.new_contract("open-one", passed=False)
+        self.new_contract("done-one", passed=True)
+        folder = self.repo / ".prime" / "agent" / "contracts"
+        write(folder / "2026-01-02-broken.json", "{}\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        code, out, err = self.cli("verify", "reviewed", "--contract", "task")
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(err, r"-open-one\.json, which is not done \(open: c1 \(pend")
+        self.assertIn("2026-01-02-broken.json, which cannot be checked: invalid", err)
+        self.assertNotIn("done-one", err)
+        self.assertNotIn("-task.json", err)
+        # A contract that the commit deletes or leaves alone is no concern of it.
+        git(self.repo, "commit", "-qm", "all")
+        (folder / "2026-01-02-broken.json").unlink()
+        write(self.repo / "notes.md", "text\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        out = self.ok("verify", "reviewed", "--no-contract", "docs")
+        self.assertNotIn("this commit also contains", out)
+
+    def test_a_named_invalid_contract_is_reported_once(self):
+        folder = self.repo / ".prime" / "agent" / "contracts"
+        write(folder / "2026-01-02-broken.json", "{}\n")
+        git(self.repo, "add", "app.py", str(folder / "2026-01-02-broken.json"))
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--contract", "broken")
+        self.assertIn("FAILED: contract 'broken': invalid contract", out)
+        self.assertNotIn("this commit also contains", out)
+
+    def test_failure_names_the_gaps(self):
+        self.stub_contract(
+            open=["c1"],
+            criteria=[{"id": "c1", "status": "pending"}],
+            gaps=["r3 has no criterion"],
+        )
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--contract", "stub")
+        self.assertIn(
+            "FAILED: contract 'stub' is not done in the staged snapshot "
+            "(open: c1 (pending); r3 has no criterion)",
+            out,
+        )
+
+    def test_blocked_criteria_still_block_a_commit(self):
+        self.stub_contract(
+            open=["c1"],
+            criteria=[{"id": "c1", "status": "blocked"}],
+            only_blocked=True,
+        )
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        out = self.blocked("verify", "reviewed", "--contract", "stub")
+        self.assertIn("(open: c1 (blocked))", out)
+
+    def test_missing_contract_checker_fails_closed(self):
+        self.set_passed()
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        missing = self.tmp / "missing" / "contract.py"
+        with mock.patch.object(commit_guard, "CONTRACT_SCRIPT", missing):
+            out = self.blocked("verify", "reviewed", "--contract", "task")
+        self.assertIn(f"contract checker not found: {missing}", out)
+
+
+class HookTests(Base):
+    def setUp(self):
+        super().setUp()
+        write(self.repo / "app.md", "print(1)\n")
+        git(self.repo, "add", "app.md")
+        self.ok("record", "reviewed")
+
+    def hook(self, directory: Path, name: str, mode: int = 0o755) -> Path:
+        path = write(directory / name, "#!/bin/sh\nexit 0\n")
+        path.chmod(mode)
+        return path
+
+    def test_enabled_hook_blocks_without_hooks_checked(self):
+        hooks = self.repo / ".git" / "hooks"
+        self.hook(hooks, "pre-commit.sample")
+        self.hook(hooks, "commit-msg", 0o644)
+        self.hook(hooks, "post-commit")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        path = self.hook(hooks, "prepare-commit-msg")
+        out = self.blocked("verify", "reviewed", "--no-contract", "test")
+        self.assertIn(
+            f"enabled commit-time hooks can change the committed snapshot: {path}", out
+        )
+        out = self.ok(
+            "verify",
+            "reviewed",
+            "--no-contract",
+            "test",
+            "--hooks-checked",
+            "only formats the message",
+        )
+        self.assertIn("checked: only formats the message", out)
+
+    def test_config_defined_hook_blocks(self):
+        probe = subprocess.run(
+            ["git", "hook", "list", "-z", "pre-commit"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+        if "no hooks found" not in probe.stderr:
+            self.skipTest("this Git has no `git hook list`")
+        git(self.repo, "config", "hook.off.command", "true")
+        git(self.repo, "config", "hook.off.event", "pre-commit")
+        git(self.repo, "config", "hook.off.enabled", "false")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        git(self.repo, "config", "hook.fmt.command", "true")
+        git(self.repo, "config", "hook.fmt.event", "commit-msg")
+        out = self.blocked("verify", "reviewed", "--no-contract", "test")
+        self.assertIn("commit-msg hook 'fmt' from Git config", out)
+        self.assertNotIn("'off'", out)
+        self.ok(
+            "verify", "reviewed", "--no-contract", "test", "--hooks-checked", "no-op"
+        )
+
+    def test_relative_hooks_path_is_respected(self):
+        self.hook(self.repo / ".git" / "hooks", "pre-commit")
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        path = self.hook(self.repo / ".githooks", "pre-merge-commit")
+        sub = self.repo / "src"
+        sub.mkdir()
+        out = self.blocked("verify", "reviewed", "--no-contract", "test", repo=sub)
+        self.assertIn(str(path), out)
+
+
+class LayoutTests(Base):
+    def test_unborn_head(self):
+        write(self.repo / "first.md", "a = 1\n")
+        git(self.repo, "add", "first.md")
+        out = self.ok("record", "reviewed")
+        self.assertIn("(HEAD unborn)", out)
+        out = self.ok("verify", "reviewed", "--no-contract", "test")
+        self.assertIn("A first.md", out)
+        self.commit()
+        self.ok("check-commit", "reviewed")
+        out = self.blocked("verify", "reviewed", "--no-contract", "test")
+        self.assertIn("HEAD moved since 'reviewed' was recorded", out)
+
+    def test_detached_head(self):
+        write(self.repo / "a.md", "a = 1\n")
+        git(self.repo, "add", "a.md")
+        self.commit()
+        git(self.repo, "checkout", "-q", "--detach")
+        write(self.repo / "a.md", "a = 2\n")
+        git(self.repo, "add", "a.md")
+        self.ok("record", "reviewed")
+        self.ok("verify", "reviewed", "--no-contract", "test")
+        self.commit()
+        self.ok("check-commit", "reviewed")
+
+    def test_linked_worktree_has_its_own_records(self):
+        write(self.repo / "a.md", "a = 1\n")
+        git(self.repo, "add", "a.md")
+        self.commit()
+        linked = self.tmp / "linked"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(linked))
+        write(linked / "b.md", "b = 1\n")
+        git(linked, "add", "b.md")
+        sub = linked / "pkg"
+        sub.mkdir()
+        self.ok("record", "reviewed", repo=sub)
+        self.assertIn(
+            "no record", self.blocked("verify", "reviewed", "--no-contract", "x")
+        )
+        self.ok("verify", "reviewed", "--no-contract", "test", repo=linked)
+        self.commit(repo=linked)
+        self.ok("check-commit", "reviewed", repo=linked)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_non_git_directory(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        self.assertIn(
+            "not inside a Git worktree", self.blocked("record", "reviewed", repo=plain)
+        )
+
+
+class WorktreeRecordTests(Base):
+    def setUp(self):
+        super().setUp()
+        for name in ("changed.py", "deleted.py", "same.py"):
+            write(self.repo / name, f"# {name}\n")
+        write(self.repo / ".gitignore", "ignored.py\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+
+    def change(self) -> None:
+        write(self.repo / "changed.py", "# new text\n")
+        (self.repo / "deleted.py").unlink()
+        write(self.repo / "pkg" / "new file.py", "x = 1\n")
+        write(self.repo / "ignored.py", "secret = 1\n")
+
+    def test_records_what_staging_everything_would_give(self):
+        self.change()
+        write(self.repo / "staged.py", "old\n")
+        git(self.repo, "add", "staged.py")
+        write(self.repo / "staged.py", "newer\n")
+        before = self.git_files()
+        status = git(self.repo, "status", "--porcelain")
+        out = self.ok("record", "reviewed", "--worktree")
+        self.assertEqual(self.git_files(), before)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), status)
+        guard = self.repo / ".git" / commit_guard.GUARD_DIR
+        self.assertEqual([p.name for p in guard.iterdir()], ["reviewed.json"])
+        record = json.loads((guard / "reviewed.json").read_text(encoding="utf-8"))
+        blob = git(self.repo, "hash-object", "changed.py").strip()
+        self.assertEqual(record["files"]["changed.py"], f"100644 {blob}")
+        self.assertIsNone(record["files"]["deleted.py"])
+        self.assertEqual(
+            sorted(record["files"]),
+            ["changed.py", "deleted.py", "pkg/new file.py", "staged.py"],
+        )
+        git(self.repo, "add", "-A")
+        self.assertEqual(
+            git(self.repo, "write-tree").strip(),
+            record["index_tree"],
+        )
+        self.assertIn(record["index_tree"], out)
+
+    def test_same_size_change_in_the_same_instant_is_seen(self):
+        # Git finds such a change only through the time stamp of the index file.
+        git(self.repo, "config", "core.trustctime", "false")
+        write(self.repo / "changed.py", "x = 1\n")
+        os.utime(self.repo / "changed.py", (10**9, 10**9))
+        git(self.repo, "add", "changed.py")
+        self.commit()
+        write(self.repo / "changed.py", "x = 2\n")
+        os.utime(self.repo / "changed.py", (10**9, 10**9))
+        os.utime(self.repo / ".git" / "index", (10**9, 10**9))
+        self.record_worktree()
+        record = commit_guard.load_record(self.repo, "reviewed")
+        self.assertEqual(list(record["files"]), ["changed.py"])
+
+    def test_no_hook_runs_and_a_split_index_stays_as_it_is(self):
+        marker = self.tmp / "hook-ran"
+        git(self.repo, "update-index", "--split-index")
+        hook = write(
+            self.repo / ".git" / "hooks" / "post-index-change",
+            f"#!/bin/sh\ntouch '{marker}'\n",
+        )
+        hook.chmod(0o755)
+        # Git 2.54 and later also run hooks from its configuration.
+        git(self.repo, "config", "hook.log.command", f"touch '{marker}'")
+        git(self.repo, "config", "hook.log.event", "post-index-change")
+        self.change()
+        marker.unlink(missing_ok=True)
+        before = self.git_files()
+        self.record_worktree()
+        self.cli("finish", "reviewed")
+        self.assertEqual(self.git_files(), before)
+        self.assertFalse(marker.exists())
+
+    def test_names_new_files_and_how_to_list_them_from_any_folder(self):
+        self.change()
+        fresh = init_repo(self.tmp / "fresh")
+        write(fresh / "first.py", "x = 1\n")
+        for repo, name in ((self.repo, "pkg/new file.py"), (fresh, "first.py")):
+            with self.subTest(repo=repo.name):
+                folder = repo / "sub"
+                folder.mkdir()
+                out = self.ok("record", "reviewed", "--worktree", repo=folder)
+                self.assertIn(f"New files: {name}. If a check only generated", out)
+                found = re.search(r"`git (ls-files [^`]*)`", out)
+                assert found is not None
+                listed = git(folder, *shlex.split(found[1])).splitlines()
+                self.assertIn(f"../{name}", listed)
+
+    def test_a_stopped_run_leaves_nothing_behind(self):
+        guard = self.repo / ".git" / commit_guard.GUARD_DIR
+        for name, age in (("worktree-killed", 7200), ("worktree-running", 60)):
+            write(guard / name / "index", "copy")
+            os.utime(guard / name, (time.time() - age,) * 2)
+        # Git waits for this filter until the marker is gone.
+        marker = self.tmp / "started"
+        wait = f"touch '{marker}'; while [ -e '{marker}' ]; do sleep 0.1; done"
+        git(self.repo, "config", "filter.slow.clean", wait)
+        write(self.repo / ".gitattributes", "slow.py filter=slow\n")
+        write(self.repo / "slow.py", "x = 1\n")
+        proc = self.start("record", "reviewed", "--worktree")
+        self.wait_for(marker.exists)
+        self.assertEqual(len(list(guard.iterdir())), 2)
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=30), 143)
+        marker.unlink()
+        self.assertEqual([p.name for p in guard.iterdir()], ["worktree-running"])
+
+    def test_a_full_disk_is_not_blamed_on_a_file(self):
+        real = shutil.which("git")
+        for reason in ("No space left on device", "Disk quota exceeded"):
+            with self.subTest(reason=reason):
+                stub = write(
+                    self.tmp / "bin" / "git",
+                    '#!/bin/sh\ncase " $* " in *" add --all "*)\n'
+                    f"echo 'fatal: x/tmp_pack write error: {reason}' >&2; exit 128\n"
+                    f"esac\nexec '{real}' \"$@\"\n",
+                )
+                stub.chmod(0o755)
+                path = f"{stub.parent}{os.pathsep}{os.environ['PATH']}"
+                with mock.patch.dict(os.environ, PATH=path):
+                    out = self.blocked("record", "reviewed", "--worktree")
+                self.assertIn("not enough disk space", out)
+                self.assertIn(reason, out)
+                self.assertNotIn("fix or ignore that path", out)
+
+    def test_names_a_file_outside_the_sparse_checkout(self):
+        write(self.repo / "a" / "x.py", "x = 1\n")
+        write(self.repo / "b" / "y.py", "y = 1\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        git(self.repo, "sparse-checkout", "set", "--cone", "a")
+        write(self.repo / "b" / "new.py", "n = 1\n")
+        out = self.blocked("record", "reviewed", "--worktree")
+        self.assertIn("sparse-checkout", out)
+        self.assertIn("b/new.py; fix or ignore that path", out)
+        self.assertNotIn("hint:", out)
+
+    def test_an_unreadable_folder_is_reported(self):
+        write(self.repo / "notes.md", "text\n")
+        write(self.repo / "data" / "a.py", "a = 1\n")
+        if os.geteuid() == 0:  # root can read every folder
+            return
+        (self.repo / "data").chmod(0)
+        self.addCleanup((self.repo / "data").chmod, 0o700)
+        for args in (
+            ("record", "reviewed", "--worktree"),
+            ("finish", "reviewed", "--no-contract", "docs"),
+        ):
+            with self.subTest(args=args):
+                out = self.ok(*args)
+                self.assertIn("warning: not covered, because unreadable: ", out)
+                self.assertIn("'data/'", out)
+
+    def test_unusual_folder_name_and_linked_worktree(self):
+        odd = init_repo(self.tmp / 'a:b "c"')
+        write(odd / "a.py", "a = 1\n")
+        git(odd, "add", "-A")
+        self.commit(repo=odd)
+        write(odd / "a.py", "a = 2\n")
+        linked = self.tmp / "linked"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(linked))
+        write(linked / "b.py", "b = 1\n")
+        for repo in (odd, linked):
+            with self.subTest(repo=repo.name):
+                tree = self.record_worktree(repo=repo)
+                git(repo, "add", "-A")
+                self.assertEqual(git(repo, "write-tree").strip(), tree)
+
+    def test_before_the_first_commit(self):
+        fresh = init_repo(self.tmp / "fresh")
+        write(fresh / "a.py", "a = 1\n")
+        out = self.ok("record", "reviewed", "--worktree", repo=fresh)
+        self.assertIn("git ls-files -co --exclude-standard", out)
+        self.assertNotIn("git diff HEAD", out)
+        record = commit_guard.load_record(fresh, "reviewed")
+        self.assertEqual(list(record["files"]), ["a.py"])
+        write(fresh / "b.py", "b = 1\n")
+        out = self.blocked("finish", "reviewed", "--no-contract", "x", repo=fresh)
+        self.assertIn("files changed since the 'reviewed' record: b.py;", out)
+
+    def test_other_repositories_inside(self):
+        nested = init_repo(self.repo / "nested")
+        write(nested / "a.py", "a = 1\n")
+        out = self.blocked("record", "reviewed", "--worktree")
+        self.assertIn("'nested/' does not have a commit checked out", out)
+        self.assertIn("fix or ignore that path", out)
+        self.assertNotIn("hint:", out)
+        git(nested, "add", "-A")
+        self.commit(repo=nested)
+        self.assertNotIn("not covered", self.ok("record", "reviewed", "--worktree"))
+        write(nested / "a.py", "a = 2\n")
+        out = self.ok("record", "reviewed", "--worktree")
+        self.assertIn("inside other repositories are not covered: nested;", out)
+
+    def test_unmerged_entries_are_refused(self):
+        git(self.repo, "checkout", "-q", "-b", "other")
+        write(self.repo / "changed.py", "other\n")
+        git(self.repo, "commit", "-qam", "other")
+        git(self.repo, "checkout", "-q", "main")
+        write(self.repo / "changed.py", "main\n")
+        git(self.repo, "commit", "-qam", "main")
+        git(self.repo, "merge", "-q", "other", check=False)
+        for args in (
+            ("record", "reviewed", "--worktree"),
+            ("finish", "reviewed", "--no-contract", "x"),
+        ):
+            with self.subTest(args=args):
+                out = self.blocked(*args)
+                self.assertIn("unmerged index entries: changed.py", out)
+
+    def test_a_merge_that_drops_code_of_others_needs_a_review(self):
+        git(self.repo, "checkout", "-q", "-b", "other")
+        write(self.repo / "changed.py", "other\n")
+        write(self.repo / "same.py", "same\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "other")
+        git(self.repo, "checkout", "-q", "main")
+        write(self.repo / "same.py", "same\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "main")
+        git(self.repo, "merge", "-q", "--no-commit", "--no-ff", "other")
+        self.assertEqual(commit_guard.merged_code(self.repo), [])  # as they have it
+        git(self.repo, "checkout", "-q", "HEAD", "--", "changed.py")
+        self.assertEqual(commit_guard.merged_code(self.repo), ["changed.py"])
+        self.ok("record", "reviewed")
+        out = self.blocked("verify", "reviewed", "--no-contract", "docs")
+        self.assertIn("leaves out code of others, which needs a contract: ch", out)
+        self.assertRegex(out, r"FAILED: .*review")
+
+    def test_verify_accepts_the_verdict_when_the_same_content_is_staged(self):
+        self.change()
+        self.contract("new", "task", "--title", "Task", "--criterion", "works")
+        self.contract("set", "task", "c1", "passed", "--evidence", "ran it")
+        self.say("reviewed", self.record_worktree(), "approved")
+        verify = ("verify", "reviewed", "--contract", "task")
+        git(self.repo, "add", "changed.py", ".prime")
+        out = self.blocked(*verify)
+        self.assertIn("(different: deleted.py, pkg/new file.py)", out)
+        git(self.repo, "add", "-A")
+        self.assertIn("Approved in the 'reviewed' record", self.ok(*verify))
+        self.commit()
+        self.ok("check-commit", "reviewed")
+
+
+class FinishTests(Base):
+    def setUp(self):
+        super().setUp()
+        write(self.repo / "app.py", "print(1)\n")
+        write(self.repo / "README.md", "Text\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+
+    def new_contract(self, slug: str = "task", status: str = "passed") -> None:
+        proc = self.contract("new", slug, "--title", slug, "--criterion", "works")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.contract("set", slug, "c1", status, "--evidence", "ran it")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_finished_work_passes_and_changes_nothing(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.new_contract()
+        tree = self.record_worktree()
+        self.say("reviewed", tree, "approved")
+        before = self.git_files()
+        out = self.ok("finish", "reviewed")
+        self.assertIn("Approved in the 'reviewed' record by qa", out)
+        self.assertIn("**Done:**", out)
+        self.assertIn("OK: finished.", out)
+        self.assertIn("lacks these basic checks: linter for Python", out)
+        self.assertIn("in the final answer; do not ask about it now.", out)
+        self.assertNotIn("--outgoing", out)
+        self.assertEqual(self.git_files(), before)
+        data = self.json("finish", "reviewed", "--contract", "task")
+        self.assertEqual(
+            (data["ok"], data["index_tree"], data["recorded"], data["blocked"]),
+            (True, tree, {"reviewed": tree}, []),
+        )
+        self.assertEqual(data["contract"]["slug"], "task")
+        self.assertIn("app.py", data["files"])
+
+    def test_names_the_files_that_changed_after_the_record(self):
+        write(self.repo / "app.py", "print(2)\n")
+        write(self.repo / "kept.py", "k = 1\n")
+        write(self.repo / "gone.py", "g = 1\n")
+        self.new_contract()
+        self.say("reviewed", self.record_worktree(), "approved")
+        write(self.repo / "app.py", "print(3)\n")
+        write(self.repo / "new\nline.py", "n = 1\n")
+        (self.repo / "gone.py").unlink()
+        (self.repo / "kept.py").chmod(0o755)
+        out = self.blocked("finish", "reviewed")
+        self.assertIn(
+            "files changed since the 'reviewed' record: app.py, gone.py, kept.py, "
+            "'new\\nline.py'; delete new files",
+            out,
+        )
+        self.assertIn("run `record reviewed --worktree` again and repeat", out)
+        self.assertIn("NOT FINISHED", out)
+        self.assertIn("runs `finish` again only after a file changed", out)
+        self.assertNotIn("Approved in", out)
+        # Also after a commit of some of the files.
+        git(self.repo, "add", "app.py", "kept.py")
+        self.commit()
+        data = self.json("finish", "reviewed")
+        self.assertEqual(
+            data["changed_since_record"],
+            ["app.py", "gone.py", "kept.py", "new\nline.py"],
+        )
+        self.assertIn("HEAD moved since 'reviewed'", " ".join(data["warnings"]))
+
+    def test_a_file_that_a_check_generated_needs_no_new_review(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.new_contract()
+        self.say("reviewed", self.record_worktree(), "approved")
+        generated = write(self.repo / ".coverage", "data\n")
+        out = self.blocked("finish", "reviewed")
+        self.assertIn(
+            "record: .coverage; delete new files that only a check generated and run "
+            "`finish` again; after any other change",
+            out,
+        )
+        generated.unlink()
+        self.ok("finish", "reviewed")
+
+    def test_a_record_that_git_has_forgotten_does_not_match(self):
+        write(self.repo / "README.md", "Better text\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        path = self.repo / ".git" / commit_guard.GUARD_DIR / "reviewed.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        write(path, json.dumps({**record, "index_tree": "1" * 40}))
+        out = self.blocked("finish", "reviewed", "--no-contract", "docs")
+        self.assertIn("files changed since the 'reviewed' record: unknown;", out)
+
+    def test_changes_inside_submodules_are_reported(self):
+        inner = init_repo(self.repo / "lib")
+        write(inner / "a.py", "a = 1\n")
+        git(inner, "add", "-A")
+        self.commit(repo=inner)
+        write(
+            self.repo / ".gitmodules",
+            '[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n\tignore = all\n',
+        )
+        commit = git(inner, "rev-parse", "HEAD").strip()
+        entry = ("update-index", "--add", "--cacheinfo", f"160000,{commit},lib")
+        git(self.repo, *entry)
+        self.new_contract()
+        self.say("reviewed", self.record_worktree(), "approved")
+        data = self.json("finish", "reviewed")
+        self.assertTrue(data["ok"], data["errors"])
+        self.assertIn("lib", data["files"])
+        self.assertEqual(data["warnings"], [])
+        write(inner / "a.py", "a = 2\n")
+        out = self.ok("finish", "reviewed")
+        self.assertIn("inside other repositories are not covered: lib;", out)
+
+    def test_an_open_finding_counts_without_changed_code(self):
+        write(self.repo / "README.md", "Better text\n")
+        finish = ("finish", "reviewed", "--no-contract", "docs")
+        tree = self.record_worktree()
+        self.ok(*finish)
+        self.say("reviewed", tree, "changes-requested", "wrong command")
+        self.assertIn("wrong command", self.blocked(*finish))
+
+    def test_a_staged_record_counts_and_names_changes_too(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.new_contract()
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        self.ok("finish", "reviewed")
+        write(self.repo / "more.py", "m = 1\n")
+        out = self.blocked("finish", "reviewed")
+        self.assertIn("files changed since the 'reviewed' record: more.py;", out)
+
+    def test_code_needs_an_approval_without_open_findings(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.new_contract()
+        tree = self.record_worktree()
+        out = self.blocked("finish", "reviewed")
+        self.assertIn(f"changed code has no review verdict for tree {tree}", out)
+        self.say("reviewed", tree, "approved")
+        self.ok("finish", "reviewed")
+        self.ok("record", "security", "--worktree")
+        self.say("security", tree, "changes-requested", "SQL injection")
+        # Still the same content after a commit without changes to it.
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "empty")
+        out = self.blocked("finish", "reviewed")
+        self.assertIn("unresolved review findings in 'security'", out)
+        self.assertIn("SQL injection", out)
+        self.say("security", tree, "approved", "input is a constant")
+        self.ok("finish", "reviewed")
+
+    def test_finds_the_contract_of_this_work(self):
+        self.new_contract("earlier")
+        git(self.repo, "add", "-A")
+        self.commit()
+        write(self.repo / "app.py", "print(2)\n")
+        earlier = next((self.repo / ".prime" / "agent" / "contracts").iterdir())
+
+        def finish(*args: str) -> str:
+            self.say("reviewed", self.record_worktree(), "approved")
+            _, out, err = self.cli("finish", "reviewed", *args)
+            return out + err
+
+        out = finish()
+        self.assertIn("no contract is new or changed since HEAD", out)
+        self.assertNotIn("--no-contract", out)
+        out = finish("--contract", "earlier")
+        self.assertIn("earlier.json is unchanged from the previous commit", out)
+        # Deleting a finished contract does not make it the contract of this work.
+        earlier.unlink()
+        self.assertIn("no contract is new or changed since HEAD", finish())
+        self.new_contract("task")
+        self.assertIn("OK: finished.", finish())
+        self.new_contract("second", status="failed")
+        out = finish()
+        self.assertRegex(out, r"contract '[^']*second.json' is not done \(open:")
+        self.assertIn("name this task's contract with --contract", out)
+        self.assertIn("OK: finished.", finish("--contract", "task"))
+        self.assertIn(
+            "contract 'second' is not done (open:", finish("--contract", "second")
+        )
+        # Finished work of an earlier task does not stop the final check of this one.
+        self.new_contract("third")
+        proc = self.contract("set", "second", "c1", "passed", "--evidence", "fixed")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK: finished.", finish())
+
+    def test_a_blocked_part_does_not_stop_a_commit_but_a_blocked_check_does(self):
+        write(self.repo / "app.py", "print(2)\n")
+        git(self.repo, "add", "app.py")
+        self.ok("record")
+        self.review()
+        verify = ("verify", "--contract", "stub")
+        for served, passes in (
+            ("r2", True),
+            ("r2, r3", True),
+            ("r2, gate", False),
+            ("gate", False),
+            ("", False),
+        ):
+            with self.subTest(served=served):
+                waiting = {"id": "c4", "status": "blocked", "for": served}
+                self.stub_contract(
+                    ok=False, open=["c4"], criteria=[waiting], only_blocked=True
+                )
+                code, out, err = self.cli(*verify)
+                self.assertEqual(code, 0 if passes else 1, out + err)
+                self.assertIn("is not done", err if passes else out)
+                self.assertIn("c4 (blocked)", err if passes else out)
+
+    def test_only_blocked_criteria_may_stay_open(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.say("reviewed", self.record_worktree(), "approved")
+        finish = ("finish", "reviewed", "--contract", "stub")
+        criteria = [{"id": "c1", "status": "passed"}, {"id": "c4", "status": "blocked"}]
+        self.stub_contract(
+            open=["c4"],
+            criteria=criteria,
+            only_blocked=True,
+            warnings=["warning: c1 was proven before these files changed: app.py"],
+        )
+        code, out, err = self.cli(*finish)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("OK: finished, except for the blocked criteria: c4", out)
+        self.assertEqual(
+            err, "warning: c1 was proven before these files changed: app.py\n"
+        )
+        self.assertEqual(self.json(*finish)["blocked"], ["c4"])
+        self.stub_contract(open=["c4"], criteria=criteria, gaps=["r2 has no criterion"])
+        self.assertIn(
+            "contract 'stub' is not done (open: c4 (blocked); r2 has no criterion)",
+            self.blocked(*finish),
+        )
+        self.assertEqual(self.json(*finish)["blocked"], [])
+
+    def test_real_contract_reports_gaps_and_blocked_work(self):
+        first = {"for": "r1", "text": "prints 2", "check": "run app.py"}
+        second = {"for": "r2", "text": "is online", "check": "open the page"}
+        write(self.repo / "app.py", "print(2)\n")
+        write(self.repo / "ENVIRONMENT.md", "Runs anywhere.\n")
+        for slug, criteria in (("gap", [first]), ("waiting", [first, second])):
+            plan = {
+                "title": "Task",
+                "request": ["print 2", "publish it"],
+                "criteria": criteria,
+            }
+            source = write(self.tmp / "plan.json", json.dumps(plan))
+            proc = self.contract("new", slug, "--from", str(source))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.contract("set", slug, "c1", "passed", "--evidence", "ran it")
+        self.contract("set", "waiting", "c2", "blocked", "--evidence", "no access")
+        self.say("reviewed", self.record_worktree(), "approved")
+        out = self.blocked("finish", "reviewed", "--contract", "gap")
+        self.assertIn("contract 'gap' is not done (r2 has no criterion)", out)
+        out = self.ok("finish", "reviewed", "--contract", "waiting")
+        self.assertIn("OK: finished, except for the blocked criteria: c2", out)
+
+    def test_no_contract_only_without_code(self):
+        write(self.repo / "README.md", "Better text\n")
+        self.record_worktree()
+        out = self.blocked("finish", "reviewed")
+        self.assertIn('--no-contract "<reason>" is enough', out)
+        out = self.ok("finish", "reviewed", "--no-contract", "only text")
+        self.assertIn("No contract: only text", out)
+        self.assertIn("Changed files: README.md", out)
+        self.assertIn(
+            "non-empty reason", self.blocked("finish", "reviewed", "--no-contract", " ")
+        )
+        for name in ("AGENTS.md", "app.py"):
+            with self.subTest(name=name):
+                write(self.repo / name, "print(2)\n")
+                self.say("reviewed", self.record_worktree(), "approved")
+                out = self.blocked("finish", "reviewed", "--no-contract", "small")
+                self.assertIn("--no-contract is only for work without code", out)
+                self.assertIn(f"changed code: {name}; if this task changed none", out)
+                (self.repo / name).unlink()
+
+    def test_nothing_uncommitted_and_missing_record(self):
+        out = self.blocked("finish", "reviewed")
+        self.assertIn("nothing is uncommitted", out)
+        self.assertIn("`verify` before and `check-commit` after the commit", out)
+        write(self.repo / "app.py", "print(2)\n")
+        out = self.blocked("finish", "reviewed", "--no-contract", "x")
+        self.assertIn("no record for label 'reviewed'", out)
+        self.assertIn("--worktree when the work stays uncommitted", out)
+
+
+class CliTests(Base):
+    def test_cli_json(self):
+        write(self.repo / "a.md", "a = 1\n")
+        git(self.repo, "add", "a.md")
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), *args],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        proc = run("record", "reviewed", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        tree = json.loads(proc.stdout)["index_tree"]
+        proc = run("--json", "verify", "reviewed", "--no-contract", "test")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(
+            (data["ok"], data["index_tree"], data["recorded"]),
+            (True, tree, {"reviewed": tree}),
+        )
+        self.assertEqual(data["contract"]["staged"], ["A a.md"])
+        proc = run("check-commit", "reviewed", "--json")
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertIn("cannot resolve commit 'HEAD'", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

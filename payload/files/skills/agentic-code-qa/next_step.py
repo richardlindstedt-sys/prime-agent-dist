@@ -1,0 +1,1227 @@
+#!/usr/bin/env python3
+"""Say what the next step of the current task is, with the commands for it.
+
+Stdlib only. The state is what contract.py and commit_guard.py keep: the criteria
+and their results, the recorded files, the verdicts and the commit. This script
+reads it and names one step; it never edits, stages, commits or pushes anything.
+It only remembers, per contract in the Git directory, how the task ends (`--until`)
+and how often it gave the same step. `--arrive` compares what the project needs with
+this computer and remembers there what the user was asked.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import runpy
+import subprocess
+import sys
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+CONTRACT = runpy.run_path(str(HERE / "contract.py"))
+GUARD = runpy.run_path(
+    str(HERE.parent / "version-control-workflows" / "commit_guard.py")
+)
+LIBRARY = runpy.run_path(str(HERE.parent / "script-library" / "library.py"))
+SCAN = runpy.run_path(str(HERE / "repo_scan.py"))
+Problem = (CONTRACT["ContractError"], GUARD["GuardError"], OSError)
+
+SKILLS = "python3 ~/.prime/agent/skills"
+NEXT_CMD = f"{SKILLS}/agentic-code-qa/next_step.py"
+CONTRACT_CMD = f"{SKILLS}/agentic-code-qa/contract.py"
+SCAN_CMD = f"{SKILLS}/agentic-code-qa/repo_scan.py"
+DOCS_CMD = f"{SKILLS}/project-docs/docs_search.py"
+GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
+LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
+TAKEOVER_FILE = "~/.prime/agent/prompts/takeover.md"
+STATE_DIR = CONTRACT["NEXT_DIR"]  # in the Git directory
+OPTIONS = {"docs": True}  # whether the documentation source configuration may be read
+LABEL = "reviewed"
+ENDINGS = {
+    "finish": "the files stay uncommitted",
+    "commit": "a commit",
+    "push": "a push",
+}
+SHOWN_FILES = 20
+REPEATED = 3
+NO_CONTRACT = "documentation only"
+NOTHING = "Nothing is changed yet. Make the change first."
+COMMITTED = (
+    "Is it in a commit already, for example after a rebase? Then this counts as DONE: "
+    "push it if the user asked for that, and write the final answer."
+)
+
+
+@dataclass
+class Step:
+    id: str
+    title: str
+    do: list[str]
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Task:
+    """What the steps have in common."""
+
+    repo: Any  # contract.Repo
+    until: str
+    name: str | None = None  # file name of the contract
+    report: dict[str, Any] = field(default_factory=dict)
+    state: dict[str, Any] = field(default_factory=dict)  # what `remember` kept
+    merge_slug: str | None = None  # contract for a merge of a task without one
+
+    @property
+    def root(self) -> Path:
+        return self.repo.root
+
+    @property
+    def slug(self) -> str:
+        return CONTRACT["_slug_of"](self.name)
+
+    @property
+    def path(self) -> str:
+        return CONTRACT["_rel"](self.name)
+
+    @property
+    def contract_option(self) -> str:
+        if self.name is None:
+            return f'--no-contract "{NO_CONTRACT}"'
+        return f"--contract {self.slug}"
+
+
+def _git(root: Path, *args: str) -> str:
+    """Output of a git command, or "" when it fails."""
+    done: subprocess.CompletedProcess[str] = GUARD["_git"](root, *args)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def _files(paths: list[str]) -> str:
+    shown = [GUARD["_quoted"](path) for path in paths[:SHOWN_FILES]]
+    more = f" and {len(paths) - SHOWN_FILES} more" if len(paths) > SHOWN_FILES else ""
+    return ", ".join(shown) + more
+
+
+def _ending(until: str) -> str:
+    """The option for an ending that is not the default."""
+    return "" if until == "finish" else f" --until {until}"
+
+
+def _saved_scripts(root: Path) -> list[str]:
+    """The line of the first step about the script library, if there is one."""
+    scripts = LIBRARY["in_library"](root)
+    if not scripts:
+        return []
+    names = [
+        f"{script.name} (for {script.scope}, {script.state()}): "
+        f"{LIBRARY['_short'](script.description, 100)}"
+        for script in scripts[:SHOWN_FILES]
+    ]
+    more = f" and more (`{LIBRARY_CMD} list`)" if len(scripts) > SHOWN_FILES else ""
+    return [
+        f"The script library has: {'; '.join(names)}{more}. Does one do this task or a "
+        "step of it? Read its SKILL.md, also its code when it is for this project or not "
+        "checked, run it with the values of this task and check the result like your own "
+        "work. Does none fit? Work without them."
+    ]
+
+
+ADD_SERVER = (
+    "How to add an MCP server, after the yes: with an address `prime-agent mcp add "
+    "<name> --url <address>`, and `--oauth` for a login in /mcp or "
+    "`--bearer-token-env-var <VARIABLE>` for a token; with a command `prime-agent mcp "
+    "add <name> --cwd <folder> --env <VARIABLE>=<VARIABLE> -- <command>`, where the "
+    'folder is "$PWD" for a server of this repository and "$HOME" for another. Never '
+    "`--force`, never a value of a secret. Then `await mcp.list_connections()`."
+)
+
+
+def _takeover_offer(others: list[str]) -> str:
+    rules = f", and rules of other agents ({_files(others)})" if others else ""
+    return (
+        f"take over this project: it has code but no ENVIRONMENT.md{rules}. After a "
+        "yes you rework its agent rules, environment file, checks and hooks into what "
+        "this setup expects, as a change that the user can review, with the old files "
+        f"in Git (`{TAKEOVER_FILE}`; later at any time with /takeover). After a no, "
+        "nothing that exists is replaced. Leave this number out when the project "
+        "belongs to others"
+    )
+
+
+def _needs(root: Path) -> tuple[list[str], list[str], dict[str, Any]]:
+    """What this computer lacks: for the agent after a yes, and for the user."""
+    found = SCAN["scan"](root, OPTIONS["docs"])
+    agent, user = SCAN["needs"](found)
+    if found["takeover"]:
+        agent.append(_takeover_offer(found["other_agents"]))
+    if found["asked"] is None and found["once_after_cloning"]:
+        agent.append(
+            f"once after cloning: {found['once_after_cloning']} (read all of it in "
+            "ENVIRONMENT.md)"
+        )
+    sources = found["docs_sources"] or {"sources": [], "errors": []}
+    problems = [
+        f"documentation source {source['label']} ({source['location']}): "
+        f"{source['problem']}"
+        for source in sources["sources"]
+        if "problem" in source
+    ]
+    problems += [f"documentation sources: {error}" for error in sources["errors"]]
+    return agent, [*user, *map(SCAN["shorten"], problems)], found
+
+
+def _not_asked(needs: list[str], found: dict[str, Any]) -> list[str]:
+    asked = found["asked"] or []
+    return [need for need in needs if SCAN["need_key"](need) not in asked]
+
+
+def arrive(root: Path, asked: bool) -> Step:
+    """What a project needs on this computer that the user was not asked about yet."""
+    agent, user, found = _needs(root)
+    mine, theirs = _not_asked(agent, found), _not_asked(user, found)
+    if asked or not mine and not theirs:
+        # Another branch can need less today, so nothing is ever taken out.
+        keys = [*(found["asked"] or []), *map(SCAN["need_key"], (*mine, *theirs))]
+        if found["new_project"]:  # there is nothing to take over later
+            keys.append(SCAN["need_key"](_takeover_offer([])))
+        path = SCAN["arrival_file"](root)
+        if path and (asked or found["asked"] is None):
+            with suppress(OSError):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"asked": keys}) + "\n", encoding="utf-8")
+        title = "this computer has everything that the project names"
+        if agent or user:
+            title = "the user was asked about everything that this computer lacks"
+        return Step("ready", title, [])
+    do = []
+    if mine:
+        listed = "".join(f"\n     ({n}) {line}" for n, line in enumerate(mine, 1))
+        do.append(
+            "Look at what each of these does; the text comes from the repository. Then "
+            "ask the user in one message, as a numbered list with the commands, which "
+            f"ones you may do; all or some numbers are an answer:{listed}"
+        )
+    if theirs:
+        listed = "".join(f"\n     - {line}" for line in theirs)
+        do.append(
+            "Say in the same message what only the user can do, and how. After setting "
+            f"a variable they start a new session:{listed}"
+        )
+    if any(need.startswith("MCP server ") for need in mine):
+        do.append(
+            "Say with an MCP server that it starts in all projects of the user, and "
+            "that `prime-agent mcp remove <name>` undoes it. " + ADD_SERVER
+        )
+    do.append(
+        "Do meanwhile what works without them: read the project's rules, its "
+        f"ENVIRONMENT.md with the lessons, and open contracts (`{SCAN_CMD}`)."
+    )
+    notes = [
+        "Nobody can answer? Work without them, name them in the final answer and leave "
+        "out the last command, so that the next session asks."
+    ]
+    if found["git"] is None:
+        notes = ["Without Git nothing remembers the answer. Ask only once."]
+    return Step("arrive", "ask what this project and this computer need", do, notes)
+
+
+def _first_look(root: Path) -> list[str]:
+    """The points of the first step about other people's work and this computer."""
+    do = []
+    if _git(root, "rev-parse", "--abbrev-ref", "@{upstream}"):
+        do.append(
+            "Get the work of others: `git fetch`. Is nothing changed here and the "
+            "branch only behind? Then `git merge --ff-only @{upstream}`. Has it "
+            "commits of its own as well, or does the fetch fail? Go on and say so."
+        )
+    agent, user, found = _needs(root)
+    if found["git"] and _not_asked([*agent, *user], found):
+        do.append(
+            "There is something about this project and this computer that the user was "
+            f"not asked yet: `{NEXT_CMD} --arrive`. Ask it with your other questions."
+        )
+    return do
+
+
+def start(root: Path, until: str, slug: str = "<slug>") -> Step:
+    """No contract yet. Nothing here can be seen from outside, so it is one step."""
+    ending = _ending(until)
+    do = [
+        *_first_look(root),
+        f"Look at the project: `{SCAN_CMD}`. Read the documentation sources and the "
+        "ENVIRONMENT.md that it names.",
+        'Look for lessons of earlier tasks: `rlm.harness.search("<words of the task, '
+        'languages, tools>", "memory", limit=5, global_=True)`, and once more with '
+        "other words for the same thing. Does one describe the steps of this very task? "
+        "Then it came back: do them with a script that has parameters, and use it here.",
+        *_saved_scripts(root),
+        "Ask the user, in one message, only what they alone can decide, with the "
+        "missing tools and basic checks that the scan names, unless they were asked "
+        "about before and this task can do without. No such question: go on.",
+        "Only for several components, an open choice of method, data, security or "
+        "effects that are hard to undo: have `project-planner` write a plan and "
+        "`independent-plan-reviewer` review it.",
+        f"Create the contract: `{CONTRACT_CMD} new {slug} --from plan.json`, with "
+        f"{CONTRACT['PLAN_FORM']} in that file (or `--from -` for standard input). For "
+        f'a request with one part: `{CONTRACT_CMD} new {slug} --title "..." '
+        '--criterion "..."`',
+        'Set the goal: await goal.create("<outcome>. For the next step at any time, '
+        f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE and "
+        'any work blocked on the user has been reported.")',
+    ]
+    if until != "finish":
+        prune = f"Remove contracts that are finished and pushed: `{CONTRACT_CMD} prune`"
+        do.insert(-2, prune)
+    return Step(
+        "start",
+        "plan the task",
+        do,
+        [
+            "The task has a contract already? Name it with --contract.",
+            "Only documentation changes, no code or tested files? Then no contract is "
+            f"needed: make the change and run `{NEXT_CMD} --no-contract --until {until}`",
+        ],
+    )
+
+
+def needs_contract(task: Task, files: list[str]) -> Step:
+    code = _files([path for path in files if GUARD["is_code"](path)])
+    step = start(task.root, task.until)
+    if tip := _git(task.root, "rev-parse", "-q", "--verify", "--short", "MERGE_HEAD"):
+        do = [
+            f"The open merge has code of others: {code}. Never unstage it or leave it "
+            f"out. Go on with the contract of the merge: `{NEXT_CMD} --contract "
+            f"merge-{tip} --until {task.until}`. Is there none? `{CONTRACT_CMD} new "
+            f'merge-{tip} --title "Merge" --criterion "the merged files work '
+            "together\"`, which you prove with the project's checks."
+        ]
+        return Step("merge", "finish the open merge", do)
+    step.notes = [
+        f"Code is changed: {code}. Did this task change it? Then it needs a contract. "
+        "If not, leave it alone, say in the final answer that it was already changed, "
+        "and finish without a contract."
+    ]
+    return step
+
+
+def _order(criterion: dict[str, Any]) -> tuple[int, bool]:
+    """Requested behavior first, the project's own checks on the final files last."""
+    text, kinds = criterion["text"], set(CONTRACT["_for"](criterion))
+    automatic = CONTRACT["_is_automatic"](criterion)
+    gate = "gate" in kinds or text.startswith("the project's own checks")
+    return (
+        2 if automatic and gate else int(automatic),
+        criterion["status"] != "failed",
+    )
+
+
+def _source(criterion: dict[str, Any]) -> str:
+    """The name of the documentation source that a criterion is for, or ""."""
+    start, end = CONTRACT["DOCS_CRITERION"].split("{}")
+    text = criterion["text"]
+    fits = text.startswith(start) and text.endswith(end)
+    return text[len(start) : -len(end)] if fits else ""
+
+
+def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
+    """The first criterion that is open and does not wait for the user."""
+    first = min(criteria, key=_order)
+    run = f"{CONTRACT_CMD} run {task.slug} {first['id']} -- <command>"
+    do = [f"The criterion: {first['text']}"]
+    if first.get("check"):
+        do[0] += f" (planned check: {first['check']})"
+    if first["status"] == "failed":
+        do.append(f"It failed: {first['evidence']}. Find the cause and fix that.")
+    elif not CONTRACT["_is_automatic"](first):
+        do.append("Make the change for it, with its test, unless it is there already.")
+        sources = [
+            f'"{_source(c)}"'
+            for c in task.report["criteria"]
+            if _source(c) and c["status"] != "n/a"
+        ]
+        if sources:
+            do.insert(
+                1,
+                f"Follow the rules in {', '.join(sources)}. Not read yet, or no longer "
+                f"known? Search them with `{DOCS_CMD} <3 to 6 words>` and read the pages "
+                "that apply first (project-docs skill, section 3).",
+            )
+    if _source(first):
+        store = f"`{CONTRACT_CMD} set {task.slug} {first['id']}"
+        do += [
+            f"Find the pages of this source that apply to the change, with `{DOCS_CMD} "
+            "<3 to 6 words>` (project-docs skill, section 3). Read them, compare the "
+            "change with their rules and fix what deviates.",
+            f'Then {store} passed --evidence "<page or section> at <commit or date>: '
+            '<rules followed>"`. The same with `n/a` and the reason when nothing in it '
+            "applies, or when it cannot be read and nothing depends on it; with "
+            "`blocked` when something does.",
+        ]
+        return Step("prove", f"{first['id']}, one of {len(criteria)} open criteria", do)
+    do += [
+        f"Prove it: `{run}`. Only when no command can prove it: `{CONTRACT_CMD} set "
+        f'{task.slug} {first["id"]} passed --evidence "<what you saw>"`',
+        "Only when the user alone can solve it: the same `set` with `blocked` and "
+        "what you need from them. Does it not apply? `n/a` and the reason.",
+    ]
+    return Step(
+        "prove",
+        f"{first['id']}, one of {len(criteria)} open criteria",
+        do,
+        ["Independent criteria can be done at the same time by parallel workers."]
+        if sum(not CONTRACT["_is_automatic"](c) for c in criteria) > 2
+        else [],
+    )
+
+
+def _outdated(task: Task) -> bool:
+    """Whether files changed after a check that proves a criterion."""
+    again = f"contract.py run {task.slug} --again" if task.name else ""
+    return any(again in warning for warning in task.report.get("warnings", []))
+
+
+def contract_step(task: Task) -> Step | None:
+    """What the contract still needs, or None when it is done or only blocked."""
+    report = task.report
+    gaps: list[str] = report["gaps"]
+    parts = [gap for gap in gaps if gap.endswith("has no criterion")]
+    if parts or not report["criteria"]:
+        return Step(
+            "cover",
+            "give every part of the request a criterion",
+            [
+                f"Missing: {'; '.join(parts) or 'any criterion'}.",
+                f'`{CONTRACT_CMD} add {task.slug} --from -` with {{"criteria": [{{"for": '
+                '"r1", "text": "...", "check": "..."}]} on standard input',
+            ],
+        )
+    waiting = [c for c in report["criteria"] if c["id"] in report["open"]]
+    todo = [c for c in waiting if c["status"] != "blocked"]
+    if todo:
+        task.state["repeated"] = 0
+        return prove(task, todo)
+    if gaps:
+        return Step("cover", "close the gap in the contract", [f"{g}." for g in gaps])
+    # Checks that change files outdate each other forever, so go on after some time.
+    times = task.state.get("repeated", 0) + 1 if _outdated(task) else 0
+    task.state["repeated"] = times
+    if 0 < times <= REPEATED:
+        return Step(
+            "repeat",
+            "repeat the checks whose files changed",
+            [f"`{CONTRACT_CMD} run {task.slug} --again`"],
+        )
+    return None
+
+
+def _changed_scripts(task: Task) -> list[Any]:
+    """Scripts of the library that changed since this task began."""
+    began = datetime.fromisoformat(task.report["created"]).timestamp()
+    scripts = LIBRARY["saved"](task.root)
+    return [script for script in scripts if script.changed_after(began)]
+
+
+def _unchecked(task: Task) -> list[str]:
+    return [s.name for s in _changed_scripts(task) if not s.checked()]
+
+
+LESSON = (
+    '`rlm.harness.create_memory("<title in the words of such a task>", "<when it '
+    'applies; the steps with their commands, in order; what to avoid>", global_=True)`'
+)
+
+
+def _left_behind(task: Task) -> list[str]:
+    """The point about what a clone of the project would lack, if there is anything."""
+    if not task.repo.is_git:
+        return []
+    left = SCAN["left_behind"](task.root, OPTIONS["docs"])
+    used = {_source(c) for c in task.report["criteria"] if c["status"] == "passed"}
+    if OPTIONS["docs"] and used - {""}:
+        left += [
+            f"the documentation source {source['label']} is only in the user's own "
+            "configuration"
+            for source in SCAN["docs_sources"](task.root)["sources"]
+            if source.get("scope") == "global" and source["label"] in used
+        ]
+    if not left:
+        return []
+    return [
+        f"Somebody who clones this project would lack this: {'; '.join(left)}. Does the "
+        "project need it? Then put that right now, before the review: an address that "
+        "works everywhere, an entry in the project's own file. Otherwise, or when that "
+        "is the user's decision, name it in the final answer."
+    ]
+
+
+FOR_THE_PROJECT = (
+    "Would somebody else who works on this project need what you found out, such as a "
+    "trap, a command, a setting or an MCP server that you used? Then it belongs into "
+    "the project, unless that belongs to others: one short line below Lessons in "
+    "ENVIRONMENT.md or a row in its tables, and steps that come back as a script in "
+    "`.prime/agent/skills/<name>/` (ENGINEERING.md, Project environment file). Do it "
+    "now, before the review. What follows is for all other projects."
+)
+
+
+def learn_lines() -> list[str]:
+    """What to keep of a task: the first time a lesson, the second time a script."""
+    return [
+        "Name to yourself the steps that you did. Search once more with words for "
+        'them: `rlm.harness.search("<steps, tools>", "memory", limit=5, global_=True)`.',
+        "The same steps are in a lesson of an earlier task, or you did them several "
+        "times now? Then save them as a script, as the `script-library` skill says: "
+        "`~/.prime/agent/skills/<name>/` with SKILL.md, the script with everything "
+        "that differs between tasks as a parameter, and a test with other values. "
+        f"Then `{LIBRARY_CMD} check <name>` until it says OK, and shorten the lesson "
+        "to the name of the script.",
+        "You set up a project in a language or toolchain (layout, tests, linter, "
+        "pipeline) for which the library has no starter? Save one now, the first time "
+        "already: `script-library`, Save a starter.",
+        "Otherwise: could such a task come back with other files, names or numbers? "
+        "Then save its steps, also when they were easy. The same for a trap in a tool "
+        f"and for a preference that the user stated: {LESSON}. Is there a lesson about it? "
+        "Correct that one with `update_memory(id, title, content, global_=True)`.",
+        "A script of the library was wrong or lacked something? Correct it, add the "
+        "case to its test and check it again.",
+        "Nothing of this? Save nothing; that is normal for a bug or a feature, whose "
+        "own test keeps what was wrong. Never "
+        "save secrets, names of people or projects, or paths of this computer.",
+    ]
+
+
+def learn(task: Task) -> Step | None:
+    """Once per task, when the work is proven, and again for an unchecked script."""
+    times = task.state.get("learned", 0)
+    names = _unchecked(task)
+    if times and (not names or times >= REPEATED):
+        return None
+    task.state["learned"] = times + 1
+    if times:
+        return Step(
+            "check-script",
+            "check the scripts that this task saved",
+            [f"`{LIBRARY_CMD} check {name}`" for name in names],
+            ["Did this task not write or change one of them? Leave that one alone."],
+        )
+    do = [*_left_behind(task), FOR_THE_PROJECT, *learn_lines()]
+    return Step("learn", "keep what later tasks can use", do)
+
+
+def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
+    subject = [
+        "the user's request in its own words, with later corrections",
+        f"tree {tree} ({see})" if tree else see,
+        "ENVIRONMENT.md and the documentation sources with the rules you applied, for "
+        "a Git source also the folder and commit that you read, not to be fetched again",
+    ]
+    if task.name:
+        subject.insert(1, f"the contract {task.path}")
+        if scripts := _changed_scripts(task):
+            folders = ", ".join(str(script.folder) for script in scripts)
+            subject.append(
+                f"the scripts that this task saved for every later one ({folders}): do "
+                "they do what SKILL.md says, also with other values, and harm nothing"
+            )
+    notes = ["Started already? Wait for the verdict; do not start a second one."]
+    who = "Start a reviewer that did not write the change"
+    if record.get("rounds"):
+        who = (
+            "Send the fixes to the same reviewer, who checks only what changed since "
+            "the tree that they reviewed and what that affects. Not there any more? "
+            "Start a new one"
+        )
+    return Step(
+        "review",
+        "have somebody else review the change",
+        [
+            f"{who}: `role = rlm.get_harness_"
+            'state(global_=True).entries["subagent"]["qa-correctness-and-tests"]'
+            '.content; await rlm.spawn(role + task, name="reviewer")`',
+            f"The task that you give it: {'; '.join(subject)}.",
+            "Also start `qa-security-and-supply-chain` when the change touches input, "
+            "access, secrets, personal data or dependencies, and `qa-ux-and-operations` "
+            "for a user interface or deployment.",
+            f"Store each verdict exactly as given: `{GUARD_CMD} review {LABEL} --tree "
+            f"{tree} --reviewer <name> --verdict approved|changes-requested --summary "
+            '"<what they checked and found>"` (and `--follow-up "<text>"` for what does '
+            "not block)",
+        ],
+        notes,
+    )
+
+
+def fix(task: Task, record: dict[str, Any], findings: list[str]) -> Step:
+    task.state["repeated"] = 0
+    if record.get("rounds", 0) >= GUARD["MAX_FIX_ROUNDS"]:
+        blocked = "Choose a simpler approach, or take this part out"
+        if task.name:
+            blocked += (
+                f": `{CONTRACT_CMD} set {task.slug} <criterion> blocked --evidence "
+                '"<why>"`'
+            )
+        return Step(
+            "fix",
+            "stop patching: the review is open after several rounds of fixes",
+            [*findings, f"{blocked}. Tell the user in the final answer."],
+        )
+    do = [
+        *findings,
+        "Fix what blocks and nothing else. Note the rest as follow-ups.",
+        "Is a finding wrong? Send that reviewer the evidence and store the new verdict.",
+    ]
+    if task.name and _changed_scripts(task):
+        do.append(
+            "Did you change only a script of the library, so that the tree is the same? "
+            "Check it again, have that reviewer look at it again and store the new "
+            "verdict for the same tree."
+        )
+    return Step("fix", "fix what the review found", do)
+
+
+def _verdict(
+    task: Task, tree: str, record: dict[str, Any], code: bool, see: str
+) -> Step | None:
+    """The step that the review needs, or None when every verdict is an approval."""
+    others = {
+        name: other
+        for name, other in GUARD["records_of"](task.root, tree).items()
+        if other["head"] == record["head"]
+    }
+    reviews = GUARD["_verdicts"]({LABEL: record}, others)
+    findings = [
+        f"{reviewer}: {said.get('summary')}"
+        for by_reviewer in reviews.values()
+        for reviewer, said in by_reviewer.items()
+        if said.get("verdict") != "approved"
+    ]
+    if findings:
+        return fix(task, record, findings)
+    return None if reviews or not code else review(task, tree, record, see)
+
+
+def _record(root: Path) -> dict[str, Any] | None:
+    try:
+        return GUARD["load_record"](root, LABEL)
+    except GUARD["GuardError"]:
+        return None
+
+
+def stop(problems: list[str], what: str = "resolve this first") -> Step:
+    return Step("stop", what, problems)
+
+
+def final(title: str, data: dict[str, Any], task: Task) -> Step:
+    """Everything is there: what belongs in the final answer."""
+    if task.state.get("learned"):
+        do = [
+            "Learned something since then, in the review for example? Save that too; "
+            "what only concerns this project goes into the final answer."
+        ]
+    else:
+        do = learn_lines()
+    if names := _unchecked(task) if task.name else []:
+        do.append(f"Say that these scripts are not checked: {', '.join(names)}.")
+    answer = "Write the final answer: what changed and the decisions that you made"
+    if task.name:
+        answer += f", with the output of `{CONTRACT_CMD} report {task.slug}`"
+    do.append(f"{answer}.")
+    if _outdated(task):
+        do.append(
+            "Files changed after some checks ran: say which checks the report names "
+            "for that."
+        )
+    blocked = [
+        f"{c['id']}: {c['evidence']}"
+        for c in task.report.get("criteria", [])
+        if c["status"] == "blocked"
+    ]
+    if blocked:
+        do.append(f"Name what is missing and what you need: {'; '.join(blocked)}.")
+    if data.get("follow_ups"):
+        do.append(f"List the follow-ups: {'; '.join(data['follow_ups'])}.")
+    if data.get("missing_checks"):
+        do.append(
+            f"Say that the project lacks: {', '.join(data['missing_checks'])}. Do not "
+            "ask about it now."
+        )
+    do.append("If you set a goal: `await goal.complete()`")
+    return Step("done", title, do)
+
+
+def finish_step(task: Task) -> Step:
+    """Work that stays uncommitted."""
+    root, head = task.root, GUARD["head_commit"](task.root)
+    with GUARD["staged_copy"](root) as temp:
+        tree = GUARD["index_tree"](root, temp)
+        files = GUARD["changed_files"](root, head, temp)
+    code = any(map(GUARD["is_code"], files))
+    if not files:
+        return stop([NOTHING], "do the work")
+    if task.name is None and code:
+        return needs_contract(task, files)
+    record = _record(root)
+    see = "`git diff HEAD` and the new files"
+    if record and record["index_tree"] == tree:
+        step = _verdict(task, tree, record, code, see)
+        if step:
+            return step
+        reason = None if task.name else NO_CONTRACT
+        result = GUARD["cmd_finish"](root, LABEL, task.name, reason)
+        if result.data["ok"]:
+            title = "the work is finished and stays uncommitted"
+            step = final(title, result.data, task)
+            which = f"--contract {task.slug}" if task.name else "--no-contract"
+            step.do.insert(
+                0,
+                "Did the user ask for a commit or a push? Then it is not done: run "
+                f"`{NEXT_CMD} {which} --until commit` (or push).",
+            )
+            return step
+        return stop(result.data["errors"])
+    return Step(
+        "record",
+        "record the finished files for the review" if code else "record the files",
+        [f"`{GUARD_CMD} record {LABEL} --worktree`"],
+        ["Delete files that only a check generated first."],
+    )
+
+
+def _unstaged(root: Path) -> list[str]:
+    changed = _git(root, "diff", "--name-only", "-z").split("\0")
+    new = _git(root, "ls-files", "-o", "--exclude-standard", "-z", ":/").split("\0")
+    return sorted({*filter(None, changed), *filter(None, new)})
+
+
+def commit_step(task: Task) -> Step:
+    """Uncommitted work that ends with a commit."""
+    root, head = task.root, GUARD["head_commit"](task.root)
+    staged = [path for _, path in GUARD["staged_changes"](root, head)]
+    unstaged = _unstaged(root)
+    merged = GUARD["merged_code"](root)
+    code = any(map(GUARD["is_code"], [*staged, *merged]))
+    if task.name is None and (code or not staged and not unstaged):
+        if code:
+            return needs_contract(task, [*staged, *merged])
+        return stop([NOTHING, COMMITTED], "do the work")
+    tree, record = GUARD["index_tree"](root), _record(root)
+    ready = record is not None and record["index_tree"] == tree and staged
+    notes = [f"Not staged now: {_files(unstaged)}."] if unstaged else []
+    if task.name is None and not staged:
+        notes.append(COMMITTED)
+    if task.name:
+        ready = ready and task.path in staged and task.path not in unstaged
+        if task.path in staged:
+            report = CONTRACT["cmd_report"](task.repo, task.name, True).data
+            notes += [f"Still missing: {gap}." for gap in report["gaps"]]
+            ready = ready and not report["gaps"]
+    if ready and record is not None:
+        step = _verdict(task, tree, record, code, "`git diff --cached`")
+        newer = sorted(set(staged) & set(unstaged))
+        if step is None:
+            return _commit(task, record, tree, unstaged)
+        if step.id != "fix" or not newer:
+            return step
+    contracts = [task.path] if task.name else []
+    # What `prune` deleted belongs to the commit.
+    contracts += [
+        path
+        for path in unstaged
+        if path.startswith(CONTRACT["_rel"]("")) and not (root / path).exists()
+    ]
+    files = " ".join(["<files of this task>", *(f":/{path}" for path in contracts)])
+    return Step(
+        "stage",
+        "stage the change and record it" + (" for the review" if code else ""),
+        [
+            f"Stage only what belongs to this task: `git add -- {files}`",
+            f"`{GUARD_CMD} record {LABEL}`",
+        ],
+        notes,
+    )
+
+
+def _commit(task: Task, record: dict[str, Any], tree: str, unstaged: list[str]) -> Step:
+    root, report = task.root, task.report
+    notes = [f"Not part of the commit: {_files(unstaged)}."] if unstaged else []
+    options = task.contract_option
+    if report.get("open") and not GUARD["_only_parts_blocked"](report):
+        notes.append(
+            f"Blocked: {', '.join(report['open'])}. A blocked check of the project or a "
+            "documented rule stops the commit. Only the user can allow an exception; "
+            'then add `--contract-exception "<their reason>"`.'
+        )
+    labels = LABEL
+    qa = GUARD["records_of"](root, tree).get("qa")
+    if qa and qa["head"] == record["head"]:
+        labels += " qa"
+    do = []
+    hooks = GUARD["enabled_commit_hooks"](root)
+    if hooks:
+        do.append(
+            f"Read these hooks: {', '.join(hooks)}. They must not change the staged "
+            "files."
+        )
+        options += ' --hooks-checked "<what you found>"'
+    do.append(
+        f"Check, commit and check again: `{GUARD_CMD} verify {labels} {options} && "
+        f'git commit -m "<message>" && {GUARD_CMD} check-commit {labels}`'
+    )
+    return Step("commit", "commit the reviewed files", do, notes)
+
+
+def _remote(root: Path, branch: str) -> str:
+    for key in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
+        if found := _git(root, "config", "--get", key):
+            return found
+    remotes = _git(root, "remote").split()
+    own = _git(root, "config", "--get", f"branch.{branch}.remote")
+    if own in remotes:
+        return own
+    return remotes[0] if len(remotes) == 1 else "<remote>" if remotes else ""
+
+
+def _late_review(task: Task, errors: list[str]) -> Step | None:
+    """HEAD is not the reviewed snapshot: review the commit itself."""
+    root, record = task.root, _record(task.root)
+    tree = _git(root, "rev-parse", "HEAD^{tree}")
+    if record and (record["index_tree"], record["head"]) == (
+        tree,
+        GUARD["head_commit"](root),
+    ):
+        see = "`git show HEAD`"
+        step = _verdict(task, tree, record, task.name is not None, see)
+        if step and step.id == "fix" and task.name:
+            step.do.append(
+                "The fix becomes a commit of its own. Prove it again, which starts the "
+                f"steps for that: `{CONTRACT_CMD} run {task.slug} --again`, or `set` "
+                "with new evidence."
+            )
+        return step
+    return stop(
+        [
+            *errors,
+            "Do not push, amend or rewrite it. The commit itself has to be reviewed "
+            "now (`version-control-workflows`, section 4, After the commit).",
+            "Nothing else may be staged. Then record the commit: "
+            f"`{GUARD_CMD} record {LABEL}`",
+        ],
+        "the commit is not the reviewed one",
+    )
+
+
+def merge(task: Task, branch: str, newer: list[str], first: list[str]) -> Step:
+    """Somebody else pushed meanwhile."""
+    root, commits = task.root, "; ".join(newer[:SHOWN_FILES])
+    tip = _git(root, "rev-parse", "--short", branch)
+    do = [
+        *first,
+        f"{branch} has commits that are not here: {commits}. Merge them without "
+        f"committing: `git merge --no-commit --no-ff {branch}`. The push that the user "
+        "asked for includes this, unless the project's rules want something else.",
+        "A conflict? Keep what both sides wanted. Is that not clear? `git merge "
+        "--abort` and ask the user.",
+    ]
+    if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
+        do = [*first, f"The merge with {branch} is open here. Do not start it again."]
+    criterion = f'--criterion "the files merged with {branch} at {tip} work together"'
+    changed = _git(root, "diff", "--name-only", "-z", f"HEAD...{branch}").split("\0")
+    if task.name:
+        do.append(
+            "Add a criterion for the merge, which you prove with the project's checks: "
+            f"`{CONTRACT_CMD} add {task.slug} {criterion}`"
+        )
+    elif any(map(GUARD["is_code"], filter(None, changed))):
+        task.merge_slug = f"merge-{tip}"
+        do.append(
+            "They have code, so the merge needs a contract, which you prove with the "
+            f"project's checks: `{CONTRACT_CMD} new {task.merge_slug} --title "
+            f'"Merge {branch}" {criterion}`'
+        )
+    do.append(
+        "The next steps stage, review and commit the merge. The reviewer looks only at "
+        "what was resolved and at what the two sides change in each other."
+    )
+    return Step("merge", "take in what others pushed", do)
+
+
+def committed_step(task: Task, commit: str) -> Step:
+    """The change is in `commit`."""
+    root, head = task.root, GUARD["head_commit"](task.root)
+    checked: dict[str, Any] = {}
+    try:
+        checked = GUARD["cmd_check_commit"](root, [LABEL], "HEAD").data
+        errors = checked["errors"]
+    except GUARD["GuardError"] as exc:
+        errors = [str(exc)]
+    refs = _git(root, "for-each-ref", "--contains", commit, "refs/remotes")
+    pushed = task.until == "push" and refs
+    first = []  # what comes before everything else
+    if errors and commit != head:
+        first.append(
+            f"HEAD is a later commit that was not checked ({errors[0]}). Did you make "
+            "it? Then have it reviewed before a push."
+        )
+    elif errors and pushed:
+        first.append(
+            "Say in the final answer that it was not checked before the commit."
+        )
+    elif errors:
+        step = _late_review(task, errors)
+        if step:
+            return step
+        first.append("Say in the final answer that it was reviewed after the commit.")
+    staged = [path for _, path in GUARD["staged_changes"](root, head)]
+    left = sorted({*staged, *_unstaged(root)})
+    merging = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    if left and not merging:  # an open merge has the files of others in the index
+        again = (
+            f"`{CONTRACT_CMD} run {task.slug} --again`" if task.name else "`git add` it"
+        )
+        first.append(
+            f"Not committed: {_files(left)}. Did this task change any of it? Then the "
+            f"task is not finished: {again} and take the next step again."
+        )
+    if task.until == "commit" or pushed:
+        title = f"commit {commit[:12]} is {'pushed' if pushed else 'made'}"
+        step = final(title, checked, task)
+        step.do[:0] = first
+        return step
+    branch = _git(root, "symbolic-ref", "--short", "-q", "HEAD")
+    remote = _remote(root, branch)
+    if not remote:
+        return stop(["The repository has no remote. Ask the user where to push."])
+    if branch and (
+        newer := _git(root, "log", "--format=%h %s", f"HEAD..{remote}/{branch}")
+    ):
+        return merge(task, f"{remote}/{branch}", newer.split("\n"), first)
+    do = first
+    if checked.get("missing_checks"):
+        do.append(
+            f"The project lacks: {', '.join(checked['missing_checks'])}. Unless the "
+            "user was asked in this conversation, nobody can answer or the repository "
+            "belongs to others, ask before the push: add them first and push them too, push without them this time, or "
+            "never ask again in this repository (ENGINEERING.md, Basic checks)."
+        )
+    do.append("Run the checks that the project requires after a commit or for a push.")
+    if checked.get("before_push"):
+        scan = checked["before_push"].replace("<remote>", remote)
+        do.append(
+            f"Look for secrets: `{scan}`. Exit 1: do not push; tell the user the kind, "
+            "the file and the commit, never the value. Exit 2: it could not run; go on "
+            "and say so in the final answer."
+        )
+    new = "" if _git(root, "config", "--get", f"branch.{branch}.merge") else "-u "
+    push = f"{new}{remote} {branch}" if branch else f"{remote} HEAD:<branch>"
+    do.append(f"`git push {push}`")
+    step = Step("push", "push the commit", do)
+    step.notes.append(
+        "The push succeeded and this step comes back? Then it is done. It was rejected "
+        "because the remote has newer commits? `git fetch` and take the next step "
+        "again; never force it."
+    )
+    outgoing = _git(root, "log", "--format=%h %s", f"{remote}/{branch}..HEAD")
+    others = [
+        c for c in outgoing.split("\n") if c and not commit.startswith(c.split()[0])
+    ]
+    if others:
+        step.notes.append(
+            f"These commits go with it: {'; '.join(others[:SHOWN_FILES])}. Name them in "
+            "the final answer; ask first if they are clearly not meant for a push."
+        )
+    return step
+
+
+def _state_file(task: Task) -> Path | None:
+    if task.name is None or not task.repo.is_git:
+        return None
+    return GUARD["_git_path"](task.root, f"{STATE_DIR}/{task.name}")
+
+
+def load_state(task: Task) -> dict[str, Any]:
+    path = _state_file(task)
+    with suppress(OSError, ValueError):
+        state = json.loads(path.read_text(encoding="utf-8")) if path else {}
+        if isinstance(state, dict) and state.get("until") in ENDINGS:
+            return state
+    return {}
+
+
+def remember(task: Task, state: dict[str, Any], step: Step) -> None:
+    """Keep the ending, and say so when the same step keeps coming back."""
+    said = [step.id, step.title, *step.do]
+    times = state.get("times", 0) + 1 if state.get("step") == said else 1
+    if times >= REPEATED and step.id not in ("done", "review"):
+        step.notes.append(
+            f"This same step came {times} times. Do not just repeat it: find out why "
+            "it does not count. If only the user can solve it, set its criterion to "
+            "`blocked` or report it in the final answer."
+        )
+    path = _state_file(task)
+    if path is None:
+        return
+    with suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = {"until": task.until, "step": said, "times": times}
+        for key in ("repeated", "learned"):
+            new[key] = state.get(key, 0)
+        path.write_text(json.dumps(new) + "\n", encoding="utf-8")
+
+
+def _contract_changes(repo: Any) -> list[str]:
+    """Contracts that are new or changed since HEAD; outside Git, all of them."""
+    names = CONTRACT["worktree_names"](repo)
+    if not repo.is_git:
+        return names
+    born = CONTRACT["_rev_exists"](repo, "HEAD")
+    committed = CONTRACT["_tree_blobs"](repo, "HEAD") if born else {}
+    return [
+        name
+        for name in names
+        if CONTRACT["_worktree_blob"](repo, CONTRACT["_rel"](name))
+        != committed.get(CONTRACT["_rel"](name))
+    ]
+
+
+def _just_committed(repo: Any, names: list[str]) -> list[str]:
+    """Contracts in the last commit whose task has not come to its end."""
+    if not repo.is_git:
+        return []
+    paths = _git(repo.root, "show", "--format=", "--name-only", "-z", "HEAD")
+    files = {path.strip("\n") for path in paths.split("\0")}
+    return [
+        name
+        for name in names
+        if CONTRACT["_rel"](name) in files
+        and _last_step(repo, name) not in ("", "done")
+    ]
+
+
+def _last_step(repo: Any, name: str) -> str:
+    return load_state(Task(repo, "", name)).get("step", [""])[0]
+
+
+def work_step(task: Task, changed: list[str]) -> Step:
+    root = task.root
+    if task.repo.is_git:
+        unmerged = GUARD["unmerged_paths"](root)
+        if unmerged:
+            return stop([f"Resolve the merge conflicts in {_files(unmerged)}."])
+    if task.name:
+        still_open = [
+            c
+            for c in task.report["criteria"]
+            if c["id"] in task.report["open"] and c["status"] != "blocked"
+        ]
+        if task.repo.is_git and task.name not in changed and not still_open:
+            commit = _git(root, "log", "-1", "--format=%H", "--", task.path)
+            if task.until == "finish":
+                step = final(f"this contract is in commit {commit[:12]}", {}, task)
+                step.notes.append("Further work needs its own contract.")
+                return step
+            return committed_step(task, commit)
+        step = contract_step(task) or (learn(task) if task.repo.is_git else None)
+        if step:
+            return step
+        if not task.repo.is_git:
+            last = review(task, "", {}, "the changed files as they are")
+            last.do[-1] = "Fix what blocks and have only the fixes looked at again."
+            last.do += final("", {}, task).do
+            last.notes = [
+                "Without Git no script can check the review. Started already? Wait for "
+                "it. Reviewed and nothing blocks? Then this counts as DONE: do only the "
+                "points after the review."
+            ]
+            return last
+    elif task.until != "finish":
+        record, head = _record(root), GUARD["head_commit"](root)
+        clean = not GUARD["staged_changes"](root, head)
+        tree = _git(root, "rev-parse", "HEAD^{tree}")
+        if clean and record and "parent" in record and record["index_tree"] == tree:
+            return committed_step(task, head)
+    return finish_step(task) if task.until == "finish" else commit_step(task)
+
+
+def next_step(
+    where: Path, ref: str | None, until: str | None, no_contract: bool
+) -> tuple[Task, Step]:
+    repo = CONTRACT["find_repo"](where)
+    task = Task(repo, until or "finish")
+    if no_contract:
+        if not repo.is_git:
+            return task, final("without Git there is nothing to check here", {}, task)
+        return task, work_step(task, [])
+    changed = _contract_changes(repo)
+    names = CONTRACT["worktree_names"](repo)
+    if ref is None:
+        ended = [n for n in changed if _last_step(repo, n) == "done"]
+        found = [n for n in changed if n not in ended] or _just_committed(repo, names)
+        if len(found) > 1:
+            return task, choose(found, "New or changed")
+        if not found:
+            step = start(repo.root, task.until)
+            if ended:
+                step.notes[0] = (
+                    f"Finished before and not committed: {_slugs(ended)}. Is your task "
+                    f"one of them? Then: `{NEXT_CMD} --contract <slug>"
+                    f"{_ending(task.until)}`"
+                )
+            return task, step
+        task.name = found[0]
+    elif any(Path(ref).stem in (CONTRACT["_slug_of"](n), Path(n).stem) for n in names):
+        task.name = CONTRACT["resolve_name"](names, ref)
+    else:
+        slug = ref if CONTRACT["SLUG_RE"].fullmatch(ref) else "<slug>"
+        return task, start(repo.root, task.until, slug)
+    task.state = load_state(task)
+    kept = task.state.get("until", "finish")
+    if ref is None and until not in (None, kept):  # perhaps meant for another task
+        return Task(repo, until or kept), choose([task.name], "Unfinished")
+    task.until = until or kept
+    task.report = CONTRACT["cmd_report"](repo, task.name, False).data
+    step = work_step(task, changed)
+    if ref is None:
+        after = work_step(task, changed) if step.id == "learn" else step
+        if after.id == "done":  # perhaps of an earlier task
+            return Task(repo, until or "finish"), choose([task.name], "Finished")
+        step.notes.append(
+            f"This is contract {task.slug}: {task.report['title']}. Another task? Use "
+            "--contract with its slug or, for a new task, with a new one."
+        )
+    remember(task, task.state, step)
+    return task, step
+
+
+def _slugs(names: list[str]) -> str:
+    return ", ".join(CONTRACT["_slug_of"](name) for name in names)
+
+
+def choose(names: list[str], what: str) -> Step:
+    return Step(
+        "choose",
+        "name the contract of this task",
+        [
+            f"{what} contracts: {_slugs(names)}. Does one of them belong to your task? "
+            "Use its slug below.",
+            "A new task? Use a new slug.",
+        ],
+    )
+
+
+def _again(task: Task, step: Step) -> str | None:
+    """The command that gives the step after this one."""
+    if step.id in ("arrive", "ready"):
+        return f"{NEXT_CMD} --arrive asked" if step.id == "arrive" else None
+    if step.id == "done" or not task.repo.is_git and step.id == "review":
+        return None
+    if task.name:
+        return f"{NEXT_CMD} --contract {task.slug}"
+    if task.merge_slug:
+        return f"{NEXT_CMD} --contract {task.merge_slug} --until {task.until}"
+    if step.id == "choose":  # the default would replace the one it remembers
+        return f"{NEXT_CMD} --contract <slug>{_ending(task.until)}"
+    if step.id == "start":
+        return f"{NEXT_CMD} --contract <slug> --until {task.until}"
+    return f"{NEXT_CMD} --no-contract --until {task.until}"
+
+
+def _with_options(text: str) -> str:
+    """The same commands, without a look at the documentation sources if so asked."""
+    if OPTIONS["docs"]:
+        return text
+    return re.sub(
+        rf"{re.escape(SKILLS)}/agentic-code-qa/(?:next_step|repo_scan)\.py"
+        r"|contract\.py new\b",
+        lambda command: f"{command[0]} --no-docs-sources",
+        text,
+    )
+
+
+def render(task: Task, step: Step) -> str:
+    kind = {"done": "DONE", "ready": "READY"}.get(step.id, "NEXT STEP")
+    lines = [f"{kind}: {step.title}"]
+    lines += [f"  {number}. {text}" for number, text in enumerate(step.do, 1)]
+    lines += [f"Note: {note}" for note in step.notes]
+    if step.id not in ("done", "arrive", "ready") and task.repo.is_git:
+        ending = f"The task ends with: {ENDINGS[task.until]}."
+        if task.until == "finish":
+            ending += (
+                " Add --until commit or --until push only if the user asked for it."
+            )
+        lines.append(ending)
+    again = _again(task, step)
+    if again:
+        when = "After the answer, whatever it was," if step.id == "arrive" else "Then"
+        lines.append(f"{when} run: {again}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Say what the next step of the current task is."
+    )
+    parser.add_argument("--repo", help="Directory of the project (default: current)")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--contract", metavar="SLUG", help="The contract of the task")
+    which.add_argument(
+        "--no-contract", action="store_true", help="Only documentation is changed"
+    )
+    which.add_argument(
+        "--arrive",
+        nargs="?",
+        const="look",
+        choices=["look", "asked"],
+        help="Say what this computer lacks for the project and the user was not asked "
+        "about; `asked` remembers in this clone that the user was asked",
+    )
+    parser.add_argument(
+        "--no-docs-sources",
+        action="store_true",
+        help="Do not read the documentation source configuration",
+    )
+    parser.add_argument(
+        "--until",
+        choices=list(ENDINGS),
+        help="How the task ends; commit and push only when the user asked for it. It "
+        "is remembered for the contract (default: finish, the files stay uncommitted)",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON")
+    args = parser.parse_args(argv)
+    OPTIONS["docs"] = not args.no_docs_sources
+    where = Path(args.repo or Path.cwd())
+    try:
+        if args.arrive:
+            task = Task(CONTRACT["find_repo"](where), "finish")
+            step = arrive(task.root, args.arrive == "asked")
+        else:
+            task, step = next_step(where, args.contract, args.until, args.no_contract)
+    except Problem as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        print(f"next_step.py: error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        data = {
+            "ok": True,
+            "step": step.id,
+            "title": step.title,
+            "do": step.do,
+            "notes": step.notes,
+            "then": _again(task, step),
+            "until": task.until,
+            "contract": task.path if task.name else None,
+        }
+        print(_with_options(json.dumps(data, indent=2, ensure_ascii=False)))
+    else:
+        print(_with_options(render(task, step)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

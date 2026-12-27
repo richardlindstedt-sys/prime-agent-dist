@@ -1,0 +1,193 @@
+# Portable Prime Agent setup
+
+This setup turns a plain [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+0.10.10 into a coding harness that plans, builds, tests and reviews a task by itself.
+It installs rules, skills, scripts, roles for subagents and settings below
+`~/.prime/agent`. It is not made by or connected with the makers of Prime Agent.
+
+## What you get
+
+- The agent asks its questions once at the start and works until the task is done. It
+  writes down the parts of your request, proves each one with a check and has the
+  result reviewed before it calls it finished.
+- **Documentation:** name a website, Git repository, folder or PDF file, and the agent
+  searches and follows it.
+- **Script library:** steps that come back become tested scripts for all your
+  projects. `/scripts` shows them.
+- **Projects that travel:** a project's `ENVIRONMENT.md` names the tools, MCP servers
+  and lessons that belong to it. In a new clone, the agent compares that with the
+  computer and asks once what it may set up.
+- **Existing projects:** `/takeover` reworks the agent rules, environment file, checks
+  and hooks of a project into what this setup expects, after you saw the plan.
+
+## Install or update
+
+You need Linux x86_64 or aarch64 with glibc 2.35 or later, Bash, CPython 3.11 or
+later, and a normal user account. Use a normal terminal, not a Prime Agent
+session. On WSL, work on the Linux filesystem. aarch64 and WSL have not been
+tested.
+
+```sh
+tar -xzf prime-agent-setup.tar.gz
+cd prime-agent-setup
+./setup.sh
+```
+
+Setup shows one line per step and prints the output of a step that fails.
+`NO_COLOR` turns colors off. It continues without asking, except for:
+
+- your `sudo` password, when it installs a system package or sets up Docker access;
+- whether to stop Prime Agent, if it is running;
+- whether the agent may use Docker, if Docker was already installed and your
+  account has no access to it.
+
+1. **System packages.** Installs GitHub CLI, `pdftotext` (for documentation in PDF
+   files) and Docker if they are missing, with `apt-get` or `pacman`, then adds you
+   to the `docker` group and starts Docker.
+   If Docker was already installed, it does the latter two only when you agree.
+   **Members of the `docker` group can control the computer as root, and so can
+   every program they run, including the agent.** Without `sudo`, or with another
+   package manager, setup prints a warning and continues.
+2. **Prime Agent 0.10.10 and uv 0.14.0.** Downloads the pinned official archives
+   if they are missing. It keeps a supported existing installation and never
+   replaces an unknown one.
+3. **Running sessions.** After you confirm, stops every Prime Agent session of
+   your user with `prime-agent shutdown --force`. Active work is interrupted and
+   not resumed; transcripts stay.
+4. **The harness.** Writes the packaged files, [settings](docs/SETTINGS.md) and
+   harness entries below `~/.prime/agent`, and removes what older versions of
+   this setup left there. A leftover that you changed is kept and named.
+5. **Serena 2.1.0**, for code navigation. Downloads it and its packages from PyPI
+   (about 90 MB, each checked against a hash in this archive) into
+   `~/.local/share/prime-agent-serena`, and Python 3.13 with uv if you have neither
+   3.12 nor 3.13. Serena is separate software under GPL-3.0-or-later. A failure is
+   only a warning, because everything else works without it. Language servers that
+   Serena downloads later go into the same folder. A Serena that you installed
+   yourself and `~/.serena` stay untouched.
+6. **Old histories.** Deletes saved sessions whose project folder was deleted, as
+   described below.
+
+At the end, setup tells you if you have to log out and in again, for example to
+use Docker, or to add `~/.local/bin` to PATH. It does not edit shell startup
+files. The first session after setup may download Python packages.
+
+To update, unpack the new version and run its `./setup.sh`.
+
+## What to know first
+
+- **There is no backup and no undo.** Setup replaces packaged files, the listed
+  settings and harness entries with the same kind and ID. Other files, settings
+  and entries, and your login, stay. Copy `~/.prime/agent` first if you changed
+  packaged files that you want to keep.
+- **An interrupted run can leave part of the changes.** Fix the cause and run
+  setup again. Lock files or temporary files that block it need a look before you
+  delete them; a temporary settings file can contain private values.
+- **Stop other programs that write to `~/.prime`**, such as custom daemons,
+  schedulers and persistent shells. Setup finds and stops only Prime Agent's own
+  sessions, and can miss some that use another `TMPDIR`.
+- **Setup is not a sandbox.** It trusts this archive, PATH, Python and an existing
+  Prime Agent. It refuses unsafe permissions, some symbolic links, and a home
+  directory that is inside a Git worktree or has a colon or newline in its path.
+- **Only the standard locations are supported.** Setup stops if
+  `RLM_GLOBAL_HARNESS_STATE_DIR` or `PI_PACKAGE_DIR` is set, or if
+  `RLM_HARNESS_STATE_DIR`, `RLM_SESSION_DIR`, `PRIME_AGENT_CODING_AGENT_DIR` or
+  `PRIME_AGENT_DAEMON_SOCKET` points somewhere else.
+- **Known upstream issue.** Prime Agent 0.10.10 permits `opentelemetry-api`
+  1.45.1, which is affected by
+  [GHSA-mf5v-w3w3-f6cg](https://github.com/advisories/GHSA-mf5v-w3w3-f6cg); 1.45.2
+  fixes it. Setup does not control or check which version is installed.
+
+- **Known issue in Serena's packages.** `pillow` 13.0.0 is affected by
+  [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+  (moderate), which has no fix yet. Only Serena's dashboard uses it, and that is
+  switched off.
+- **To remove Serena,** delete `~/.local/share/prime-agent-serena` and the entry
+  `mcpServers.serena` in `~/.prime/agent/settings.json`. The next setup run
+  installs both again.
+
+## Preview
+
+To see every change without making one, stop Prime Agent, then run this. It needs
+Prime Agent 0.10.10 on PATH and an existing `~/.prime`:
+
+```sh
+python3 -I -B installer.py preview --home "$HOME"
+```
+
+## Cleaning old histories
+
+A saved session is deleted together with its subagent transcripts, artifacts and
+caches when its project folder is gone. There is no backup, and the output names
+each folder. A renamed or moved project, or one whose parent folder was renamed,
+counts as gone too. To keep its histories, make a link at the old path before you
+run setup, for example `ln -s ~/Code/app ~/Projects/app`.
+
+The cleaner keeps a session when:
+
+- its folder, or a link in its place, still exists;
+- a Git repository around the folder still exists, because the folder may only be
+  missing on the current branch;
+- its file was copied or restored after the session, for example from another
+  computer or a backup, where the projects may not be back yet;
+- its folder may be on a drive or share that is not connected. That is assumed
+  for everything below `/mnt`, `/media`, `/run`, `/net` and `/misc`, except on a
+  mounted drive from `/etc/fstab` (without `noauto` or `user`) or the Windows
+  drive `/mnt/c` in WSL. It is also assumed
+  for a missing top-level folder, for a mount from `/etc/fstab` that is missing
+  now, and when nothing around the folder has changed since the session;
+- it holds improvements that were saved only in that session, or unfinished work,
+  or is in use;
+- it holds data that the cleaner does not recognize.
+
+Keep drives with projects mounted while setup runs: a mount point elsewhere that
+disappears together with its drive looks like a deleted folder.
+
+The cleaner also deletes these leftovers, by the same rules for deleted projects:
+
+- copies of documentation sources in `~/.cache/prime-agent-docs`, once every project
+  that used them was deleted. Copies of sources in `~/.prime/agent/docs-source.json`,
+  your list for all projects, stay, also when nothing used them yet. The cleaner never
+  changes a list of sources;
+- scripts that you removed from the script library (`/scripts` in the chat)
+  more than 30 days ago. Scripts in the library stay;
+- what Serena stored for deleted projects, unless it holds notes;
+- folders of nested subagents, which stay behind when you delete a session in Prime
+  Agent;
+- temporary folders of this setup's programs that were killed more than a day ago;
+- checking tools in `~/.prime/agent/qa-tools` that `scripts/bootstrap` or
+  `scripts/bootstrap-security` installed, a week after a newer version.
+
+Setup runs the cleaner each time and reports what it removed. You can also run it
+yourself:
+
+```sh
+~/.local/bin/prime-agent-clean          # show what would be deleted, and why not
+~/.local/bin/prime-agent-clean --yes    # delete
+```
+
+Leaving Prime Agent does not stop it: sessions stay open in the background, and a
+restart does not close them properly. If that keeps old histories from being
+deleted and all open sessions are idle, `--yes` names the sessions and what it
+would delete, and asks before it closes Prime Agent. Values and processes in the
+open Python sessions are then lost. If a session is still working, is open in a
+terminal, was interrupted or has moved to another folder, `--yes` deletes nothing
+and says what to do. The same happens without a terminal, where it cannot ask, and
+while another Prime Agent runs, for example with a different `TMPDIR`.
+When Prime Agent is stopped, `--yes` deletes without a question.
+
+On WSL and in containers the cleaner cannot see every process. There, sessions
+that a crash left open stay until the computer or WSL (`wsl --shutdown`) restarts.
+
+When several computers share your home folder over a network, sessions that are open
+or were left open by a crash stay, and so do those of projects outside that share.
+The cleaner cannot see that a container uses the same `~/.prime` from a local drive:
+its project folders look deleted here, unless you mount them at the same path. Do not
+share `~/.prime` with such a container, or run setup with those paths present.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free for personal use and other
+noncommercial purposes. Commercial use needs a separate license; ask in the
+[issues](https://github.com/richardlindstedt-sys/prime-agent-dist/issues).
+[THIRD-PARTY.md](THIRD-PARTY.md) names the software that setup downloads, which has
+its own licenses.

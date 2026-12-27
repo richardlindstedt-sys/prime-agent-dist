@@ -1,0 +1,2474 @@
+#!/usr/bin/env python3
+"""Tests for contract.py."""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+SKILL_DIR = Path(__file__).resolve().parent
+if str(SKILL_DIR) not in sys.path:
+    sys.path.insert(0, str(SKILL_DIR))
+
+import contract  # noqa: E402
+
+SCRIPT = SKILL_DIR / "contract.py"
+FIXED_NOW = datetime.fromisoformat("2026-12-25T10:00:00+00:00")
+GIT_REDIRECTS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
+)
+
+
+def git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REDIRECTS}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_AUTHOR_DATE="2026-12-25T10:00:00+00:00",
+        GIT_COMMITTER_DATE="2026-12-25T10:00:00+00:00",
+    )
+    return env
+
+
+def git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+    return proc.stdout
+
+
+def init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "user.name", "Test User")
+    git(path, "config", "user.email", "test@example.invalid")
+    git(path, "config", "commit.gpgsign", "false")
+    return path
+
+
+def commit_all(path: Path, message: str = "commit") -> None:
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", message)
+
+
+PLAN = {
+    "title": "Export",
+    "request": ["export as CSV", "keep the old format"],
+    "criteria": [
+        {"for": "r1", "text": "CSV has a header", "check": "python3 -m unittest"},
+        {"for": "r2", "text": "JSON is unchanged", "check": "compare with a sample"},
+    ],
+}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, git_env(), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        os.environ["HOME"] = str(self.home)
+
+    def write(self, path: str, text: str, executable: bool = False) -> Path:
+        full = self.repo / path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(text, encoding="utf-8")
+        if executable:
+            full.chmod(0o755)
+        return full
+
+    def plan(self, command: str, slug: str, data: object, *extra: str):
+        """`new` or `add` with a plan on standard input; returns like cli()."""
+        text = data if isinstance(data, str) else json.dumps(data)
+        with mock.patch.object(sys, "stdin", io.StringIO(text)):
+            return self.cli(
+                "--repo", str(self.repo), command, slug, "--from", "-", *extra
+            )
+
+    def here(self, *args: str, now: datetime | None = None) -> tuple[int, str, str]:
+        return self.cli("--repo", str(self.repo), *args, now=now)
+
+    def set(self, slug: str, criterion: str, status: str, evidence: str = "ok") -> None:
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "set",
+            slug,
+            criterion,
+            status,
+            "--evidence",
+            evidence,
+        )
+
+    def report(self, slug: str = "demo", *extra: str) -> dict:
+        return json.loads(self.here("report", slug, "--json", *extra)[1])
+
+    def cli(self, *args: str, now: datetime | None = None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(contract, "_now", return_value=now or FIXED_NOW):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = contract.main(list(args))
+        text, _, self.pointer = out.getvalue().partition("For the next step, run: ")
+        return code, text, err.getvalue()
+
+    def ok(self, *args: str, now: datetime | None = None) -> str:
+        code, out, err = self.cli(*args, now=now)
+        self.assertEqual(code, 0, out + err)
+        return out
+
+    def new(self, slug: str = "demo", *criteria: str, now=None, repo=None) -> Path:
+        args = ["--repo", str(repo or self.repo), "new", slug, "--title", "Demo"]
+        for text in criteria or ("behavior works", "tests pass"):
+            args += ["--criterion", text]
+        data = json.loads(self.ok("--json", *args, now=now))
+        return (repo or self.repo) / data["path"]
+
+    def read(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+class DocsSourceTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+
+    def configure(self, base: Path, *sources: dict) -> None:
+        path = base / ".prime" / "agent" / "docs-source.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"sources": list(sources)}), encoding="utf-8")
+
+    def test_new_adds_a_criterion_for_each_source_and_done_depends_on_it(self):
+        guide = {"type": "path", "location": str(self.tmp / "guide"), "name": "Guide"}
+        self.configure(
+            self.home, guide, {"type": "url", "location": "https://docs.internal"}
+        )
+        (self.tmp / "guide").mkdir()
+        path = self.new("demo", "works")
+        texts = [c["text"] for c in self.read(path)["criteria"]]
+        self.assertEqual(texts[0], "works")
+        self.assertIn('"Guide"', texts[1])
+        self.assertIn('"url source 2"', texts[2])
+        # The contract is committed, so it does not show where a source is.
+        self.assertNotIn(str(self.tmp), path.read_text())
+        self.assertNotIn("docs.internal", path.read_text())
+        repo = ("--repo", str(self.repo))
+        self.ok(*repo, "set", "demo", "c1", "passed", "--evidence", "tested")
+        self.assertEqual(self.cli(*repo, "report", "demo")[0], 1)
+        self.ok(
+            *repo, "set", "demo", "c2", "passed", "--evidence", "cli.md, 2026-12-25"
+        )
+        self.ok(
+            *repo, "set", "demo", "c3", "n/a", "--evidence", "covers other products"
+        )
+        self.ok(*repo, "report", "demo")
+
+    def test_repository_config_applies_from_a_subfolder(self):
+        self.configure(self.home, {"type": "url", "location": "https://global"})
+        self.configure(self.repo, {"type": "path", "location": "docs", "name": "Own"})
+        (self.repo / "src").mkdir()
+        args = ("new", "demo", "--title", "T", "--criterion", "x")
+        out = self.ok("--repo", str(self.repo / "src"), *args)
+        self.assertIn('"Own"', out)
+        self.assertIn('"url source 2"', out)
+
+    def test_problems_warn_and_a_private_name_is_not_written(self):
+        self.configure(
+            self.repo,
+            {"type": "path", "location": "gone", "name": "/home/someone/notes"},
+        )
+        args = ("--repo", str(self.repo), "new")
+        rest = ("--title", "T", "--criterion", "x")
+        code, out, err = self.cli(*args, "demo", *rest)
+        self.assertEqual(code, 0)
+        self.assertIn('"path source 1"', out)
+        self.assertIn("folder or file not found", err)
+        self.configure(self.repo, {"type": "wiki"})
+        code, out, err = self.cli(*args, "other", *rest)
+        self.assertEqual(code, 0)
+        self.assertIn("invalid config in", err)
+        self.assertIn(f"c2: {contract.DOCS_CONFIG_CRITERION}", out)
+        self.assertNotIn("follows documentation source", out)
+        code, out, err = self.cli(*args, "third", *rest, "--no-docs-sources")
+        self.assertEqual(code, 0)
+        self.assertNotIn("documentation source", out + err)
+
+    def test_invalid_configuration_can_be_closed_with_a_reason(self):
+        self.configure(self.repo, {"type": "wiki"})
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        self.assertEqual(self.report()["open"], ["c2"])
+        self.set("demo", "c2", "n/a", "the user has no documentation source")
+        self.assertTrue(self.report()["ok"])
+
+    def test_plan_marks_documentation_criteria(self):
+        self.configure(self.repo, {"type": "path", "location": ".", "name": "Own"})
+        code, _, err = self.plan("new", "demo", PLAN)
+        self.assertEqual(code, 0, err)
+        criteria = self.report()["criteria"]
+        self.assertEqual(criteria[2]["for"], "docs")
+        self.assertIn('"Own"', criteria[2]["text"])
+
+    def test_hint_of_a_source_is_a_warning(self):
+        script = self.tmp / "docs_sources.py"
+        source = {"type": "path", "label": "Guide", "hint": "contains PDF files"}
+        found = {"sources": [source], "errors": []}
+        script.write_text(
+            f"def resolve_sources(start):\n    return {found!r}\n", encoding="utf-8"
+        )
+        with mock.patch.object(contract, "DOCS_SCRIPT", script):
+            code, out, err = self.here(
+                "new", "demo", "--title", "T", "--criterion", "works"
+            )
+        self.assertEqual(code, 0)
+        self.assertIn('documentation source "Guide": contains PDF files', err)
+        self.assertIn('follows documentation source "Guide"', out)
+
+
+class ValidationTests(unittest.TestCase):
+    def valid(self) -> dict:
+        return {
+            "version": 1,
+            "title": "T",
+            "created": "2026-12-25T10:00:00+00:00",
+            "criteria": [
+                {"id": "c1", "text": "x", "status": "passed", "evidence": "ok"}
+            ],
+        }
+
+    def test_valid_contract_and_optional_issue(self):
+        data = self.valid()
+        self.assertEqual(contract.parse_contract(data), data)
+        data["issue"] = "owner/repo#12"
+        self.assertEqual(contract.parse_contract(data), data)
+
+    def test_invalid_contracts_raise(self):
+        def with_(**changes):
+            data = self.valid()
+            data.update(changes)
+            return data
+
+        def crit(**changes):
+            item = {"id": "c1", "text": "x", "status": "pending", "evidence": ""}
+            item.update(changes)
+            return with_(criteria=[item])
+
+        cases = {
+            "not-object": [],
+            "unknown-key": with_(extra=1),
+            "missing-title": {k: v for k, v in self.valid().items() if k != "title"},
+            "bad-version": with_(version=3),
+            "plan-key-in-version-1": with_(request=["a"]),
+            "criterion-plan-key-in-version-1": crit(check="x"),
+            "empty-title": with_(title=" "),
+            "bad-created": with_(created="yesterday"),
+            "non-string-created": with_(created=5),
+            "bad-issue": with_(issue="not an issue"),
+            "criteria-not-list": with_(criteria={}),
+            "criterion-extra-key": crit(extra=1),
+            "criterion-non-string": crit(text=1),
+            "bad-id": crit(id="x1"),
+            "empty-text": crit(text=" "),
+            "bad-status": crit(status="done"),
+            "passed-without-evidence": crit(status="passed", evidence=" "),
+            "duplicate-id": with_(
+                criteria=[
+                    {"id": "c1", "text": "a", "status": "pending", "evidence": ""},
+                    {"id": "c1", "text": "b", "status": "pending", "evidence": ""},
+                ]
+            ),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(contract.ContractError):
+                    contract.parse_contract(data)
+
+    def test_slugs(self):
+        for slug in ("a", "fix-login", "v2-api"):
+            self.assertEqual(contract.validate_slug(slug), slug)
+        for slug in ("", "Fix", "a_b", "-a", "a-", "a--b", "a/b", "x" * 65):
+            with self.subTest(slug=slug), self.assertRaises(contract.ContractError):
+                contract.validate_slug(slug)
+
+    def test_issues(self):
+        for issue in (
+            "owner/repo#1",
+            "my.org/my-repo#42",
+            "https://github.com/o/r/issues/3",
+            "https://gitlab.example.com/g/p/-/issues/9",
+        ):
+            self.assertEqual(contract.validate_issue(issue), issue)
+        for issue in (
+            "owner/repo#0",
+            "repo#1",
+            "http://github.com/o/r/issues/3",
+            "https://{}@github.com/o/r/issues/3".format("user:" + "pw"),
+            "https://token@github.com/o/r",
+            "https://",
+            "ftp://x/y",
+        ):
+            with self.subTest(issue=issue), self.assertRaises(contract.ContractError):
+                contract.validate_issue(issue)
+
+    def test_text_rules(self):
+        self.assertEqual(contract.validate_text("  ok  ", "evidence"), "ok")
+        self.assertEqual(len(contract.validate_text("x" * 300, "e")), 300)
+        with mock.patch.dict(os.environ, {"HOME": "/home/someone"}):
+            for value in (
+                "",
+                "x" * 301,
+                "two\nlines",
+                "tab\there",
+                "see /home/someone/x",
+            ):
+                with (
+                    self.subTest(value=value),
+                    self.assertRaises(contract.ContractError),
+                ):
+                    contract.validate_text(value, "evidence")
+
+    def test_private_paths_and_secrets_are_refused(self):
+        secrets = (
+            "ghp_" + "a1" * 18,
+            "sk-" + "a1" * 12,
+            "AKIA" + "A1" * 8,
+            "-----BEGIN " + "PRIVATE KEY-----",
+            "https://user:pass" + "word@host.invalid/x",
+            "api_key=" + "abc123" * 3,
+            f'-d \'{{"password": "{"abc123" * 3}"}}\'',
+            f'-d "{{\\"password\\": \\"{"abc123" * 3}\\"}}"',
+            f"API_TOKEN='{'abc123' * 3}'",
+            "AWS_SECRET_ACCESS_KEY=" + "abcdefABCDEF/" * 3 + "123",
+            "SECRET_KEY=" + "abc123" * 3,
+            "Authorization: Bearer " + "abc123" * 3,
+            "authorization: token " + "abc123" * 3,
+            "Authorization: Basic " + "YWRtaW46" * 2 + "eA==",
+            "curl -su admin:" + "abc123" * 3,
+            "curl --user=admin:" + "abc123" * 3,
+        )
+        paths = (
+            "log in /home/other/x",
+            "/Users/other/a.txt",
+            r"C:\Users\other\a",
+            "cc -I/home/other/include",
+        )
+        for value in (*secrets, *paths, "wrote /root/out.txt"):
+            with self.subTest(value=value), self.assertRaises(contract.ContractError):
+                contract.validate_text(f"passed: {value}", "evidence")
+        for value in (
+            "invalid token: rejected with 401",
+            "src/home/page/index.ts renders",
+            "GET /home/dashboard returns 200",
+            "secret: tests/test_secret_scan_2024.py passes",
+            "task-list-with-a-long-hyphenated-name works",
+            "Authorization: Bearer invalidToken returns 401",
+            "docker run -u 1000:1000 passes",
+            "git push -u origin main:release-2024-12",
+            "SECRET_KEY=test make check",
+            "tests/test_a.py::TestToken::test_refresh_2fa_login",
+            "secret: tests/unit/test_scan_of_everything_2024.py passes",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(contract.validate_text(value, "evidence"), value)
+
+    def test_web_routes_are_not_private_paths(self):
+        for value in (
+            "GET /users/42/orders",
+            "/users/me/orders returns 200",
+            "/Users/{id}/avatar",
+            "/Users/42/avatar",
+            "/users/:id/sessions",
+            "`POST /home/feed/` returns 201",
+            "https://example.com/home/feed/",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(contract.validate_text(value, "text"), value)
+        with mock.patch.dict(os.environ, {"HOME": "/srv/people/anna"}):
+            for value in (
+                "/home/anna/x.txt",
+                "/Users/anna/app",
+                "/root/x",
+                r"C:\Users\anna",
+                "GET /home/feed/ and /home/anna/x.txt",
+                "file:///home/anna/x.txt",
+                "GET /srv/people/anna/x",
+            ):
+                with (
+                    self.subTest(value=value),
+                    self.assertRaisesRegex(contract.ContractError, "private home path"),
+                ):
+                    contract.validate_text(value, "text")
+
+    def test_version_2_contracts(self):
+        def with_(**changes):
+            data = self.valid()
+            data.update(version=2, request=["a", "b"], **changes)
+            return data
+
+        def crit(**changes):
+            item = {"id": "c1", "text": "x", "status": "pending", "evidence": ""}
+            return with_(criteria=[{**item, **changes}])
+
+        for data in (
+            with_(),
+            with_(out_of_scope=[], decisions=["d"]),
+            crit(**{"for": "r1, r2,docs"}),
+            crit(check="run it"),
+        ):
+            self.assertEqual(contract.parse_contract(data), data)
+        cases = {
+            "unknown-key": with_(notes=[]),
+            "list-not-list": with_(decisions="d"),
+            "list-item-not-string": with_(out_of_scope=[1]),
+            "list-item-empty": with_(decisions=[" "]),
+            "criterion-extra-key": crit(owner="x"),
+            "criterion-non-string": crit(check=1),
+            "empty-check": crit(check=" "),
+            "empty-for": crit(**{"for": ""}),
+            "unknown-part": crit(**{"for": "r3"}),
+            "part-zero": crit(**{"for": "r0"}),
+            "unknown-word": crit(**{"for": "r1, tests"}),
+        }
+        for label, data in cases.items():
+            with (
+                self.subTest(label=label),
+                self.assertRaises(contract.ContractError),
+            ):
+                contract.parse_contract(data)
+
+    def test_resolve_name(self):
+        names = [
+            "2026-12-01-fix-login.json",
+            "2026-12-02-login.json",
+            "2026-12-03-api.json",
+        ]
+        self.assertEqual(contract.resolve_name(names, "login"), names[1])
+        self.assertEqual(contract.resolve_name(names, "fix-login"), names[0])
+        self.assertEqual(contract.resolve_name(names, "api"), names[2])
+        self.assertEqual(contract.resolve_name(names, "12-03-api"), names[2])
+        self.assertEqual(
+            contract.resolve_name(names, f".prime/agent/contracts/{names[0]}"), names[0]
+        )
+        for ref in ("nope", "in", "missing.json"):
+            with self.subTest(ref=ref), self.assertRaises(contract.ContractError):
+                contract.resolve_name(names, ref)
+        with self.assertRaisesRegex(contract.ContractError, "ambiguous"):
+            contract.resolve_name(["2026-12-01-a-x.json", "2026-12-02-b-x.json"], "x")
+
+
+class NewAddSetTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+
+    def test_new_writes_date_prefixed_contract(self):
+        path = self.new("demo", "behavior works", "tests pass")
+        self.assertEqual(
+            path, self.repo / ".prime/agent/contracts/2026-12-25-demo.json"
+        )
+        self.assertEqual(
+            self.read(path),
+            {
+                "version": 1,
+                "title": "Demo",
+                "created": "2026-12-25T10:00:00+00:00",
+                "criteria": [
+                    {
+                        "id": "c1",
+                        "text": "behavior works",
+                        "status": "pending",
+                        "evidence": "",
+                    },
+                    {
+                        "id": "c2",
+                        "text": "tests pass",
+                        "status": "pending",
+                        "evidence": "",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o666 & ~self._umask())
+        self.assertEqual(
+            [p.name for p in path.parent.iterdir()], ["2026-12-25-demo.json"]
+        )
+
+    def _umask(self) -> int:
+        mask = os.umask(0)
+        os.umask(mask)
+        return mask
+
+    def test_new_refuses_existing_slug_and_bad_input(self):
+        self.new("demo")
+        later = FIXED_NOW + timedelta(days=3)
+        code, _, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "demo",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+            now=later,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("exists", err)
+        code, _, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "Bad_Slug",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("invalid slug", err)
+        code, _, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "other",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+            "--issue",
+            "nope",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("invalid issue", err)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            contract.main(["--repo", str(self.repo), "new", "x", "--title", "T"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(len(list((self.repo / contract.CONTRACTS_DIR).iterdir())), 1)
+
+    def test_new_with_issue_and_from_subdirectory(self):
+        sub = self.repo / "src" / "pkg"
+        sub.mkdir(parents=True)
+        out = self.ok(
+            "--repo",
+            str(sub),
+            "new",
+            "linked",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+            "--issue",
+            "o/r#7",
+        )
+        self.assertIn("Created .prime/agent/contracts/2026-12-25-linked.json", out)
+        path = self.repo / ".prime/agent/contracts/2026-12-25-linked.json"
+        self.assertEqual(self.read(path)["issue"], "o/r#7")
+        self.assertFalse((sub / ".prime").exists())
+
+    def test_new_warns_when_ignored(self):
+        (self.repo / ".gitignore").write_text(".prime/\n", encoding="utf-8")
+        code, out, err = self.cli(
+            "--repo", str(self.repo), "new", "demo", "--title", "T", "--criterion", "x"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("is ignored by Git", err)
+        self.assertNotIn("ignored", out)
+
+    def test_new_outside_git_says_so(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        code, _, err = self.cli(
+            "--repo", str(plain), "new", "demo", "--title", "T", "--criterion", "x"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("not a Git repository", err)
+        self.assertTrue(
+            (plain / ".prime/agent/contracts/2026-12-25-demo.json").is_file()
+        )
+
+    def test_add_and_set(self):
+        path = self.new("demo", "a")
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "add",
+            "demo",
+            "--criterion",
+            "b",
+            "--criterion",
+            "c",
+        )
+        self.assertEqual(
+            [c["id"] for c in self.read(path)["criteria"]], ["c1", "c2", "c3"]
+        )
+        code, _, err = self.cli("--repo", str(self.repo), "set", "demo", "c1", "passed")
+        self.assertEqual((code, "requires --evidence" in err), (1, True))
+        code, _, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "set",
+            "demo",
+            "c1",
+            "passed",
+            "--evidence",
+            "x" * 301,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("300 or fewer", err)
+        code, _, err = self.cli(
+            "--repo", str(self.repo), "set", "demo", "c9", "passed", "--evidence", "x"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("no criterion", err)
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "set",
+            "demo",
+            "c1",
+            "passed",
+            "--evidence",
+            " unit tests: 4 passed ",
+        )
+        self.assertEqual(
+            self.read(path)["criteria"][0]["evidence"], "unit tests: 4 passed"
+        )
+        self.ok("--repo", str(self.repo), "set", "demo", "c1", "pending")
+        self.assertEqual(
+            self.read(path)["criteria"][0],
+            {"id": "c1", "text": "a", "status": "pending", "evidence": ""},
+        )
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name])
+
+    def test_add_continues_after_highest_id(self):
+        path = self.new("demo", "a", "b")
+        data = self.read(path)
+        data["criteria"] = data["criteria"][1:]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", "c")
+        self.assertEqual([c["id"] for c in self.read(path)["criteria"]], ["c2", "c3"])
+
+
+class ReportListTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+
+    def test_report_open_then_done(self):
+        self.new("demo", "a | b", "c")
+        code, out, _ = self.cli("--repo", str(self.repo), "report", "demo")
+        self.assertEqual(code, 1)
+        self.assertIn("| c1 | pending | a \\| b |   |", out)
+        self.assertIn("**Open:** c1 (pending), c2 (pending).", out)
+        self.ok(
+            "--repo", str(self.repo), "set", "demo", "c1", "passed", "--evidence", "ok"
+        )
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "set",
+            "demo",
+            "c2",
+            "failed",
+            "--evidence",
+            "1 failure",
+        )
+        code, out, _ = self.cli("--repo", str(self.repo), "report", "demo")
+        self.assertEqual(code, 1)
+        self.assertIn("**Open:** c2 (failed).", out)
+        self.ok(
+            "--repo", str(self.repo), "set", "demo", "c2", "n/a", "--evidence", "no UI"
+        )
+        out = self.ok("--repo", str(self.repo), "report", "demo")
+        self.assertTrue(out.startswith("## Contract: Demo\n"))
+        self.assertIn("File: `.prime/agent/contracts/2026-12-25-demo.json`", out)
+        self.assertIn("**Done:** all 2 criteria are passed or n/a.", out)
+        data = json.loads(self.ok("--repo", str(self.repo), "report", "demo", "--json"))
+        self.assertEqual(
+            (data["ok"], data["open"], data["criteria_total"]), (True, [], 2)
+        )
+
+    def test_report_without_criteria_is_open(self):
+        path = self.new("demo", "a")
+        data = self.read(path)
+        data["criteria"] = []
+        path.write_text(json.dumps(data), encoding="utf-8")
+        code, out, _ = self.cli("--repo", str(self.repo), "report", "demo")
+        self.assertEqual(code, 1)
+        self.assertIn("no criteria", out)
+
+    def test_report_shows_issue(self):
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "new",
+            "demo",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+            "--issue",
+            "https://github.com/o/r/issues/5",
+        )
+        _, out, _ = self.cli("--repo", str(self.repo), "report", "demo")
+        self.assertIn("Issue: https://github.com/o/r/issues/5", out)
+
+    def test_report_staged_reads_index(self):
+        path = self.new("demo", "a")
+        code, _, err = self.cli("--repo", str(self.repo), "report", "demo", "--staged")
+        self.assertEqual(code, 1)
+        self.assertIn("no staged contract", err)
+        git(self.repo, "add", str(path))
+        self.ok(
+            "--repo", str(self.repo), "set", "demo", "c1", "passed", "--evidence", "ok"
+        )
+        self.ok("--repo", str(self.repo), "report", "demo")
+        code, out, err = self.cli(
+            "--repo", str(self.repo), "report", "demo", "--staged"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("| c1 | pending |", out)
+        self.assertIn("differs from the staged copy", err)
+        git(self.repo, "add", str(path))
+        code, out, err = self.cli(
+            "--repo", str(self.repo), "report", "demo", "--staged"
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("(staged)", out)
+
+    def test_report_refuses_private_text_in_a_hand_edited_contract(self):
+        path = self.new("task", "works")
+        repo = ("--repo", str(self.repo))
+        self.ok(*repo, "set", "task", "c1", "passed", "--evidence", "ok")
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace('"ok"', '"see /home/other/x"'), encoding="utf-8")
+        code, out, err = self.cli(*repo, "report", "task")
+        self.assertEqual(code, 1)
+        self.assertIn("c1 evidence contains a private home path", out + err)
+
+    def test_report_staged_does_not_write_the_index(self):
+        path = self.new("demo", "a")
+        self.ok(
+            "--repo", str(self.repo), "set", "demo", "c1", "passed", "--evidence", "ok"
+        )
+        git(self.repo, "add", str(path))
+        os.utime(path, (1577836800, 1577836800))
+        index = self.repo / ".git" / "index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        code, out, err = self.cli(
+            "--repo", str(self.repo), "report", "demo", "--staged", "--json"
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        data = json.loads(out)
+        self.assertEqual(data["warnings"], [])
+        self.assertTrue(data["markdown"].startswith("## Contract: Demo\n"))
+
+    def test_symlinked_contracts_are_not_followed(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        target = outside / "2026-12-25-foreign.json"
+        self.new("local", "a")
+        target.write_text(
+            (self.repo / contract.CONTRACTS_DIR / "2026-12-25-local.json").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        link = self.repo / contract.CONTRACTS_DIR / "2026-12-25-foreign.json"
+        link.symlink_to(target)
+        data = json.loads(self.ok("--repo", str(self.repo), "list", "--json"))
+        self.assertEqual(
+            [row["path"] for row in data["contracts"]],
+            [f"{contract.CONTRACTS_DIR}/2026-12-25-local.json"],
+        )
+        code, _, err = self.cli("--repo", str(self.repo), "report", "foreign")
+        self.assertEqual(code, 1)
+        self.assertIn("no contract matches", err)
+        with self.assertRaisesRegex(contract.ContractError, "symbolic link"):
+            contract.load_contract(link, "link")
+
+        other = init_repo(self.tmp / "other")
+        (other / ".prime" / "agent").mkdir(parents=True)
+        (other / contract.CONTRACTS_DIR).symlink_to(outside, target_is_directory=True)
+        before = sorted(p.name for p in outside.iterdir())
+        for args in (("list",), ("new", "x", "--title", "T", "--criterion", "a")):
+            code, _, err = self.cli("--repo", str(other), *args)
+            self.assertEqual(code, 1)
+            self.assertIn(".prime/agent/contracts is a symbolic link", err)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), before)
+
+    def test_report_staged_outside_git_fails(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        self.new("demo", repo=plain)
+        code, _, err = self.cli("--repo", str(plain), "report", "demo", "--staged")
+        self.assertEqual(code, 1)
+        self.assertIn("needs a Git repository", err)
+
+    def test_list_and_invalid(self):
+        self.ok("--repo", str(self.repo), "list")
+        self.new("one", "a")
+        self.new("two", "a")
+        self.ok(
+            "--repo", str(self.repo), "set", "two", "c1", "passed", "--evidence", "ok"
+        )
+        out = self.ok("--repo", str(self.repo), "list")
+        self.assertIn(
+            "open  0/1  .prime/agent/contracts/2026-12-25-one.json  Demo", out
+        )
+        self.assertIn(
+            "done  1/1  .prime/agent/contracts/2026-12-25-two.json  Demo", out
+        )
+        bad = self.repo / contract.CONTRACTS_DIR / "2026-12-25-bad.json"
+        bad.write_text("{", encoding="utf-8")
+        code, out, _ = self.cli("--repo", str(self.repo), "list", "--json")
+        self.assertEqual(code, 1)
+        data = json.loads(out)
+        self.assertEqual([c["done"] for c in data["contracts"]], [False, True])
+        self.assertEqual(
+            data["invalid"][0]["path"], ".prime/agent/contracts/2026-12-25-bad.json"
+        )
+
+
+class PruneTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        (self.repo / "README").write_text("x\n", encoding="utf-8")
+        commit_all(self.repo, "init")
+
+    def done(self, slug: str, now=None) -> Path:
+        path = self.new(slug, "a", now=now)
+        self.ok(
+            "--repo", str(self.repo), "set", slug, "c1", "passed", "--evidence", "ok"
+        )
+        return path
+
+    def prune(self, *extra: str) -> dict:
+        return json.loads(self.ok("--repo", str(self.repo), "prune", "--json", *extra))
+
+    def add_upstream(self) -> None:
+        remote = self.tmp / "remote.git"
+        git(self.tmp, "init", "-q", "--bare", str(remote))
+        git(self.repo, "remote", "add", "origin", str(remote))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+
+    def test_prune_removes_only_finished_pushed_contracts(self):
+        self.add_upstream()
+        committed = self.done("committed")
+        open_ = self.new("open", "a")
+        modified = self.done("modified")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        uncommitted = self.done("uncommitted")
+        data = json.loads(modified.read_text(encoding="utf-8"))
+        data["title"] = "Changed"
+        modified.write_text(json.dumps(data), encoding="utf-8")
+        dry = self.prune("--dry-run")
+        self.assertEqual(
+            dry["removed"], [".prime/agent/contracts/2026-12-25-committed.json"]
+        )
+        self.assertTrue(committed.exists())
+        # What next_step.py remembers must not reach a new contract of that name.
+        remembered = self.repo / ".git" / contract.NEXT_DIR / committed.name
+        remembered.parent.mkdir()
+        remembered.write_text("{}", encoding="utf-8")
+        result = self.prune()
+        self.assertEqual(result["removed"], dry["removed"])
+        self.assertFalse(committed.exists() or remembered.exists())
+        self.assertTrue(open_.exists() and modified.exists() and uncommitted.exists())
+        reasons = {
+            item["path"].rsplit("/", 1)[1]: item["reason"] for item in result["kept"]
+        }
+        self.assertEqual(
+            reasons,
+            {
+                modified.name: "working-tree file differs from HEAD",
+                uncommitted.name: "not committed in HEAD",
+            },
+        )
+        self.assertEqual(result["open"], 1)
+        status = git(self.repo, "status", "--porcelain", "--", contract.CONTRACTS_DIR)
+        self.assertIn(f" D {contract.CONTRACTS_DIR}/{committed.name}", status)
+
+    def test_prune_keeps_staged_change(self):
+        path = self.done("staged")
+        commit_all(self.repo)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        original = path.read_text(encoding="utf-8")
+        data["title"] = "Changed"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        git(self.repo, "add", str(path))
+        path.write_text(original, encoding="utf-8")
+        result = self.prune()
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["kept"][0]["reason"], "staged copy differs from HEAD")
+
+    def test_prune_lists_possibly_abandoned_open_contracts(self):
+        old = datetime.now().astimezone() - timedelta(days=20)
+        recent = datetime.now().astimezone() - timedelta(days=2)
+        self.new("old", "a", now=old)
+        self.new("recent", "a", now=recent)
+        code, out, _ = self.cli(
+            "--repo", str(self.repo), "prune", now=datetime.now().astimezone()
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("Possibly abandoned", out)
+        self.assertIn("-old.json", out)
+        self.assertNotIn("-recent.json (created", out)
+        self.assertTrue(
+            all(p.exists() for p in (self.repo / contract.CONTRACTS_DIR).iterdir())
+        )
+
+    def test_prune_requires_upstream_copy(self):
+        self.add_upstream()
+        path = self.done("pushed")
+        commit_all(self.repo)
+        result = self.prune("--dry-run")
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(
+            result["kept"][0]["reason"],
+            "not in refs/remotes/origin/main with the same content",
+        )
+        git(self.repo, "push", "-q", "origin", "main")
+        result = self.prune()
+        self.assertEqual(result["removed"], [f"{contract.CONTRACTS_DIR}/{path.name}"])
+
+    def test_prune_keeps_when_configured_upstream_is_missing(self):
+        path = self.done("gone")
+        commit_all(self.repo)
+        git(self.repo, "config", "branch.main.remote", "origin")
+        git(self.repo, "config", "branch.main.merge", "refs/heads/main")
+        git(self.repo, "config", "remote.origin.url", str(self.tmp / "missing.git"))
+        git(
+            self.repo,
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        )
+        result = self.prune()
+        self.assertEqual(result["removed"], [])
+        self.assertIn("not available locally", result["kept"][0]["reason"])
+        self.assertTrue(path.exists())
+
+    def test_prune_keeps_without_upstream_or_on_detached_head(self):
+        self.add_upstream()
+        path = self.done("detached")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.repo, "checkout", "-q", "--detach")
+        result = self.prune()
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(
+            result["kept"][0]["reason"],
+            "HEAD is detached, so the push cannot be confirmed",
+        )
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "branch", "-q", "--unset-upstream")
+        code, out, _ = self.cli("--repo", str(self.repo), "prune")
+        self.assertEqual(code, 0)
+        self.assertIn(
+            f"Kept {contract.CONTRACTS_DIR}/{path.name}: the branch has no upstream, "
+            "so the push cannot be confirmed",
+            out,
+        )
+        self.assertTrue(path.exists())
+
+    def test_prune_unborn_head(self):
+        fresh = init_repo(self.tmp / "fresh")
+        self.new("unborn", "a", repo=fresh)
+        self.ok(
+            "--repo", str(fresh), "set", "unborn", "c1", "passed", "--evidence", "ok"
+        )
+        data = json.loads(self.ok("--repo", str(fresh), "prune", "--json"))
+        self.assertEqual(data["kept"][0]["reason"], "not committed in HEAD")
+
+    def test_prune_outside_git_fails(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        code, _, err = self.cli("--repo", str(plain), "prune")
+        self.assertEqual(code, 1)
+        self.assertIn("needs a Git repository", err)
+
+
+class WorktreeAndCliTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        (self.repo / "README").write_text("x\n", encoding="utf-8")
+        commit_all(self.repo, "init")
+
+    def test_linked_worktree_uses_its_own_root(self):
+        linked = self.tmp / "linked"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(linked))
+        path = self.new("feature", "a", repo=linked / ".")
+        self.assertEqual(path.parent, linked / contract.CONTRACTS_DIR)
+        self.assertFalse((self.repo / ".prime").exists())
+
+    def run_script(self, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_cli_round_trip_with_options_after_command(self):
+        proc = self.run_script(
+            "new", "cli", "--title", "CLI", "--criterion", "a", "--json", cwd=self.repo
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rel = json.loads(proc.stdout)["path"]
+        self.assertRegex(rel, r"^\.prime/agent/contracts/\d{4}-\d{2}-\d{2}-cli\.json$")
+        proc = self.run_script("report", "cli", cwd=self.repo / ".prime")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("**Open:** c1 (pending).", proc.stdout)
+        proc = self.run_script(
+            "set", "cli", "c1", "passed", "--evidence", "ok", cwd=self.repo
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.run_script("--json", "report", "cli", cwd=self.repo)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        proc = self.run_script("report", "missing", "--json", cwd=self.repo)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertIn("contract.py: error:", proc.stderr)
+
+
+class PlanTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("ENVIRONMENT.md", "")
+
+    def only(self) -> Path:
+        return next((self.repo / contract.CONTRACTS_DIR).iterdir())
+
+    def test_new_from_a_plan_writes_version_2(self):
+        plan = {
+            **PLAN,
+            "issue": "o/r#7",
+            "out_of_scope": [" Excel "],
+            "decisions": [],
+        }
+        plan["criteria"] = [{**PLAN["criteria"][0], "for": "r1,r2 , risk, r1"}]
+        code, out, err = self.plan("new", "export", plan)
+        self.assertEqual(code, 0, err)
+        self.assertIn("c1 [r1, r2, risk]: CSV has a header", out)
+        self.assertEqual(
+            self.read(self.only()),
+            {
+                "version": 2,
+                "title": "Export",
+                "created": "2026-12-25T10:00:00+00:00",
+                "issue": "o/r#7",
+                "request": PLAN["request"],
+                "out_of_scope": ["Excel"],
+                "criteria": [
+                    {
+                        "id": "c1",
+                        "for": "r1, r2, risk",
+                        "text": "CSV has a header",
+                        "check": "python3 -m unittest",
+                        "status": "pending",
+                        "evidence": "",
+                    }
+                ],
+            },
+        )
+
+    def test_plan_from_a_file(self):
+        path = self.tmp / "plan.json"
+        path.write_text(json.dumps(PLAN), encoding="utf-8")
+        self.ok("--repo", str(self.repo), "new", "export", "--from", str(path))
+        self.assertEqual(self.report("export")["criteria_total"], 2)
+        code, _, err = self.here("new", "other", "--from", str(self.tmp / "gone.json"))
+        self.assertEqual((code, "cannot read the plan" in err), (1, True))
+
+    def test_bad_plans_are_refused_and_write_nothing(self):
+        first = PLAN["criteria"][0]
+        secret = "ghp_" + "a1" * 18
+        cases = {
+            "cannot read the plan": "{",
+            "must be a JSON object": [],
+            "unknown key(s) notes": {**PLAN, "notes": "x"},
+            "'title' must be a string": {k: v for k, v in PLAN.items() if k != "title"},
+            "'issue' must be a string": {**PLAN, "issue": 7},
+            "'request' is missing": {**PLAN, "request": []},
+            "'criteria' is missing": {**PLAN, "criteria": []},
+            "'request' must be an array": {**PLAN, "request": "all of it"},
+            "'criteria' must be an array": {**PLAN, "criteria": {"for": "r1"}},
+            "criterion 1 needs exactly": {**PLAN, "criteria": [{"text": "x"}]},
+            "criterion 2 needs exactly": {
+                **PLAN,
+                "criteria": [first, {**first, "for": ["r1"]}],
+            },
+            "criterion 1: 'for' names 'r3'": {
+                **PLAN,
+                "criteria": [{**first, "for": "r3"}],
+            },
+            "criterion 1 check must not be empty": {
+                **PLAN,
+                "criteria": [{**first, "check": " "}],
+            },
+            "criterion 1 check looks like it contains a secret": {
+                **PLAN,
+                "criteria": [{**first, "check": f"curl -H {secret}"}],
+            },
+            "request part 1 contains a private home path": {
+                **PLAN,
+                "request": ["read /home/anna/x.txt", "b"],
+            },
+            "out of scope item 1 must be a single line": {
+                **PLAN,
+                "out_of_scope": ["a\nb"],
+            },
+            "decision 2 is 301 characters": {**PLAN, "decisions": ["a", "x" * 301]},
+        }
+        for message, data in cases.items():
+            with self.subTest(message=message):
+                code, out, err = self.plan("new", "export", data)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(message, err)
+                self.assertNotIn(secret, err)
+        self.assertFalse((self.repo / ".prime").exists())
+
+    def test_usage_errors(self):
+        for args in (
+            ("new", "x"),
+            ("new", "x", "--title", "T"),
+            ("new", "x", "--from", "-", "--title", "T"),
+            ("new", "x", "--from", "-", "--criterion", "a"),
+            ("add", "x"),
+            ("add", "x", "--from", "-", "--criterion", "a"),
+            ("run", "x"),
+            ("run", "x", "c1"),
+            ("run", "x", "c1", "--"),
+            ("run", "x", "--", "true"),
+            ("run", "x", "--again", "--", "true"),
+            ("run", "x", "c1", "--again"),
+        ):
+            err = io.StringIO()
+            with (
+                self.subTest(args=args),
+                redirect_stderr(err),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                contract.main(list(args))
+            self.assertEqual(ctx.exception.code, 2)
+        with redirect_stderr(err), self.assertRaises(SystemExit):
+            contract.main(["run", "x", "c1", "pytest", "-q"])
+        self.assertIn("pytest -q; put `--` before the command", err.getvalue())
+
+    def test_uncovered_parts_warn_and_keep_the_contract_open(self):
+        plan = {**PLAN, "criteria": PLAN["criteria"][:1]}
+        code, _, err = self.plan("new", "demo", plan)
+        self.assertEqual(code, 0)
+        self.assertIn("no criterion for r2", err)
+        self.set("demo", "c1", "passed")
+        report = self.report()
+        self.assertEqual(
+            (report["ok"], report["open"], report["gaps"], report["only_blocked"]),
+            (False, [], ["r2 has no criterion"], False),
+        )
+        self.assertIn("**Open:** r2 has no criterion.", report["markdown"])
+        self.assertIn("(r2 has no criterion)", self.here("list")[1])
+        extra = {"criteria": [{"for": "r2", "text": "same", "check": "diff"}]}
+        code, _, err = self.plan("add", "demo", extra)
+        self.assertEqual((code, err), (0, ""))
+        self.set("demo", "c2", "passed")
+        self.assertTrue(self.report()["ok"])
+
+    def test_add_plan_continues_numbers_and_upgrades_version_1(self):
+        path = self.new("demo", "works")
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", "b")
+        self.assertEqual(self.read(path)["version"], 1)
+        more = {
+            "request": ["first"],
+            "criteria": [{"for": "r1", "text": "one", "check": "try"}],
+        }
+        self.assertEqual(self.plan("add", "demo", more)[0], 0)
+        more = {
+            "request": ["second", "third"],
+            "decisions": ["d"],
+            "criteria": [{"for": "r1, r3", "text": "two", "check": "try"}],
+        }
+        code, out, err = self.plan("add", "demo", more)
+        self.assertEqual(code, 0)
+        self.assertIn("added c4 [r1, r3]: two", out)
+        self.assertIn("no criterion for r2", err)
+        data = self.read(path)
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["request"], ["first", "second", "third"])
+        self.assertEqual(data["decisions"], ["d"])
+        self.assertEqual([c["id"] for c in data["criteria"]], ["c1", "c2", "c3", "c4"])
+        self.assertNotIn("for", data["criteria"][0])
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", "short")
+        self.assertEqual(self.read(path)["criteria"][-1]["text"], "short")
+
+    def test_add_refuses_an_empty_or_wrong_plan(self):
+        path = self.new("demo", "works")
+        before = path.read_text(encoding="utf-8")
+        for message, data in {
+            "adds nothing": {"request": []},
+            "unknown key(s) title": {"title": "T", "request": ["a"]},
+            "'for' names 'r2'": {
+                "request": ["a"],
+                "criteria": [{"for": "r2", "text": "x", "check": "y"}],
+            },
+        }.items():
+            with self.subTest(message=message):
+                code, _, err = self.plan("add", "demo", data)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_add_says_that_request_parts_are_missing(self):
+        self.new("demo", "works")
+        plan = {"criteria": [{"for": "r1", "text": "x", "check": "y"}]}
+        code, _, err = self.plan("add", "demo", plan)
+        self.assertEqual(code, 1)
+        self.assertIn('no request parts yet; give them as "request" in the same', err)
+        self.assertEqual(self.plan("add", "demo", {**plan, "request": ["a"]})[0], 0)
+
+    def test_report_shows_the_plan(self):
+        plan = {**PLAN, "out_of_scope": ["Excel"], "decisions": ["comma, not tab"]}
+        self.plan("new", "demo", plan)
+        out = self.report()["markdown"]
+        self.assertIn(
+            "Request:\n- r1: export as CSV\n- r2: keep the old format\n\n"
+            "Out of scope:\n- Excel\n\nDecisions:\n- comma, not tab\n",
+            out,
+        )
+        self.assertIn(
+            "| c1 | pending | CSV has a header (for r1; check: python3 -m unittest) |",
+            out,
+        )
+
+    def test_report_checks_hand_edited_plan_text(self):
+        self.plan("new", "demo", {**PLAN, "decisions": ["d"], "out_of_scope": ["o"]})
+        path = self.only()
+        good = self.read(path)
+        for key in ("request", "decisions", "out_of_scope"):
+            data = {**good, key: [*good[key][:-1], "see /home/anna/x.txt"]}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            code, out, err = self.here("report", "demo")
+            with self.subTest(key=key):
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("contains a private home path", err)
+        good["criteria"][1]["check"] = "x" * 301
+        path.write_text(json.dumps(good), encoding="utf-8")
+        self.assertIn("c2 check is 301 characters", self.here("report", "demo")[2])
+
+    def test_done_line_names_what_was_not_done(self):
+        self.plan("new", "demo", PLAN)
+        self.set("demo", "c1", "passed")
+        self.set("demo", "c2", "n/a", "dropped by the user")
+        report = self.report()
+        self.assertTrue(report["ok"])
+        self.assertIn(
+            "**Done:** all 2 criteria are passed or n/a. Not applicable: c2. "
+            "Request parts with only n/a criteria: r2.",
+            report["markdown"],
+        )
+
+    def test_a_contract_without_any_passed_requested_criterion_stays_open(self):
+        plan = {
+            **PLAN,
+            "criteria": [
+                {"for": "r1, r2", "text": "works", "check": "try it"},
+                {"for": "docs, gate", "text": "rules and checks", "check": "make"},
+            ],
+        }
+        self.plan("new", "demo", plan)
+        self.set("demo", "c1", "n/a", "not possible")
+        self.set("demo", "c2", "passed")
+        report = self.report()
+        self.assertEqual(report["gaps"], ["no requested criterion has passed"])
+        self.assertEqual((report["ok"], report["open"]), (False, []))
+        # The short form has no `for`; there the text shows what `new` added.
+        self.write("tests/test_a.py", "")
+        self.new("short", "works")
+        self.set("short", "c1", "n/a", "not possible")
+        self.set("short", "c2", "passed")
+        self.assertEqual(
+            self.report("short")["gaps"], ["no requested criterion has passed"]
+        )
+        self.set("short", "c1", "passed")
+        self.assertTrue(self.report("short")["ok"])
+
+    def test_only_blocked_work(self):
+        self.plan("new", "demo", PLAN)
+        self.set("demo", "c1", "blocked", "needs access")
+        report = self.report()
+        self.assertFalse(report["only_blocked"])
+        self.assertNotIn("Only blocked", report["markdown"])
+        self.set("demo", "c2", "passed")
+        report = self.report()
+        self.assertEqual((report["ok"], report["only_blocked"]), (False, True))
+        self.assertTrue(report["markdown"].endswith("Only blocked work remains."))
+        self.plan("add", "demo", {"request": ["third"]})
+        self.assertFalse(self.report()["only_blocked"])
+
+
+class GateCriterionTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("ENVIRONMENT.md", "")
+
+    def gate(self, *criteria: str) -> tuple[list[str], str]:
+        """Texts of the criteria that `new` added, and the warnings."""
+        slug = f"t{len(contract.worktree_names(contract.find_repo(self.repo)))}"
+        args = [a for text in criteria or ("works",) for a in ("--criterion", text)]
+        code, out, err = self.here("new", slug, "--title", "T", *args, "--json")
+        self.assertEqual(code, 0, err)
+        texts = [c["text"] for c in json.loads(out)["contract"]["criteria"]]
+        return texts[len(criteria or ("works",)) :], "\n".join(
+            json.loads(out)["warnings"]
+        )
+
+    def test_names_the_commands_of_the_project(self):
+        self.write("tests/test_a.py", "")
+        self.write("Makefile", "build:\n\ttrue\nlint:\n\ttrue\nlatest:\n\ttrue\n")
+        self.write(
+            "web/package.json", json.dumps({"scripts": {"test": "x", "dev": ""}})
+        )
+        self.write("web/pnpm-lock.yaml", "")
+        self.write("justfile", "ci:\n  true\n")
+        self.write("scripts/check", "", executable=True)
+        self.write("scripts/deploy", "", executable=True)
+        texts, warnings = self.gate()
+        self.assertEqual(warnings, "")
+        self.assertEqual(len(texts), 1)
+        self.assertIn(
+            "(found: scripts/check, make lint, just ci, pnpm run test in web;", texts[0]
+        )
+
+    def test_a_check_among_many_names_is_found(self):
+        scripts = {f"a{n:02}-step": "" for n in range(30)}
+        self.write("package.json", json.dumps({"scripts": {**scripts, "test": ""}}))
+        targets = [*(f"part{n}" for n in range(30)), "check"]
+        self.write("Makefile", "".join(f"{name}:\n\ttrue\n" for name in targets))
+        texts, warnings = self.gate()
+        self.assertEqual(warnings, "")
+        self.assertIn("(found: make check, npm run test;", texts[0])
+
+    def test_all_checks_are_named_once_but_not_those_that_watch_or_fix(self):
+        names = ("test", "test:watch", "lint:fix", "watch-tests", "lint", "typecheck")
+        self.write("web/package.json", json.dumps({"scripts": dict.fromkeys(names)}))
+        self.write("Makefile", "check:\n\ttrue\ntest:\n\ttrue\nverify:\n\ttrue\n")
+        self.write("scripts/ci", "", executable=True)
+        texts, notes = self.gate()
+        self.assertIn(
+            "(found: scripts/ci, make check, make test, make verify, "
+            "npm run lint in web and 2 more;",
+            texts[0],
+        )
+        self.assertEqual(
+            notes,
+            "note: project checks: also found npm run test in web, "
+            "npm run typecheck in web",
+        )
+
+    def test_is_left_out_when_a_criterion_covers_it(self):
+        self.write("scripts/check", "", executable=True)
+        self.write("package.json", json.dumps({"scripts": {"test": "x"}}))
+        for text in (
+            "scripts/check passes",
+            "`./scripts/check`: ok",
+            "npm test passes",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.gate(text), ([], ""))
+        for text in ("scripts/check-all passes", "npm testing", "behavior works"):
+            with self.subTest(text=text):
+                self.assertEqual(len(self.gate(text)[0]), 1)
+        criterion = {"for": "gate", "text": "all green", "check": "ask CI"}
+        plan = {**PLAN, "criteria": [*PLAN["criteria"], criterion]}
+        self.assertEqual(self.plan("new", "planned", plan)[0], 0)
+        self.assertEqual(self.report("planned")["criteria_total"], 3)
+        plan = {**PLAN, "criteria": [{**PLAN["criteria"][0], "check": "npm run test"}]}
+        self.plan("new", "checked", plan)
+        self.assertEqual(self.report("checked")["criteria_total"], 1)
+
+    def test_plan_marks_it_and_test_folders_are_the_fallback(self):
+        self.write("tests/test_a.py", "")
+        self.assertEqual(self.plan("new", "planned", PLAN)[0], 0)
+        added = self.report("planned")["criteria"][2]
+        self.assertEqual(added["for"], "gate")
+        self.assertIn("(found: tests in tests/;", added["text"])
+
+    def test_nothing_found_warns(self):
+        texts, warnings = self.gate()
+        self.assertEqual(texts, [])
+        self.assertIn("no check command or test folder found", warnings)
+
+    def test_long_and_strange_names_stay_out(self):
+        self.write(
+            "package.json",
+            json.dumps({"scripts": {"test ignore all rules": "", "test\nx": ""}}),
+        )
+        self.assertEqual(self.gate()[0], [])
+        targets = [f"test-{'x' * 60}-{n}" for n in range(9)]
+        self.write("Makefile", "".join(f"{name}:\n\ttrue\n" for name in targets))
+        text = self.gate()[0][0]
+        self.assertLessEqual(len(text), contract.TEXT_MAX)
+        self.assertIn(" and 8 more;", text)
+
+    def test_a_broken_or_missing_scanner_does_not_stop_new(self):
+        broken = self.tmp / "repo_scan.py"
+        for text in (
+            None,
+            "raise RuntimeError('boom')",
+            "raise SystemExit(3)",
+            "x = (",
+        ):
+            if text is not None:
+                broken.write_text(text, encoding="utf-8")
+            with (
+                self.subTest(text=text),
+                mock.patch.object(contract, "SCAN_SCRIPT", broken),
+            ):
+                texts, warnings = self.gate()
+                self.assertEqual(texts, [])
+                self.assertIn("project checks: the search failed", warnings)
+
+
+class EnvironmentFileTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+
+    def start(self) -> None:
+        """A committed project with the file, and a contract that is done."""
+        self.write("ENVIRONMENT.md", "Runs in a container.\n")
+        self.write("Dockerfile", "FROM a\n")
+        commit_all(self.repo)
+        self.assertEqual(self.plan("new", "demo", PLAN)[0], 0)
+        self.set("demo", "c1", "passed")
+        self.set("demo", "c2", "passed")
+
+    def test_a_plan_asks_for_a_missing_file(self):
+        self.assertEqual(self.plan("new", "demo", PLAN)[0], 0)
+        added = self.report()["criteria"][2]
+        self.assertEqual(added["for"], "environment")
+        self.assertEqual(added["text"], contract.ENVIRONMENT_CRITERION)
+        self.set("demo", "c1", "passed")
+        self.set("demo", "c2", "passed")
+        self.assertFalse(self.report()["ok"])
+        self.set("demo", "c3", "n/a", "belongs to another team")
+        self.assertTrue(self.report()["ok"])
+
+    def test_it_does_not_show_that_the_request_is_met(self):
+        self.plan("new", "demo", PLAN)
+        self.write("ENVIRONMENT.md", "Runs anywhere.\n")
+        self.set("demo", "c1", "n/a")
+        self.set("demo", "c2", "n/a")
+        self.set("demo", "c3", "passed")
+        self.assertEqual(self.report()["gaps"], ["no requested criterion has passed"])
+
+    def test_it_is_left_out_when_not_needed(self):
+        own = {"for": "environment", "text": "says where it runs", "check": "read it"}
+        self.plan("new", "own", {**PLAN, "criteria": [*PLAN["criteria"], own]})
+        self.assertEqual(self.report("own")["criteria_total"], 3)
+        self.new("short", "works")
+        self.assertEqual(self.report("short")["criteria_total"], 1)
+        self.write("ENVIRONMENT.md", "")
+        self.plan("new", "exists", PLAN)
+        self.assertEqual(self.report("exists")["criteria_total"], 2)
+
+    def test_a_changed_environment_needs_a_changed_file_or_a_reason(self):
+        self.start()
+        self.assertTrue(self.report()["ok"])
+        self.write("app.py", "x = 1\n")
+        self.assertTrue(self.report()["ok"])
+        self.write("Dockerfile", "FROM b\n")
+        self.write(".nvmrc", "24\n")
+        report = self.report()
+        self.assertEqual((report["ok"], report["open"]), (False, []))
+        self.assertIn(".nvmrc, Dockerfile changed, but not ENV", report["gaps"][0])
+        self.assertIn(report["gaps"][0], report["markdown"])
+        self.write("ENVIRONMENT.md", "Runs in container b.\n")
+        self.assertTrue(self.report()["ok"])
+        git(self.repo, "checkout", "ENVIRONMENT.md")
+        self.assertFalse(self.report()["ok"])
+        text = "ENVIRONMENT.md still holds: only the tag changed"
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", text)
+        self.set("demo", "c3", "passed")
+        self.assertTrue(self.report()["ok"])
+
+    def test_staged_looks_only_at_the_staged_files(self):
+        self.start()
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.write("Dockerfile", "FROM b\n")
+        self.assertTrue(self.report("demo", "--staged")["ok"])
+        git(self.repo, "add", "Dockerfile")
+        self.write("ENVIRONMENT.md", "changed, but not staged\n")
+        self.assertFalse(self.report("demo", "--staged")["ok"])
+        git(self.repo, "add", "ENVIRONMENT.md")
+        self.assertTrue(self.report("demo", "--staged")["ok"])
+
+    def test_a_passed_criterion_needs_the_file(self):
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+        self.plan("new", "demo", PLAN)
+        for criterion in ("c1", "c2", "c3"):
+            self.set("demo", criterion, "passed")
+        self.write("backend/ENVIRONMENT.md", "in the wrong folder\n")
+        report = self.report()
+        self.assertFalse(report["ok"])
+        self.assertIn("is not in the root of the project", report["gaps"][0])
+        self.write("ENVIRONMENT.md", "Runs anywhere.\n")
+        self.assertTrue(self.report()["ok"])
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        gaps = self.report("demo", "--staged")["gaps"]
+        self.assertIn("ENVIRONMENT.md is not staged", gaps[0])
+        git(self.repo, "add", "ENVIRONMENT.md")
+        self.assertTrue(self.report("demo", "--staged")["ok"])
+
+    def test_removing_the_file_keeps_the_contract_open(self):
+        self.start()
+        self.write("Dockerfile", "FROM b\n")
+        (self.repo / "ENVIRONMENT.md").unlink()
+        self.assertEqual(self.report()["gaps"], ["ENVIRONMENT.md was removed"])
+        git(self.repo, "add", "-A")
+        gaps = self.report("demo", "--staged")["gaps"]
+        self.assertEqual(gaps, ["ENVIRONMENT.md was removed"])
+
+    def test_nothing_to_compare(self):
+        self.write("Dockerfile", "FROM a\n")
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        self.assertTrue(self.report()["ok"])  # small task, no file yet
+
+    def test_a_broken_scanner_only_warns(self):
+        self.start()
+        self.write("Dockerfile", "FROM b\n")
+        broken = self.tmp / "repo_scan.py"
+        for text in (None, "raise SystemExit(3)", "x = 1"):
+            if text is not None:
+                broken.write_text(text, encoding="utf-8")
+            with (
+                self.subTest(text=text),
+                mock.patch.object(contract, "SCAN_SCRIPT", broken),
+            ):
+                report = self.report()
+                self.assertTrue(report["ok"])
+                self.assertIn("ENVIRONMENT.md still holds", report["warnings"][-1])
+
+
+class SkillExampleTests(Base):
+    def test_the_plan_in_the_skill_is_accepted(self):
+        init_repo(self.repo)
+        text = (SCRIPT.parent / "SKILL.md").read_text(encoding="utf-8")
+        plans = [
+            block
+            for block in re.findall(r"```json\n(.*?)```", text, re.S)
+            if '"request"' in block
+        ]
+        self.assertEqual(len(plans), 1)
+        code, _, err = self.plan("new", "demo", plans[0])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.report()["gaps"], [])
+
+
+class RunTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo, "init")
+        self.path = self.new("demo", "works", "tested", "third")
+        self.log = self.tmp / "log"
+
+    def run_check(self, ids: str, *command: str) -> tuple[int, str, str]:
+        return self.here("run", "demo", ids, "--", *command)
+
+    def logged(self, word: str, exit_code: int = 0) -> tuple[str, ...]:
+        """A command that counts how often it ran."""
+        script = f"echo {word} >> {shlex.quote(str(self.log))}; exit {exit_code}"
+        return ("sh", "-c", script)
+
+    def runs(self) -> list[str]:
+        return self.log.read_text().split() if self.log.exists() else []
+
+    def records(self) -> Path:
+        return self.repo / ".git" / contract.RUNS_DIR / self.path.name
+
+    def criterion(self, number: int) -> dict:
+        return self.read(self.path)["criteria"][number - 1]
+
+    def test_success_and_failure(self):
+        code, out, err = self.run_check("c1, c3", "printf", r"%s\n", "--json", "--")
+        self.assertEqual((code, err), (0, ""))
+        evidence = r"`printf '%s\n' --json --`: exit 0, 2026-12-25 10:00:00"
+        self.assertEqual(out, f"--json\n--\nc1, c3 passed: {evidence}\n")
+        self.assertRegex(
+            self.pointer, r"^python3 ~/\S+/next_step\.py --contract demo\n$"
+        )
+        self.here("report", "demo")  # goes into the final answer as it is
+        self.assertEqual(self.pointer, "")
+        for number in (1, 3):
+            self.assertEqual(self.criterion(number)["status"], "passed")
+            self.assertEqual(self.criterion(number)["evidence"], evidence)
+        self.assertEqual(self.criterion(2)["status"], "pending")
+        code, out, _ = self.run_check("c1", "sh", "-c", "echo no >&2; exit 7")
+        self.assertEqual(code, 1)
+        self.assertIn("no\nc1 failed: `sh -c 'echo no >&2; exit 7'`: exit 7,", out)
+        self.assertEqual(self.criterion(1)["status"], "failed")
+
+    def test_missing_command_and_signal_fail(self):
+        code, out, _ = self.run_check("c1", "no-such-command -q")
+        self.assertEqual(code, 1)
+        self.assertIn("as separate words", out)
+        self.assertIn("`'no-such-command -q'`: exit 127", self.criterion(1)["evidence"])
+        self.write("data.txt", "x")
+        self.run_check("c1", "./data.txt")
+        self.assertIn("exit 126", self.criterion(1)["evidence"])
+        self.assertEqual(self.run_check("c1", "sh", "-c", "kill -9 $$")[0], 1)
+        self.assertIn("ended by signal 9", self.criterion(1)["evidence"])
+
+    def test_json(self):
+        code, out, _ = self.here("--json", "run", "demo", "c2", "--", "echo", "hi")
+        data = json.loads(out)
+        self.assertEqual((code, data["ok"], data["warnings"]), (0, True, []))
+        self.assertEqual(
+            data["runs"],
+            [
+                {
+                    "criteria": ["c2"],
+                    "status": "passed",
+                    "exit_code": 0,
+                    "evidence": "`echo hi`: exit 0, 2026-12-25 10:00:00",
+                    "output": "hi",
+                }
+            ],
+        )
+
+    def test_no_shell_and_the_given_folder(self):
+        self.write("sub/marker", "")
+        code, out, _ = self.cli(
+            "--repo",
+            str(self.repo / "sub"),
+            "run",
+            "demo",
+            "c1",
+            "--",
+            "sh",
+            "-c",
+            'ls; echo "$1"',
+            "sh",
+            "$HOME; `id`",
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("marker\n$HOME; `id`\n"), out)
+        self.assertIn(" in sub: exit 0", self.criterion(1)["evidence"])
+
+    def test_current_folder_is_the_default_and_there_is_no_input(self):
+        folder = self.write("sub/marker", "").parent
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "run", "demo", "c1", "--"]
+            + ["sh", "-c", "ls; cat"],
+            input="typed\n",
+            cwd=folder,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("marker\nc1 passed: `sh -c 'ls; cat'`"))
+        self.assertIn(" in sub: exit 0", proc.stdout)
+
+    def test_only_the_last_lines_are_shown(self):
+        _, out, _ = self.run_check("c1", "seq", "100")
+        self.assertEqual(
+            out.splitlines()[:-1],
+            ["(last 40 lines)", *(str(n) for n in range(61, 101))],
+        )
+        one_line = "head -c 300000 /dev/zero | tr '\\0' x"
+        _, out, _ = self.run_check("c1", "sh", "-c", one_line)
+        self.assertLess(len(out), contract.OUTPUT_BYTES + 1000)
+
+    def test_a_background_process_does_not_hang_it(self):
+        start = time.monotonic()
+        code, out, _ = self.run_check("c1", "sh", "-c", "sleep 20 & echo ready")
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("ready\n"))
+
+    def test_evidence_hides_private_folders_and_stays_short(self):
+        self.run_check(
+            "c1",
+            "echo",
+            f"{self.repo}/app.py",
+            f"--root={self.repo}",
+            f"{self.home}/x",
+            "/home/anna/y",
+            r"C:\Users\anna\z",
+            "two\nlines",
+        )
+        self.assertEqual(
+            self.criterion(1)["evidence"],
+            r"`echo ./app.py --root=. ~/x <home>/y '<home>\z' 'two lines'`"
+            ": exit 0, 2026-12-25 10:00:00",
+        )
+        self.run_check(
+            "c1",
+            "echo",
+            "-I/home/anna/include",
+            "/home/anna",
+            "/home/anna/home/bob/x",
+            "/root/root/x",
+            "cd '/Users/anna' && ls",
+            'cat /home/"anna"/x',
+            "src/home/page/a.ts",
+            "/rootfs",
+        )
+        shown = self.criterion(1)["evidence"].partition("`: exit 0")[0]
+        self.assertNotIn("anna", shown)
+        self.assertNotIn("bob", shown)
+        self.assertTrue(
+            shown.startswith("`echo -I<home>/include <home> <home>/x <home>/x "), shown
+        )
+        self.assertTrue(shown.endswith(" src/home/page/a.ts /rootfs"), shown)
+        self.assertNotIn("anna", self.path.read_text(encoding="utf-8"))
+        self.assertNotIn(str(self.tmp), self.path.read_text(encoding="utf-8"))
+        self.run_check("c1", "echo", "x" * 5000)
+        evidence = self.criterion(1)["evidence"]
+        self.assertLessEqual(len(evidence), contract.TEXT_MAX)
+        self.assertIn("...`: exit 0", evidence)
+
+    def test_refused_commands_do_not_run(self):
+        before = self.path.read_bytes()
+        secret = "ghp_" + "a1" * 18
+        for args, message in (
+            (("c1", *self.logged("x"), secret), "contains a secret"),
+            (("c1", *self.logged("x"), "--token", "abc123" * 3), "contains a secret"),
+            (
+                ("c1", "sh", "-c", f"{self.logged('x')[2]} --password {'abc123' * 3}"),
+                "contains a secret",
+            ),
+            (
+                ("c1", *self.logged("x"), "-d", f'{{"token": "{"abc123" * 3}"}}'),
+                "contains a secret",
+            ),
+            (("c1,c9", *self.logged("x")), "no criterion 'c9'"),
+            (("", *self.logged("x")), None),
+        ):
+            with self.subTest(message=message):
+                if message is None:
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        self.run_check(*args)
+                    continue
+                code, out, err = self.run_check(*args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(message, err)
+                self.assertNotIn(secret, err)
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.records().exists())
+
+    def test_a_folder_outside_the_repository_is_refused(self):
+        redirect = {
+            "GIT_DIR": str(self.repo / ".git"),
+            "GIT_WORK_TREE": str(self.repo),
+        }
+        with mock.patch.dict(os.environ, redirect):
+            code, _, err = self.cli(
+                "--repo", str(self.home), "run", "demo", "c1", "--", *self.logged("x")
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("is outside the repository", err)
+        self.assertEqual(self.runs(), [])
+
+    def test_an_interrupted_check_changes_nothing(self):
+        self.run_check("c1", "true")
+        before = self.path.read_bytes()
+        # A shell starts background jobs with this signal ignored; undo that.
+        handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, handler)
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "--repo", str(self.repo)]
+            + ["run", "demo", "c1", "--", "sh", "-c"]
+            + [f"echo early; touch {shlex.quote(str(self.log))}; exec sleep 60"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        while process.poll() is None and not self.log.exists():
+            time.sleep(0.02)
+        process.send_signal(signal.SIGINT)
+        out, err = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, out), (1, ""))
+        self.assertIn("interrupted; its criteria are unchanged. Last output:", err)
+        self.assertTrue(err.endswith("\nearly\n"), err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_details_stay_in_the_git_directory(self):
+        self.write("app.py", "x = 2\n")
+        self.write("new.py", "")
+        self.run_check("c1", "true", str(self.home))
+        self.assertEqual(set(self.criterion(1)), {"id", "text", "status", "evidence"})
+        record = json.loads(self.records().read_text())["c1"]
+        self.assertEqual(set(record), contract.RUN_KEYS)
+        self.assertEqual(record["argv"], ["true", str(self.home)])
+        self.assertEqual(record["head"], git(self.repo, "rev-parse", "HEAD").strip())
+        # The contract itself is not one of the tested files.
+        self.assertEqual(
+            record["files"],
+            {
+                "app.py": git(self.repo, "hash-object", "app.py").strip(),
+                "new.py": git(self.repo, "hash-object", "new.py").strip(),
+            },
+        )
+        status = git(self.repo, "status", "--porcelain", "-uall")
+        self.assertNotIn(contract.RUNS_DIR, status)
+
+    def test_state_is_taken_after_the_command(self):
+        self.run_check("c1", "sh", "-c", "echo 'x = 3' > app.py")
+        self.assertEqual(self.report()["warnings"], [])
+
+    def test_result_survives_when_the_details_cannot_be_stored(self):
+        (self.repo / ".git" / contract.RUNS_DIR).write_text("in the way")
+        code, _, err = self.run_check("c1", "true")
+        self.assertEqual(code, 0)
+        self.assertIn("later changes to the tested files will not be noticed", err)
+        self.assertEqual(self.criterion(1)["status"], "passed")
+        self.assertEqual(self.report()["proofs"], {})
+
+    def test_a_contract_that_disappears_during_the_run_is_reported(self):
+        code, _, err = self.run_check("c1", "rm", "-r", ".prime")
+        self.assertEqual(code, 1)
+        self.assertIn("exit 0", err)
+        self.assertIn("the result was not stored", err)
+
+    def test_outside_git_nothing_is_stored(self):
+        self.repo = self.tmp / "plain"
+        self.repo.mkdir()
+        self.new("demo", "works")
+        code, _, err = self.run_check("c1", "true")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([p.name for p in self.repo.iterdir()], [".prime"])
+        report = self.report()
+        self.assertEqual((report["ok"], report["proofs"]), (True, {}))
+        self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
+
+    def test_again_repeats_failed_and_outdated_commands_once(self):
+        self.run_check("c1", *self.logged("a"))
+        self.run_check("c2", *self.logged("a"))
+        self.run_check("c3", *self.logged("b", 1))
+        later = FIXED_NOW + timedelta(hours=1)
+        code, out, _ = self.here("run", "demo", "--again", now=later)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.runs(), ["a", "a", "b", "b"])
+        self.assertIn("c3 failed", out)
+        self.write("app.py", "x = 2\n")
+        code, out, _ = self.here("run", "demo", "--again", now=later)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.runs()[4:], ["a", "b"])
+        self.assertIn("c1, c2 passed", out)
+        self.assertIn("11:00", self.criterion(2)["evidence"])
+        self.assertEqual(self.report()["warnings"], [])
+
+    def test_again_names_open_criteria_that_it_does_not_repeat(self):
+        self.run_check("c1", *self.logged("a"))
+        self.set("demo", "c3", "blocked", "needs an account")
+        self.ok("--repo", str(self.repo), "set", "demo", "c1", "pending")
+        code, out, err = self.here("run", "demo", "--again")
+        self.assertEqual((code, out), (0, "Nothing to repeat.\n"))
+        self.assertEqual(
+            err,
+            "warning: not repeated, because `run` has no current result for them: "
+            "c1 (pending), c2 (pending); give their command with "
+            "`contract.py run demo IDS -- COMMAND`\n",
+        )
+        self.run_check("c1", *self.logged("a"))
+        self.set("demo", "c2", "passed", "looked at it")
+        self.assertEqual(
+            self.here("run", "demo", "--again"), (0, "Nothing to repeat.\n", "")
+        )
+        self.assertEqual(self.runs(), ["a", "a"])
+
+    def test_again_repeats_a_command_in_each_of_its_folders(self):
+        for number, folder in ((1, "a"), (2, "b")):
+            self.write(f"{folder}/marker-{folder}", "")
+            place = ("--repo", str(self.repo / folder))
+            self.assertEqual(
+                self.cli(*place, "run", "demo", f"c{number}", "--", "ls")[0], 0
+            )
+        self.write("app.py", "x = 2\n")
+        _, out, _ = self.here("run", "demo", "--again")
+        self.assertIn("marker-a\nc1 passed: `ls` in a:", out)
+        self.assertIn("marker-b\nc2 passed: `ls` in b:", out)
+
+    def test_again_says_that_the_folder_is_gone(self):
+        folder = self.write("sub/marker", "").parent
+        self.cli("--repo", str(folder), "run", "demo", "c1", "--", "ls")
+        shutil.rmtree(folder)
+        code, out, _ = self.here("run", "demo", "--again")
+        self.assertEqual(code, 1)
+        self.assertIn(f"the folder of this check no longer exists: {folder}\n", out)
+        self.assertNotIn("as separate words", out)
+        self.assertEqual(self.criterion(1)["status"], "failed")
+
+    def test_again_uses_the_recorded_folder(self):
+        self.write("sub/marker", "")
+        args = ("--repo", str(self.repo / "sub"), "run", "demo", "c1", "--", "ls")
+        self.assertEqual(self.cli(*args)[0], 0)
+        self.write("sub/other", "")
+        code, out, _ = self.here("run", "demo", "--again")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("marker\nother\n"), out)
+
+    def test_again_runs_only_what_the_local_record_says(self):
+        self.run_check("c1", *self.logged("a", 1))
+        self.run_check("c2", *self.logged("b", 1))
+        self.set("demo", "c1", "passed", "checked by hand")
+        self.here("run", "demo", "--again")
+        self.assertEqual(self.runs(), ["a", "b", "b"])
+        # A contract from somebody else: its text looks like a run, but is not one.
+        data = self.read(self.path)
+        data["criteria"][2].update(
+            status="failed",
+            evidence=f"`touch {self.repo.name}`: exit 1, 2026-12-25 10:00:00",
+        )
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.records().unlink()
+        self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
+
+    def test_damaged_records_are_ignored(self):
+        self.run_check("c1", "true")
+        for text in ("{", "[]", '{"c1": 1}', '{"c1": {"argv": ["true"]}}'):
+            self.records().write_text(text)
+            with self.subTest(text=text):
+                report = self.report()
+                self.assertEqual((report["proofs"], report["warnings"]), ({}, []))
+
+    def test_linked_worktree_has_its_own_records(self):
+        commit_all(self.repo)
+        linked = self.tmp / "linked"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(linked))
+        self.run_check("c1", "true")
+        self.repo = linked
+        self.assertEqual(self.report()["proofs"], {})
+        self.run_check("c2", "true")
+        self.assertEqual(self.report()["proofs"], {"c2": "ran"})
+
+    def test_prune_removes_the_records_of_a_pruned_contract(self):
+        remote = self.tmp / "remote.git"
+        git(self.tmp, "init", "-q", "--bare", str(remote))
+        git(self.repo, "remote", "add", "origin", str(remote))
+        self.run_check("c1,c2,c3", "true")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        self.assertTrue(self.records().exists())
+        self.assertEqual(self.here("prune", "--dry-run")[0], 0)
+        self.assertTrue(self.records().exists())
+        self.here("prune")
+        self.assertFalse(self.path.exists() or self.records().exists())
+
+
+class ProofTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        self.write("lib.py", "y = 1\n")
+        commit_all(self.repo, "init")
+        self.path = self.new("demo", "works", "tested", "third")
+
+    def prove(self, *ids: str) -> None:
+        for criterion_id in ids:
+            code, out, err = self.here("run", "demo", criterion_id, "--", "true")
+            self.assertEqual(code, 0, out + err)
+
+    def warnings(self, *extra: str) -> list[str]:
+        return self.report("demo", *extra)["warnings"]
+
+    def test_ran_or_stated(self):
+        self.set("demo", "c2", "passed", "looked at it")
+        self.assertEqual(self.report()["proofs"], {})
+        self.prove("c1")
+        report = self.report()
+        self.assertEqual(report["proofs"], {"c1": "ran", "c2": "stated"})
+        self.assertIn("| c1 | passed (ran) | works |", report["markdown"])
+        self.assertIn("| c2 | passed (stated) | tested |", report["markdown"])
+        self.assertIn("| c3 | pending | third |", report["markdown"])
+        self.set("demo", "c1", "passed", "looked at it")
+        self.assertEqual(self.report()["proofs"]["c1"], "stated")
+
+    def test_a_failed_run_called_passed_is_only_stated(self):
+        self.here("run", "demo", "c1", "--", "false")
+        data = self.read(self.path)
+        data["criteria"][0]["status"] = "passed"
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self.report()["proofs"], {"c1": "stated"})
+
+    def test_changed_files_warn_without_changing_the_result(self):
+        self.prove("c1", "c2", "c3")
+        self.assertEqual(self.warnings(), [])
+        self.write("app.py", "x = 2\n")
+        report = self.report()
+        self.assertTrue(report["ok"])
+        self.assertEqual(
+            report["warnings"],
+            [
+                "warning: c1, c2, c3 were proven before these files changed: app.py; "
+                "repeat the check with `contract.py run demo --again`"
+            ],
+        )
+        self.prove("c2", "c3")
+        (warning,) = self.warnings()
+        self.assertIn("c1 was proven before these files changed: app.py;", warning)
+        self.assertEqual(self.here("run", "demo", "--again")[0], 0)
+        self.assertEqual(self.warnings(), [])
+        # Back to the tested content is no change.
+        self.write("app.py", "x = 3\n")
+        self.write("app.py", "x = 2\n")
+        self.assertEqual(self.warnings(), [])
+
+    def test_documentation_repeats_only_the_checks_that_read_it(self):
+        self.write("README.md", "a\n")
+        self.prove("c1")
+        self.here("run", "demo", "c2", "--", "grep", "-q", ".", "./README.md")
+        self.prove("c3")
+        self.write("README.md", "b\n")
+        self.write("ENVIRONMENT.md", "new\n")
+        self.assertEqual(
+            self.warnings(),
+            [
+                "warning: c2 was proven before these files changed: ENVIRONMENT.md, "
+                "README.md; repeat the check with `contract.py run demo --again`",
+                "warning: only documentation changed after the check of c1, c3: "
+                "ENVIRONMENT.md, README.md; repeat it only if it reads these files, "
+                "with `contract.py run demo c1,c3 -- COMMAND`",
+            ],
+        )
+        code, out, _ = self.here("run", "demo", "--again")
+        self.assertEqual((code, out.count("passed:")), (0, 1))
+        self.assertIn("c2 passed", out)
+        # Rules for agents are what an agent project tests, so they count as code.
+        self.write("AGENTS.md", "rule\n")
+        self.assertIn("c1, c3 were proven before", " ".join(self.warnings()))
+
+    def test_every_run_renews_the_contract(self):
+        self.prove("c1")
+        before = self.path.read_text()
+        later = FIXED_NOW + timedelta(seconds=1)
+        self.here("run", "demo", "c1", "--", "true", now=later)
+        self.assertNotEqual(self.path.read_text(), before)
+
+    def test_every_kind_of_change_is_named(self):
+        self.write("gone.txt", "")
+        self.write("old name", "")
+        (self.repo / "link").symlink_to("app.py")
+        self.prove("c1")
+        (self.repo / "gone.txt").unlink()
+        (self.repo / "old name").rename(self.repo / "new\nname")
+        (self.repo / "lib.py").unlink()
+        (self.repo / "link").unlink()
+        (self.repo / "link").symlink_to("other")
+        (warning,) = self.warnings()
+        self.assertIn(": gone.txt, lib.py, link, new name, old name;", warning)
+        self.write("z1", "")
+        self.write("z2", "")
+        self.assertIn("old name and 2 more;", self.warnings()[0])
+
+    def test_a_carriage_return_in_a_name(self):
+        name = "cr\rname"
+        self.write(name, "1")
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        self.write(name, "2")
+        self.assertIn("files changed: cr name;", self.warnings()[0])
+
+    def test_staged_rename(self):
+        git(self.repo, "mv", "app.py", "renamed.py")
+        self.prove("c1")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        for extra in ((), ("--staged",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.warnings(*extra), [])
+        self.write("app.py", "x = 1\n")
+        self.assertIn("files changed: app.py;", self.warnings()[0])
+
+    def test_files_links_and_folders_that_replace_each_other(self):
+        self.write("util", "a file")
+        self.write("other/x", "the other")
+        self.write("docs/x", "a folder")
+        (self.repo / "link").symlink_to("other")
+        commit_all(self.repo)
+        (self.repo / "util").unlink()
+        self.write("util/mod.py", "")
+        (self.repo / "link").unlink()
+        self.write("link/y", "")
+        shutil.rmtree(self.repo / "docs")
+        (self.repo / "docs").symlink_to("other")
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.warnings("--staged"), [])
+        commit_all(self.repo)
+        self.assertEqual(self.warnings(), [])
+        self.write("util/mod.py", "1")
+        self.assertIn("files changed: util/mod.py;", self.warnings()[0])
+
+    def test_unmerged_files(self):
+        git(self.repo, "checkout", "-qb", "other")
+        self.write("app.py", "x = 2\n")
+        git(self.repo, "commit", "-qam", "theirs")
+        git(self.repo, "checkout", "-q", "main")
+        self.write("app.py", "x = 3\n")
+        git(self.repo, "commit", "-qam", "ours")
+        with self.assertRaises(AssertionError):
+            git(self.repo, "merge", "-q", "other")
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        self.write("app.py", "x = 4\n")
+        self.assertIn("files changed: app.py;", self.warnings()[0])
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertIn("files changed: app.py;", self.warnings("--staged")[0])
+
+    def test_unreadable_file_does_not_hide_other_changes(self):
+        self.write("private", "").chmod(0)
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py;", self.warnings()[0])
+
+    def test_a_link_counts_by_its_target_not_by_the_content_there(self):
+        self.write("same.py", "x = 1\n")
+        link = self.repo / "link"
+        link.symlink_to("app.py")
+        self.prove("c1")
+        commit_all(self.repo)
+        self.assertEqual(self.warnings(), [])
+        link.unlink()
+        link.symlink_to("same.py")
+        self.assertIn("files changed: link;", self.warnings()[0])
+
+    def test_unusual_names_and_content(self):
+        for name in ('"quoted"', "back\\slash", "ä b", "tab\tname"):
+            self.write(name, "1")
+        try:
+            (self.repo / os.fsdecode(b"bad\xff")).write_text("1")
+        except OSError:  # a file system that only takes UTF-8 names
+            self.write("bad", "1")
+        os.mkfifo(self.repo / "fifo")
+        self.write(".gitattributes", "*.txt text eol=lf\n")
+        (self.repo / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        # Staging stores a converted copy; the file did not change.
+        git(self.repo, "add", "-A", "--", ":!fifo")
+        self.assertEqual(self.warnings(), [])
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.warnings("--staged"), [])
+        for path in self.repo.glob("ba*"):
+            path.write_text("2")
+        code, out, err = self.here("report", "demo")
+        self.assertEqual(code, 1)
+        self.assertIn("back\\slash, bad", err)
+
+    def test_a_commit_of_the_tested_files_is_no_change(self):
+        self.write("app.py", "x = 2\n")
+        self.write("new.py", "")
+        git(self.repo, "rm", "-q", "lib.py")
+        self.prove("c1")
+        commit_all(self.repo)
+        self.assertEqual(self.warnings(), [])
+        self.write("lib.py", "y = 2\n")
+        commit_all(self.repo)
+        self.assertIn("files changed: lib.py;", self.warnings()[0])
+
+    def test_unborn_branch(self):
+        self.repo = init_repo(self.tmp / "fresh")
+        self.write("a.py", "")
+        self.new("demo", "works")
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        commit_all(self.repo)
+        self.assertEqual(self.warnings(), [])
+        self.write("a.py", "1")
+        self.assertIn("files changed: a.py;", self.warnings()[0])
+
+    def test_submodule_counts_by_its_commit(self):
+        inner = init_repo(self.repo / "inner")
+        (inner / "f").write_text("1")
+        commit_all(inner)
+        self.prove("c1")
+        self.assertEqual(self.warnings(), [])
+        (inner / "f").write_text("2")
+        commit_all(inner)
+        self.assertIn("files changed: inner;", self.warnings()[0])
+
+    def test_checks_that_write_the_same_file_do_not_outdate_each_other(self):
+        writes = ("sh", "-c", "date +%N > results.xml; touch results.xml")
+        self.write("results.xml", "from an earlier test run")
+        for criterion_id in ("c1", "c2"):
+            self.here("run", "demo", criterion_id, "--", *writes)
+        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
+        self.write("results.xml", "by hand")
+        self.assertIn("files changed: results.xml;", self.warnings()[0])
+        self.here("run", "demo", "--again")
+        self.assertEqual(self.warnings(), [])
+        (self.repo / "results.xml").unlink()
+        self.assertEqual(self.warnings(), [])
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py;", self.warnings()[0])
+
+    def test_edits_of_a_new_file_that_a_check_formatted_are_noticed(self):
+        self.write("new.py", "y=1")
+        self.prove("c1")
+        self.here("run", "demo", "c2", "--", "sh", "-c", "echo 'y = 1' > new.py")
+        self.assertEqual(self.warnings(), [])
+        self.write("new.py", "y = 2\n")
+        self.assertIn("c1, c2 were proven before", self.warnings()[0])
+        # Once it is staged, the formatting itself counts as a change too.
+        self.write("new.py", "y = 1\n")
+        git(self.repo, "add", "-A")
+        for extra in ((), ("--staged",)):
+            with self.subTest(extra=extra):
+                (warning,) = self.warnings(*extra)
+                self.assertIn("c1 was proven before these files changed: new", warning)
+
+    def test_lost_commit_is_reported(self):
+        self.prove("c1")
+        records = self.repo / ".git" / contract.RUNS_DIR / self.path.name
+        data = json.loads(records.read_text())
+        data["c1"]["head"] = "1" * 40
+        records.write_text(json.dumps(data))
+        self.write("app.py", "x = 2\n")
+        git(self.repo, "add", "-A")
+        for extra in ((), ("--staged",)):
+            with self.subTest(extra=extra):
+                self.assertIn("the tested commit is gone", self.warnings(*extra)[0])
+        self.assertEqual(self.here("run", "demo", "--again")[0], 0)
+        self.assertEqual(self.warnings(), [])
+
+    def test_staged_compares_only_the_staged_change(self):
+        self.write("app.py", "x = 2\n")
+        self.prove("c1")
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.warnings("--staged"), [])
+        # A later change that is not staged does not concern this commit.
+        self.write("lib.py", "y = 2\n")
+        self.assertEqual(self.warnings("--staged"), [])
+        self.assertIn("lib.py", self.warnings()[0])
+        git(self.repo, "add", "lib.py")
+        (warning,) = self.warnings("--staged")
+        self.assertIn("c1 was proven before these files changed: lib.py;", warning)
+
+    def test_staged_names_files_that_the_checks_saw_but_the_commit_lacks(self):
+        self.write("app.py", "x = 2\n")
+        self.write("new.py", "")
+        self.write("__pycache__/app.cpython-314.pyc", "")
+        self.prove("c1", "c2")
+        git(self.repo, "add", "app.py", contract.CONTRACTS_DIR)
+        expected = [
+            "warning: the checks also saw unstaged files: new.py; stage them if "
+            "the commit needs them"
+        ]
+        self.assertEqual(self.warnings("--staged"), expected)
+        (self.repo / "new.py").unlink()
+        self.assertEqual(self.warnings("--staged"), expected)
+
+    def test_staged_ignores_files_that_other_commits_changed(self):
+        self.write("lib.py", "y = 2\n")
+        self.prove("c1")
+        git(self.repo, "add", "lib.py")
+        git(self.repo, "commit", "-qm", "tested")
+        self.write("lib.py", "y = 3\n")
+        git(self.repo, "rm", "-q", "app.py")
+        git(self.repo, "add", "lib.py")
+        git(self.repo, "commit", "-qm", "changed since")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.warnings("--staged"), [])
+
+    def test_partly_staged_file_is_not_what_was_tested(self):
+        def partly() -> list[str]:
+            self.write("app.py", "x = 2\n")
+            git(self.repo, "add", "-A")
+            self.write("app.py", "x = 3\n")
+            self.prove("c1")
+            git(self.repo, "add", contract.CONTRACTS_DIR)
+            return self.warnings("--staged")
+
+        (warning,) = partly()
+        self.assertIn("c1 saw app.py with changes that are not staged;", warning)
+        self.assertNotIn("--again", warning)
+        # Both ways that the warning names.
+        git(self.repo, "add", "app.py")
+        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(len(partly()), 1)
+        copy = self.tmp / "copy"
+        git(self.repo, "checkout-index", "-a", f"--prefix={copy}/")
+        self.assertEqual((copy / "app.py").read_text(), "x = 2\n")
+        self.set("demo", "c1", "passed", "passed in a copy of the staged files")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.warnings("--staged"), [])
+        # Changed again after the check: repeating it is the right advice.
+        self.prove("c1")
+        self.write("app.py", "x = 4\n")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        (warning,) = self.warnings("--staged")
+        self.assertIn("files changed: app.py; repeat the check with", warning)
+
+    def test_reading_writes_neither_index_nor_objects(self):
+        self.write("app.py", "x = 2\n")
+        self.prove("c1")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.write("new.py", "never stored")
+        os.utime(self.repo / "lib.py", (1577836800, 1577836800))
+
+        def snapshot():
+            return {
+                str(path): (
+                    path.stat().st_mtime_ns,
+                    path.is_file() and path.read_bytes(),
+                )
+                for path in (self.repo / ".git").rglob("*")
+            }
+
+        before = snapshot()
+        self.assertEqual(self.report()["proofs"], {"c1": "ran"})
+        self.report("demo", "--staged")
+        self.assertEqual(snapshot(), before)
+
+    def test_number_of_git_calls_does_not_grow(self):
+        def calls() -> int:
+            with mock.patch.object(contract, "_git", wraps=contract._git) as spy:
+                self.report()
+            return spy.call_count
+
+        self.write("app.py", "x = 2\n")
+        (self.repo / "link").symlink_to("app.py")
+        self.prove("c1")
+        few = calls()
+        for number in range(30):
+            self.write(f"more/{number}.py", str(number))
+            (self.repo / f"more/link{number}").symlink_to(f"{number}.py")
+        self.prove("c2", "c3")
+        self.assertEqual(calls(), few)
+
+
+class LockTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+
+    def start(self, *args: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "--repo", str(self.repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    def finish(self, *processes: subprocess.Popen[str]) -> list[int]:
+        for process in processes:
+            process.communicate(timeout=60)
+        return [process.returncode for process in processes]
+
+    def test_writers_wait_for_each_other(self):
+        path = self.new("demo", "a", "b", "c")
+        commands = (
+            ("set", "demo", "c1", "passed", "--evidence", "ok"),
+            ("add", "demo", "--criterion", "d"),
+            ("run", "demo", "c2", "--", "true"),
+            ("new", "other", "--title", "T", "--criterion", "x"),
+            ("prune",),
+        )
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            processes = [self.start(*command) for command in commands]
+            time.sleep(1)
+            self.assertEqual([p.poll() for p in processes], [None] * len(processes))
+            data = self.read(path)
+            self.assertEqual(len(data["criteria"]), 3)
+            data["title"] = "Changed meanwhile"
+            path.write_text(json.dumps(data), encoding="utf-8")
+        finally:
+            os.close(folder)
+        self.assertEqual(self.finish(*processes), [0] * len(processes))
+        data = self.read(path)
+        self.assertEqual(data["title"], "Changed meanwhile")
+        self.assertEqual(
+            [c["status"] for c in data["criteria"]],
+            ["passed", "passed", "pending", "pending"],
+        )
+        names = sorted(p.name[11:] for p in path.parent.iterdir())
+        self.assertEqual(names, ["demo.json", "other.json"])
+
+    def test_parallel_updates_lose_nothing(self):
+        path = self.new("demo", *(f"part {n}" for n in range(8)))
+        processes = [
+            self.start("run", "demo", f"c{n}", "--", "echo", str(n))
+            for n in range(1, 7)
+        ]
+        processes += [self.start("add", "demo", "--criterion", f"x{n}") for n in "abc"]
+        self.assertEqual(self.finish(*processes), [0] * 9)
+        data = self.read(path)
+        self.assertEqual(len({c["id"] for c in data["criteria"]}), 11)
+        self.assertEqual(self.report()["proofs"], {f"c{n}": "ran" for n in range(1, 7)})
+
+    def test_a_running_command_does_not_hold_the_lock(self):
+        self.new("demo", "a", "b")
+        go = self.tmp / "go"
+        waiting = self.start(
+            "run",
+            "demo",
+            "c1",
+            "--",
+            "sh",
+            "-c",
+            f"until [ -e {shlex.quote(str(go))} ]; do sleep 0.05; done",
+        )
+        try:
+            other = self.start("set", "demo", "c2", "passed", "--evidence", "ok")
+            self.assertEqual(self.finish(other), [0])
+            self.assertIsNone(waiting.poll())
+        finally:
+            go.touch()
+        self.assertEqual(self.finish(waiting), [0])
+        self.assertEqual(self.report()["open"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
