@@ -191,3 +191,7 @@ noncommercial purposes. Commercial use needs a separate license; ask in the
 [issues](https://github.com/richardlindstedt-sys/prime-agent-dist/issues).
 [THIRD-PARTY.md](THIRD-PARTY.md) names the software that setup downloads, which has
 its own licenses.
+
+One file is free for everyone, also at work: `supply_chain.py`, the security check that
+is copied into your repositories, is under the MIT License, together with the workflow
+that it writes.
