@@ -1477,6 +1477,13 @@ class KeptCopyTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", name)
 
+    def fetched(self, folder, *value):
+        """Return the time that the copy notes for its last good fetch, or set it."""
+        note = ["git", "config", "--file", folder / ".git/config", "copy.fetched"]
+        return subprocess.run(
+            [*note, *value], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
     def read(self, *lines, **fields):
         """Run the command and return the commit, the folder and expected other lines."""
         source = {"type": "git", "location": f"file://{self.source}", **fields}
@@ -1526,6 +1533,20 @@ class KeptCopyTests(unittest.TestCase):
         self.assertEqual((again, same), (self.git("rev-parse", "HEAD"), folder))
         names = {p.name for p in folder.iterdir()} - {".git"}
         self.assertEqual(names, {"two", "three"})
+
+    def test_only_a_good_fetch_notes_its_time(self):
+        start = int(time.time())
+        _, folder = self.read()
+        self.assertLessEqual(start, int(self.fetched(folder)))
+        self.assertLessEqual(int(self.fetched(folder)), time.time())
+        self.fetched(folder, "1000")
+        away = self.source.rename(self.base / "away")
+        with self.assertRaisesRegex(AssertionError, "!= 0"):  # the command fails
+            self.read()
+        self.assertEqual(self.fetched(folder), "1000")
+        away.rename(self.source)
+        self.read()
+        self.assertLessEqual(start, int(self.fetched(folder)))
 
     def test_only_the_chosen_folders_are_there_and_a_missing_one_is_named(self):
         for folder in ("docs", "docs/a b", "src"):

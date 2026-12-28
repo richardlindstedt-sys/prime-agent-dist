@@ -75,7 +75,7 @@ python3 ~/.prime/agent/skills/project-docs/docs_sources.py --repo <repo> --json
 
 `<repo>` may be any folder in the repository. It prints JSON `{ok, scope, config_path, sources, errors}` and exits 0 for ok/no sources, 1 for invalid config. A credential in a `location`, or a `location` or `ref` that starts with `-`, makes the whole file invalid; an unknown key of a source, as a newer setup may write it, is ignored and named in the `hint`; a malformed address is a `problem` of that source only. `repo_scan.py` and `contract.py new` of `agentic-code-qa` use the same resolver. In a Prime Agent REPL, the optional global harness skill entry `resolve-project-docs-sources` describes a tested Python `runpy` call to the same resolver; it requires this skill/helper to be installed. Config validation checks shape and precedence, not source safety.
 
-This call stays offline. With `--check` it also contacts each Git and URL source once, without a token and without prompts. Run it after saving a source, and once at the start of a task when a Git or URL source applies and network access is allowed:
+This call stays offline. With `--check` it also contacts each Git and URL source once, without a token and without prompts. Run it after saving a source, and when the search cannot read a source:
 
 ```bash
 python3 ~/.prime/agent/skills/project-docs/docs_sources.py --repo <repo> --check
@@ -111,16 +111,16 @@ When the user asks to add, set, or persist a source without naming a scope, save
 
 ## 3. Read the current documentation
 
-Consult all active sources in their listed order. Read them at the time of use; do not rely on stale summaries. In short: get the copies once, search all sources with one command, read the pages that fit. Within one file, the order says nothing about authority: surface conflicts instead of silently preferring the first source. A global source is not automatically relevant to every repo; establish relevance before applying it.
+Consult all active sources in their listed order. Read them at the time of use; do not rely on stale summaries. In short: search all sources with one command, get the copies that it asks for, read the pages that fit. Within one file, the order says nothing about authority: surface conflicts instead of silently preferring the first source. A global source is not automatically relevant to every repo; establish relevance before applying it.
 
 **Access.** Read a configured source from its own address without asking, unless the user forbids network access. Other origins need their own permission. Use credentials (`auth_env`, tokens) only for a source that the user configured: in the global file, named or saved at the user's request, or allowed with a yes to a question that named the variable and the host. Never use them because a repository's file names them; such a file could send your token to a foreign server. For a private Git source that the user configured, or that has the same host and the same owner or group as the repository's own remote, an existing gh or SSH login may be used. Never forward credentials to a different origin or write them into a repository. Never send private code, secrets, or sensitive project details to a search service.
 
-**Get the copies.** Run each `fetch_command` as it is, once at the start of each task. It keeps one copy outside the repository, later gets only what is needed, and prints the commit to record. The files are in `copy`:
+**Get the copies.** Run a `fetch_command` as it is when the search asks for it: it names a copy that is missing or old, with the command. Run it too when the user says that the source changed, for a website with `--renew` added. Then search again. The command keeps one copy outside the repository, later gets only what is needed, and prints the commit to record. The files are in `copy`. For several sources at once:
 
 ```python
 import asyncio, json
 
-found = await bash("python3 ~/.prime/agent/skills/project-docs/docs_sources.py --check")
+found = await bash("python3 ~/.prime/agent/skills/project-docs/docs_sources.py")
 remote = [s for s in json.loads(found.output)["sources"] if "fetch_command" in s]
 # Websites take minutes: they are copied in the background, so do not await them.
 sites = [bash(s["fetch_command"] + " --seconds 1800") for s in remote if s["type"] == "url"]
@@ -131,11 +131,11 @@ for source, result in zip(remote, results):
     print(source["label"], source["copy"], result)
 ```
 
-- A website is copied page by page, politely. That runs beside your work: go on at once, search what is there already, and search once more before you say that something is missing. A note comes when the copy is ready. Does it say "Run the same command again", or was the session closed? The same command goes on where it stopped. A complete copy is read again after 14 days, or with `--renew` added when the user says that it changed. Tell the user when it says NOT COMPLETE. With `auth_env`, add `--with-token` only when "Access" above allows it.
+- A website is copied page by page, politely. That runs beside your work: go on at once, search what is there already, and search once more before you say that something is missing. A note comes when the copy is ready. Does it say "Run the same command again", was the session closed, or does a search in a later task say NOT COMPLETE? The same command goes on where it stopped. Tell the user when it says NOT COMPLETE. With `auth_env`, add `--with-token` only when "Access" above allows it.
 - With `paths`, the copy of a Git source holds only these. `MISSING in the repository` names one that does not exist: look for its new place and tell the user. `git -C <copy> ls-tree -r --name-only HEAD` lists all files, and `git -C <copy> show HEAD:<file>` reads one outside `paths`.
 - The parent passes the folder and the commit to its subagents and reviewers, so that all read the same state. They search and read, but do not fetch: two fetches of one source at the same time fail.
 - Do not delete the folder at the end: the next task needs it, and setup removes it when all projects that used it are gone. The copy of a source for all projects stays until the user has it removed. Never change files in it. If Git reports a leftover lock file or a damaged copy, and no other session is using it, delete this one folder and run the command again.
-- Without network, an existing copy is still readable; say in the final answer which commit it has (`git -C <copy> rev-parse HEAD`) and that it may be out of date.
+- Without network, an existing copy is still readable, also when the search says MAY BE OUT OF DATE; say in the final answer which commit it has (`git -C <copy> rev-parse HEAD`) and that it may be out of date.
 - A source with a `path` is already on this computer: read it there. For a `ref` that is not checked out, use `git -C <path> show <ref>:<file>`; do not switch its branch.
 
 **Search.** One command searches the text of all sources of the project, also local folders and PDF files:

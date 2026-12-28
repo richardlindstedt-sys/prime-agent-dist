@@ -37,7 +37,7 @@ Choose checks based on scope and impact. These examples are neither an exhaustiv
 
 ## UI and accessibility, when affected
 
-- Exercise actual paths in a real browser/device context when available: navigation, form success and error, focus and keyboard, screen sizes, touch where relevant, loading/empty/error states and persistence across reload when required. Verify semantic labels, accessible names, focus order/visibility, contrast and non-pointer operation; automated accessibility checks do not replace manual or assistive-technology review. Capture observable evidence and browser console/network failures without sensitive data. If a browser or assistive technology is unavailable, report the resulting gap.
+- The `ui-testing` skill has the tools and the steps for web pages and terminal programs. Exercise actual paths in a real browser/device context when available: navigation, form success and error, focus and keyboard, screen sizes, touch where relevant, loading/empty/error states and persistence across reload when required. Verify semantic labels, accessible names, focus order/visibility, contrast and non-pointer operation; automated accessibility checks do not replace manual or assistive-technology review. Capture observable evidence and browser console/network failures without sensitive data. If a browser or assistive technology is unavailable, report the resulting gap.
 
 ## Concurrency, performance and operations, when relevant
 

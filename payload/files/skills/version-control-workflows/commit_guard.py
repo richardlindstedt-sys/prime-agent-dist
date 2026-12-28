@@ -52,6 +52,10 @@ PUSH_SCAN = (
     "python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py "
     "--commit {} --outgoing <remote>"
 )
+SCAN_NOTE = (
+    "Note: the push command of next_step.py looks for secrets. For a push without it, run "
+    "this first: "
+)
 NEXT_SCRIPT = CONTRACT_SCRIPT.with_name("next_step.py")
 NEXT_STEP = (
     "For the next step, run this with the same options as the last time: "
@@ -1046,7 +1050,7 @@ def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], lis
     if commit:
         scan = PUSH_SCAN.format(_short(commit)) if no_secret_scan else None
         data["before_push"] = scan
-        lines += [f"Note: before a push, look for secrets: {scan}"] if scan else []
+        lines += [f"{SCAN_NOTE}{scan}"] if scan else []
     return data, lines
 
 

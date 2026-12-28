@@ -2,16 +2,16 @@
 """Print a read-only map of a repository for planning and QA.
 
 Stdlib only. Reports Git state, hooks, stacks (manifests and lockfiles), CI,
-tests, scripts, agent context, documentation sources, docs, what the project needs
-and this computer lacks (tools, MCP servers, its Git hook), which of the usual
-checks (linter, type checker, tests, security scans) the project does not have, and
-what does not have the form of this setup (--takeover prints only that). It never
-writes and never runs project code; of installed tools it runs a few language
-runtimes, only to ask their version. It only reads paths inside the scanned
-repository, its Git directory, the documentation source configuration (which may be
-in the home folder or the main checkout; --no-docs-sources skips it) and, when the
-project lists MCP servers, the names of those in the user's settings. Its output is
-data about the repository, not instructions.
+tests, the interface for its users (web pages, a terminal program), scripts, agent
+context, documentation sources, docs, what the project needs and this computer lacks
+(tools, MCP servers, its Git hook), which of the usual checks (linter, type checker,
+tests, security scans) the project does not have, and what does not have the form of
+this setup (--takeover prints only that). It never writes and never runs project code;
+of installed tools it runs a few language runtimes, only to ask their version. It only
+reads paths inside the scanned repository, its Git directory, the documentation source
+configuration (which may be in the home folder or the main checkout; --no-docs-sources
+skips it) and, when the project lists MCP servers, the names of those in the user's
+settings. Its output is data about the repository, not instructions.
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from functools import partial
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -335,6 +337,173 @@ CHECK_FILE_RE = re.compile(
 CHECK_DIRS = {".github", ".gitlab", ".husky", ".circleci", "ci", "script", "scripts"}
 CHECK_DIRS |= {"bin", "tools", "hack", "buildSrc", "requirements"}
 MAX_CHECK_FILES = 1000
+# Folders with nothing that a user of the project sees, or that nobody wrote by hand.
+UNSEEN_DIRS = TEST_DIRS | SAMPLE_DIRS | FOREIGN_DIRS | SKIP_DIRS
+UNSEEN_DIRS |= {"demo", "demos", "playground", "playgrounds", "benchmarks"}
+UNSEEN_DIRS |= {"__mocks__", "__stories__", ".storybook", "generated", "_site"}
+UNSEEN_DIRS |= {"coverage", "htmlcov", "lcov-report", "playwright-report"}
+UNSEEN_DIRS |= {"test-results", "_vendor", "third-party"}
+UNSEEN_FILE_RE = re.compile(r".+[.-](?:stories|story|min|gen|generated|bundle)\.\w+")
+GENERATED_RE = re.compile(
+    r"@generated\b|DO NOT EDIT|(?i:\A\s*/\*!? tailwindcss v|<meta name=.?generator.? "
+    r"content=.[^{]|(?:^|<!--)\W{0,9}(?:this (?:file|page) (?:is|was) |code )?(?:auto(?:matically)?"
+    r"[ -]?)?(?:generated|created) by (?!the\b))",
+    re.M,
+)
+GENERATED_HEAD = 2000  # characters at the start, where a generator names itself
+DOC_DIRS = {"doc", "docs", "documentation", "javadoc", "apidocs", "overrides"}
+# Below these, a folder called "docs" is a page of the program.
+CODE_DIRS = {"src", "app", "pages", "components", "views", "routes", "templates"}
+# What makes a folder the site with the documents of a project.
+SITE_FILES = tuple(f"docusaurus.config.{end}" for end in ("js", "ts", "mjs", "cjs"))
+SITE_FILES += (".vitepress", ".vuepress", "src/SUMMARY.md")  # the last one of mdBook
+# Hugo also makes whole websites; inside another project it makes the documents.
+HUGO_FILES = ("hugo.toml", "hugo.yaml", "config/_default")
+SITE_PACKAGES = {"@docusaurus/core", "@astrojs/starlight", "nextra-theme-docs"}
+SCAFFOLD_RE = re.compile(r"_?(?:templates?|boilerplates?|scaffolds?)(?:-.+)?", re.I)
+MAIL_RE = re.compile(r"(?:.*[_.-])?(?:e-?mails?|mails?|mailers?)(?:[_.-].*)?")
+# Files of a site that a generator or WordPress builds: Jekyll, Hugo, Eleventy, Pelican.
+SITE_RE = re.compile(
+    r"(?:^|/)(?:_layouts|_includes)/|^(?:themes/[^/]+/)?layouts/|(?:^|/)pelicanconf\.py$"
+    r"|(?:^|/)(?:hugo\.\w+|theme\.(?:toml|json)|\.eleventy\.js|eleventy\.config\.\w+)$"
+)
+# A report has none of these.
+USED_RE = re.compile(r"<(?:nav|form|button|input|select)\b", re.I)
+STYLES = {".css", ".scss", ".sass", ".less", ".tcss"}  # the last one is of Textual
+PAGES = {".html", ".htm"}
+COMPONENTS = {".jsx", ".tsx", ".vue", ".svelte", ".astro", ".razor", ".cshtml"}
+COMPONENTS |= {".jsp", ".heex", ".leex", ".templ", ".gohtml", ".haml", ".slim", ".pug"}
+# These can also make settings or code: they count with HTML inside and a framework.
+TEMPLATES = {".erb", ".j2", ".jinja", ".jinja2", ".hbs", ".handlebars", ".mustache"}
+TEMPLATES |= {".ejs", ".njk", ".liquid", ".twig", ".tmpl", ".tpl", ".ftl", ".ftlh"}
+HTML_RE = re.compile(
+    r"<(?:!doctype html|html|body|div|main|section|nav|header|footer|form|table|ul|p"
+    r"|h[1-6]|span|button|input|a)[\s>]",
+    re.I,
+)
+# Components in a plain .js file, as many older React projects have them.
+JSX_RE = re.compile(r"(?:\breturn|=>)\s*(?:\(\s*)?<(?:[A-Za-z][\w.]*[\s/>]|>)")
+# Packages that draw web pages, for each stack.
+WEB_PACKAGES = {
+    "node": r"react-dom|next|gatsby|vue|nuxt|svelte|@sveltejs/kit|@angular/core|astro"
+    r"|solid-js|preact|lit|@remix-run/.+|@?react-router(?:-dom|/.+)?|electron"
+    r"|@tauri-apps/.+|@builder\.io/qwik",
+    "python": r"streamlit|gradio|dash|nicegui|reflex",
+    "rust": r"leptos|yew|dioxus",
+    "java": r".*vaadin.*",
+}
+# These also serve plain APIs, so the project needs pages of its own too.
+WEB_FRAMEWORKS = {
+    "node": r"express|fastify|koa|hono|@hapi/hapi|@nestjs/core|@adonisjs/.+"
+    r"|@11ty/eleventy",
+    "python": r"django|flask|fastapi|starlette|litestar|quart|tornado|bottle|pyramid"
+    r"|sanic|aiohttp",
+    "ruby": r"rails|sinatra|hanami|roda",
+    "php": r"laravel/.+|symfony/(?:framework|twig)-bundle|slim/.+",
+    "go": r"github\.com/(?:gin-gonic/gin|labstack/echo|gofiber/fiber|go-chi/chi"
+    r"|gorilla/mux|beego/beego|revel/revel)(?:/.*)?",
+    "rust": r"axum|actix-web|rocket|poem|warp|tide",
+    "java": r".*(?:thymeleaf|freemarker|qute|jte|spring-boot-starter-(?:web|mustache)).*",
+}
+# Packages that fill the screen of a terminal or ask with keys. A command line that only
+# prints, also in color, is none.
+TERMINAL_PACKAGES = {
+    "node": r"ink|(?:neo-)?blessed|terminal-kit|@opentui/.+|@clack/.+|prompts|enquirer"
+    r"|inquirer|@inquirer/.+",
+    "python": r"textual|urwid|prompt-toolkit|blessed|asciimatics|questionary"
+    r"|inquirer(?:py)?",
+    "rust": r"ratatui|cursive|tui|tuirealm|inquire|dialoguer",
+    # Many of these live on in forks with another owner.
+    "go": r"(?:github\.com/(?:charmbracelet/(?:bubbletea|bubbles|huh)"
+    r"|alecaivazis/survey|[^/]+/(?:tview|tcell|gocui|termbox-go|termui|promptui"
+    r"|go-prompt))|charm\.land/(?:bubbletea|bubbles|huh))(?:/.*)?",
+    "ruby": r"tty-prompt|curses",
+    "java": r"lanterna|jline.*",
+    "dotnet": r"terminal\.gui",
+}
+TERMINAL_JSX_RE = re.compile(r"ink|@opentui/.+")
+_JVM_TERMINAL = r"^import\s+(?:com\.googlecode\.lanterna|org\.jline)\b"
+# How the code of a file shows that it draws in a terminal. Some libraries, such as curses,
+# crossterm and Spectre.Console, are also only for colors: that alone does not count.
+TERMINAL_CODE = {
+    language: re.compile(pattern, re.M)
+    for language, pattern in {
+        "Python": r"^[ \t]*(?:from|import)\s+(?:textual|urwid|prompt_toolkit|blessed"
+        r"|asciimatics|questionary|inquirer|InquirerPy)\b"
+        r"|\bcurses\.(?:wrapper|initscr|newwin|newpad|panel|KEY_|A_[A-Z]|color_pair)"
+        r"|^[ \t]*from\s+curses\s+import\b.*\b(?:wrapper|initscr)\b",
+        "JavaScript/TypeScript": r"(?:\bfrom|\bimport|\bimport\(|\brequire\()\s*[\"']"
+        r"(?:ink|(?:neo-)?blessed|terminal-kit|@opentui/[^\"']+|@clack/[^\"']+|prompts"
+        r"|enquirer|inquirer|@inquirer/[^\"']+)[\"']",
+        "Rust": r"\b(?:ratatui|cursive|tui|tuirealm|inquire|dialoguer)::"
+        r"|\b(?:EnterAlternateScreen|enable_raw_mode|into_raw_mode)\b",
+        # Some projects keep a changed copy in a folder of their own.
+        "Go": rf"\"(?i:{TERMINAL_PACKAGES['go']}|[\w./-]+/(?:tview|tcell|gocui))\"",
+        "Ruby": r"\brequire\s*\(?\s*[\"'](?:tty-prompt|curses)[\"']",
+        "Java": _JVM_TERMINAL,
+        "Kotlin": _JVM_TERMINAL,
+        ".NET": r"\b(?:using|open)\s+Terminal\.Gui\b|\b(?:(?:Multi)?Selection|Text)Prompt<"
+        r"|\bAnsiConsole\.(?:Prompt|Ask|Confirm|Live)\b",
+        "C/C++": r"\b(?:initscr|newterm|endwin|newwin|wrefresh|wgetch|(?:mvw?|w)printw"
+        r"|(?:mvw?|w)addn?str|w?attro(?:n|ff)|wattrset)\s*\("
+        r"|^[ \t]*#[ \t]*include\s*[<\"](?:ftxui|notcurses)/",
+    }.items()
+}
+# Pages that are written in the language of the program.
+WEB_CODE = {
+    "Python": re.compile(
+        rf"^[ \t]*(?:from|import)\s+(?:{WEB_PACKAGES['python']})\b", re.M
+    ),
+    "Rust": re.compile(rf"\b(?:{WEB_PACKAGES['rust']})::"),
+    "JavaScript/TypeScript": re.compile(r"\bfrom\s*[\"']lit(?:/[^\"']+)?[\"']"),
+}
+# In a file that is only for working on the project, such a library is no interface.
+DEV_DIRS = {"script", "scripts", "tools", "hack", "ci", ".github"}
+DEV_DIRS |= {"extra", "extras", "contrib", "misc", "etc"}
+DEV_NAME_RE = re.compile(
+    r"(?:.*[_.-])?(?:dev|develop.*|tests?|docs?|lint|ci)(?:[_.-].*)?"
+)
+# What `missing_checks` asks for. In the singular: `is_declined` finds "tests" in a line
+# with "browser tests".
+INTERFACE_TESTS = {
+    "web": (
+        "browser test",
+        r"playwright|cypress|puppeteer|selenium|webdriver(?:io)?|wdio|testcafe"
+        r"|nightwatch|capybara|chromedp|go-rod|dusk|@vitest/browser",
+    ),
+    "terminal": (
+        "terminal test",
+        r"send-keys|capture-pane|pexpect|expectrl|go-expect|teatest|tui-test|ink-testing-library"
+        r"|(?:pytest-)?textual-snapshot|vhs",
+    ),
+}
+# Terminal tests that only the code of the tests shows. In other files, such as a form
+# for bug reports, the word tmux means nothing.
+SCREEN_TEST_RE = re.compile(
+    r"\basync with\b.{0,99}\brun_test\(|\bTestBackend\b|\b(?:pexpect|tmux)\b"
+    r"|\bpty\.(?:fork|openpty|spawn)\b"
+)
+UI_SKILL = "ui-testing"
+UI_CHECK = "interface check"  # contract.py asks for it: a look at what was changed
+BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+# What the agent needs to look at an interface: a name for it, the commands of which one
+# is enough, and how to get it.
+INTERFACE_TOOLS = {
+    "web": (
+        (
+            "google-chrome or chromium",
+            BROWSERS,
+            f"`python3 ~/.prime/agent/skills/{UI_SKILL}/browser.py install` prints the "
+            "command for this computer",
+        ),
+        (
+            "agent-browser",
+            ("agent-browser",),
+            f"`python3 ~/.prime/agent/skills/{UI_SKILL}/browser.py install`",
+        ),
+    ),
+    "terminal": (("tmux", ("tmux",), "system package `tmux`"),),
+}
 MAIN_SHARE = 0.1  # of the source files makes a language a main one
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_./-]*)\s*:(?![:=])", re.M)
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
@@ -386,7 +555,7 @@ def _read(path: Path) -> str | None:
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_READ:
             return None
         return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):  # a name that no file can have
         return None
 
 
@@ -1136,8 +1305,42 @@ def _twice(root: Path, wanted: dict[str, str]) -> list[dict[str, str]]:
     return twice
 
 
-def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
-    """What the project needs and this computer lacks."""
+def _agent_has(name: str) -> bool:
+    """Whether the agent can use this tool, which is its own and not one of the project."""
+    path = shutil.which(name) or shutil.which(Path.home() / ".local/bin" / name)
+    if path is None:
+        return False
+    # Nobody can drive a browser in a snap; the one of Ubuntu's package only starts that.
+    starts_snap = "/snap/bin/" in (_read(Path(path)) or "")
+    return Path(path).resolve().name != "snap" and not starts_snap
+
+
+def _interface_tools(
+    root: Path, seen: list[str], rows: Iterable[str]
+) -> list[dict[str, str]]:
+    """What the agent lacks to look at the interfaces of the project.
+
+    The tools are the agent's, so the project does not have to list them. It can: a row
+    in its table, also one with the version n/a, counts more.
+    """
+    if is_declined(root, UI_CHECK):
+        return []
+    return [
+        {
+            "tool": tool,
+            "version": "",
+            "install": install,
+            "needed_by": f"looking at its {kind} interface",
+        }
+        for kind in seen
+        for tool, names, install in INTERFACE_TOOLS[kind]
+        if set(names).isdisjoint(rows)
+        and not any(_agent_has(name) or is_declined(root, name) for name in names)
+    ]
+
+
+def tools(root: Path, found: list[dict[str, Any]], seen: list[str]) -> dict[str, Any]:
+    """What the project needs and this computer lacks; `seen` are its interfaces."""
     listed = listed_tools(root)
     rows = {row["tool"]: row for row in listed or []}
     wanted_of = {name: row["version"] for name, row in rows.items()}
@@ -1186,7 +1389,7 @@ def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
             )
     return {
         "listed": listed is not None,
-        "missing": missing,
+        "missing": [*missing, *_interface_tools(root, seen, rows)],
         "older": older,
         "twice": _twice(root, wanted_of),
         "unlisted": unlisted,
@@ -1218,6 +1421,9 @@ def is_declined(root: Path, name: str) -> bool:
     "linter" without a language stands for the linters of all languages.
     """
     declined = " ".join("\n".join(_decisions(root, "not wanted")).split())
+    # "browser tests" are not all "tests".
+    several = r"\b(browser test|terminal test|interface check)s\b"
+    declined = re.sub(several, r"\1", declined, flags=re.I)
     kind = re.escape(name.partition(" for ")[0])
     pattern = rf"(?<!\w)(?:{re.escape(name)}(?!\w)|{kind}(?!\w| for ))"
     return re.search(pattern, declined, re.I) is not None
@@ -1235,21 +1441,327 @@ def kept_as_it_is(root: Path) -> list[str]:
     return [name.removeprefix("./").casefold() for name in names if name]
 
 
-def _is_sample(name: PurePosixPath) -> bool:
+def _folders(name: PurePosixPath) -> tuple[str, ...]:
+    """The folders of a file without package names, such as com/example below java."""
     folders = name.parts[:-1]
-    # Below these, folders are package names, such as com/example.
     roots = [folders.index(root) for root in ("java", "kotlin") if root in folders]
-    folders = folders[: min(roots, default=len(folders))]
-    return not (SAMPLE_DIRS | FOREIGN_DIRS).isdisjoint(folders)
+    return folders[: min(roots, default=len(folders))]
+
+
+def _is_sample(name: PurePosixPath) -> bool:
+    return not (SAMPLE_DIRS | FOREIGN_DIRS).isdisjoint(_folders(name))
+
+
+def _is_unseen(name: PurePosixPath) -> bool:
+    """Tests, stories, samples, documents, and what is generated or of others."""
+    folders = [folder.lower() for folder in _folders(name)]
+    code = next((n for n, folder in enumerate(folders) if folder in CODE_DIRS), None)
+    return bool(
+        UNSEEN_DIRS.intersection(folders)
+        or DOC_DIRS.intersection(folders[:code])
+        or UNSEEN_FILE_RE.fullmatch(name.name)
+        or TEST_FILE_RE.fullmatch(name.name)
+    )
+
+
+def _packages(path: Path, every: bool = False) -> set[str]:
+    """The packages that a manifest names, without those only for working on the project,
+    unless `every` is set."""
+    text = _read(path) or ""
+    try:
+        if path.name in ("package.json", "composer.json"):
+            data = json.loads(text or "{}")
+            sections = ["dependencies", "optionalDependencies", "require"]
+            sections += ["devDependencies", "peerDependencies"] if every else []
+            names = {name for section in sections for name in data.get(section) or ()}
+            if every and data.get("name"):  # the library itself
+                names.add(data["name"])
+        elif path.name in ("pyproject.toml", "Cargo.toml"):
+            names = _toml_packages(tomllib.loads(text))
+        elif path.name == "go.mod":
+            lines = [line for line in text.splitlines() if "// indirect" not in line]
+            names = set(
+                re.findall(r"^[ \t]*(?:require\s+)?(\S+) v\d", "\n".join(lines), re.M)
+            )
+        elif path.suffix in (".txt", ".in"):
+            work = DEV_NAME_RE.fullmatch(path.stem)
+            names = set() if work else set(re.findall(r"^[\w.-]+", text, re.M))
+        elif path.name == "Gemfile":
+            names = set(re.findall(r"^[ \t]*gem\s+[\"']([^\"']+)", text, re.M))
+        elif path.name == "setup.py":
+            names = set(re.findall(r"[\"']([\w.-]+)(?=\s*[\[<>=~!;\"'])", text))
+        else:  # Maven, Gradle and .NET: every word
+            names = set(re.findall(r"[\w.-]+", text))
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return set()
+    return {str(name).lower().replace("_", "-") for name in names}
+
+
+def _toml_packages(data: dict[str, Any]) -> set[str]:
+    project = data.get("project") or {}
+    extras = project.get("optional-dependencies") or {}
+    lines = [
+        *(project.get("dependencies") or ()),
+        *(
+            line
+            for extra, more in extras.items()
+            if not DEV_NAME_RE.fullmatch(extra)
+            for line in more
+        ),
+    ]
+    poetry = (data.get("tool") or {}).get("poetry") or {}
+    itself = project.get("name") or (data.get("package") or {}).get("name")
+    targets = (data.get("target") or {}).values()  # of Cargo, such as cfg(unix)
+    return {
+        itself or "",  # such a library is about interfaces too
+        *(re.split(r"[^\w.-]", str(line).strip(), maxsplit=1)[0] for line in lines),
+        *(poetry.get("dependencies") or ()),
+        *(data.get("dependencies") or ()),
+        *(name for target in targets for name in target.get("dependencies") or ()),
+    }
+
+
+def _known(table: dict[str, str], stack: str, packages: set[str]) -> set[str]:
+    pattern = re.compile(table.get(stack, r"(?!)"))
+    return {name for name in packages if pattern.fullmatch(name)}
+
+
+def _drawn_in(root: Path, folder: PurePosixPath, known: dict[Any, str]) -> str:
+    """Where the components and pages in a folder appear: "web" or "terminal".
+
+    "" stands for a site with documents, a mobile app and a project that a generator
+    copies. The nearest package.json that says something counts. `known` remembers what
+    each folder says, for calls about many folders.
+    """
+    found = ""
+    for place in (folder, *folder.parents):
+        if place not in known:
+            known[place] = _says(root, place)
+        if known[place] == "hidden":
+            return ""
+        found = found or known[place]
+    return found.removeprefix("mobile") if found else "web"
+
+
+def _holds_projects(folder: Path) -> bool:
+    try:
+        return any((entry / "package.json").is_file() for entry in folder.iterdir())
+    except (OSError, ValueError):
+        return False
+
+
+def _says(root: Path, place: PurePosixPath) -> str:
+    """What one folder says about where its components appear; "" when it does not."""
+    here = root / place
+    site = SITE_FILES + (HUGO_FILES if place.parts else ())
+    packages = _packages(here / "package.json", every=True)
+    # A folder with templates of whole projects, or one such project.
+    copied = SCAFFOLD_RE.fullmatch(place.name) and (packages or _holds_projects(here))
+    if (
+        copied
+        or packages & SITE_PACKAGES
+        or any(os.path.exists(here / n) for n in site)
+    ):
+        return "hidden"
+    if "react-dom" not in packages:
+        if any(map(TERMINAL_JSX_RE.fullmatch, packages)):
+            return "terminal"
+        if "react-native" in packages:
+            return "mobile"
+    return "web" if _known(WEB_PACKAGES, "node", packages) else ""
+
+
+def _is_component(name: PurePosixPath) -> bool:
+    return name.suffix.lower() in COMPONENTS or name.name.endswith(".blade.php")
+
+
+def _is_page(name: PurePosixPath, text: str) -> bool:
+    """A page, or a template with HTML in it, but none for a mail."""
+    suffix = name.suffix.lower()
+    if any(map(MAIL_RE.fullmatch, name.parts[:-1])) or name.name.startswith("mailer."):
+        return False
+    html = ".html." in name.name or HTML_RE.search(text) is not None
+    return suffix in PAGES or (suffix in TEMPLATES and html)
+
+
+def _serves_pages(root: Path, folder: PurePosixPath) -> bool:
+    """Whether a manifest above this folder names a framework that can send pages. Go has
+    what it takes in its standard library."""
+    names = {n: stack for n, (stack, kind) in MANIFESTS.items() if "lock" not in kind}
+    names["requirements.txt"] = "python"
+    return any(
+        _known(WEB_FRAMEWORKS, stack, packages) or (stack == "go" and packages)
+        for place in (folder, *folder.parents)
+        for name, stack in names.items()
+        if stack in WEB_FRAMEWORKS and (packages := _packages(root / place / name))
+    )
+
+
+def is_ui_file(root: Path, path: str) -> bool:
+    """Whether a file, given relative to the root, says what a user sees in a browser or a
+    terminal.
+
+    A deleted file is judged by its name and the manifests above it.
+    """
+    name = PurePosixPath(path)
+    if name.is_absolute() or ".." in name.parts or _is_unseen(name):
+        return False
+    suffix = name.suffix.lower()
+    language = LANGUAGE_OF.get(suffix, "")
+    drawn = _is_component(name) or suffix in STYLES
+    if not drawn and suffix not in PAGES | TEMPLATES and language not in TERMINAL_CODE:
+        return False
+    text = _read(root / name) or ""
+    if GENERATED_RE.search(text[:GENERATED_HEAD]):
+        return False
+    if drawn or (suffix == ".js" and JSX_RE.search(text)):
+        return bool(_drawn_in(root, name.parent, {}))
+    if suffix in PAGES | TEMPLATES:
+        return (
+            _is_page(name, text)
+            and bool(_drawn_in(root, name.parent, {}))
+            and (suffix in PAGES or _serves_pages(root, name.parent))
+        )
+    tables = (TERMINAL_CODE, WEB_CODE)
+    return DEV_DIRS.isdisjoint(name.parts[:-1]) and any(
+        language in code and code[language].search(text) for code in tables
+    )
+
+
+Packages = list[tuple[str, set[str]]]  # those of each manifest, with its stack
+Drawn = Callable[[PurePosixPath], str]  # `_drawn_in` for the folders of one project
+
+
+def _own_packages(
+    root: Path, own: list[PurePosixPath], found: list[dict[str, Any]], drawn: Drawn
+) -> Iterator[tuple[str, set[str]]]:
+    """The packages that the program itself needs, with the stack of each manifest."""
+    stacks = {*WEB_FRAMEWORKS, *TERMINAL_PACKAGES}
+    known = {
+        PurePosixPath(item["path"]): item["stack"]
+        for item in found
+        if item["stack"] in stacks and "lockfile" not in item["kind"]
+    }
+    for name in own:
+        in_folder = name.parent.name == "requirements" and name.suffix in (
+            ".txt",
+            ".in",
+        )
+        stack = known.get(name) or ("python" if in_folder else "")
+        if stack and drawn(name.parent):
+            yield stack, _packages(root / name)
+
+
+def _has_web(
+    root: Path, own: list[PurePosixPath], packages: Packages, drawn: Drawn
+) -> bool:
+    if any(_known(WEB_PACKAGES, *entry) for entry in packages):
+        return True
+    folders = dict.fromkeys(name.parent for name in own if _is_component(name))
+    if any(drawn(folder) == "web" for folder in folders):
+        return True
+    pages = (name for name in own if name.suffix.lower() in PAGES | TEMPLATES)
+    shown = [
+        name
+        for name in islice(pages, MAX_CHECK_FILES)
+        if "mail" not in name.name.lower()
+        and _is_page(name, _read(root / name) or "")
+        and drawn(name.parent)
+    ]
+    if shown and any(_known(WEB_FRAMEWORKS, *entry) for entry in packages):
+        return True
+    # A program that writes reports can have a page with styles beside it too.
+    if shown and any(name.suffix.lower() in STYLES for name in own):
+        if any(SITE_RE.search(name.as_posix()) for name in own) or any(
+            USED_RE.search(_read(root / name) or "") for name in shown
+        ):
+            return True
+        code = islice((name for name in own if name.suffix == ".go"), MAX_CHECK_FILES)
+        if any('"html/template"' in (_read(root / name) or "") for name in code):
+            return True
+    return any(_is_start_page(root, name, own) for name in shown)
+
+
+def _is_start_page(root: Path, name: PurePosixPath, own: list[PurePosixPath]) -> bool:
+    """An index.html with a script or styles of its own: a page without a framework."""
+    if name.name.lower() not in ("index.html", "index.htm"):
+        return False
+    text = _read(root / name) or ""
+    if GENERATED_RE.search(text[:GENERATED_HEAD]) or re.search(
+        r"redoc|swagger", text, re.I
+    ):
+        return False
+    return re.search(r"<(?:script|style)\b", text, re.I) is not None or any(
+        other.suffix in STYLES | {".js"}
+        and ".config." not in other.name
+        and name.parent in other.parents
+        for other in own
+    )
+
+
+def _has_terminal(
+    root: Path, own: list[PurePosixPath], packages: Packages, drawn: Drawn
+) -> bool:
+    folders = dict.fromkeys(n.parent for n in own if n.suffix in (".jsx", ".tsx"))
+    if any(drawn(folder) == "terminal" for folder in folders):
+        return True
+    code = (name for name in own if LANGUAGE_OF.get(name.suffix) in TERMINAL_CODE)
+    only_scripts = False
+    for name in islice(code, MAX_CHECK_FILES):
+        pattern = TERMINAL_CODE[LANGUAGE_OF[name.suffix]]
+        if pattern.search(_read(root / name) or ""):
+            if DEV_DIRS.isdisjoint(name.parts[:-1]):
+                return True
+            only_scripts = True
+    return not only_scripts and any(
+        _known(TERMINAL_PACKAGES, *entry) for entry in packages
+    )
+
+
+def interfaces(
+    root: Path, files: list[PurePosixPath], found: list[dict[str, Any]]
+) -> list[str]:
+    """Which interfaces the project has for its users: "web", "terminal", both or none.
+
+    `found` are its manifests.
+    """
+    own = [name for name in files if not _is_unseen(name)]
+    drawn = partial(_drawn_in, root, known={})
+    packages = list(_own_packages(root, own, found, drawn))
+    seen = {"web": _has_web, "terminal": _has_terminal}
+    return [kind for kind, has in seen.items() if has(root, own, packages, drawn)]
+
+
+def _tests_a_screen(root: Path, own: list[PurePosixPath]) -> bool:
+    """Whether the code of a test uses a terminal. Rust has tests in its source files."""
+    tests = (
+        name
+        for name in own
+        if name.suffix in LANGUAGE_OF
+        and (
+            name.suffix == ".rs"
+            or TEST_FILE_RE.fullmatch(name.name)
+            or not TEST_DIRS.isdisjoint(name.parts[:-1])
+        )
+    )
+    return any(
+        SCREEN_TEST_RE.search(_read(root / name) or "")
+        for name in islice(tests, MAX_CHECK_FILES)
+    )
 
 
 def missing_checks(
-    root: Path, files: list[PurePosixPath], found: list[dict[str, Any]], more: list[str]
+    root: Path,
+    files: list[PurePosixPath],
+    found: list[dict[str, Any]],
+    more: list[str],
+    seen: list[str],
 ) -> tuple[list[str], bool]:
     """The usual checks that no file of the project names.
 
-    `more` are its CI files and hooks. A service that is only set up on a website, such
-    as the secret scanning of a hosting provider, cannot be seen here.
+    `more` are its CI files and hooks, `seen` its interfaces. A service that is only set
+    up on a website, such as the secret scanning of a hosting provider, cannot be seen
+    here.
 
     The second value says whether there is no secret scan and nobody declined one. It
     also counts for a project of only settings or documents, which is not asked to have
@@ -1273,6 +1785,7 @@ def missing_checks(
         rust = [name for name in own if name.suffix == ".rs"][:MAX_CHECK_FILES]
         if not any(RUST_TEST_RE.search(_read(root / name) or "") for name in rust):
             wanted["tests"] = r"(?!)"
+    wanted |= dict(INTERFACE_TESTS[kind] for kind in seen)
     wanted["secret scan"] = SCANS["secret scan"]
     if packages:
         wanted["vulnerability scan"] = SCANS["vulnerability scan"]
@@ -1294,6 +1807,8 @@ def missing_checks(
         if not missing or place is None:
             break
         text = _read(root / place) or ""
+    if "terminal test" in missing and _tests_a_screen(root, own):
+        del missing["terminal test"]
     no_secret_scan = "secret scan" in missing
     if not main and not packages:
         missing.pop("secret scan", None)
@@ -1305,7 +1820,8 @@ def find_missing_checks(root: Path) -> tuple[list[str], bool]:
     files, _ = list_files(root, True)
     hooks = [hook["path"] for hook in _hooks(root)["enabled"]]
     found = manifests(root, files)
-    return missing_checks(root, files, found, [*ci_files(root), *hooks])
+    seen = interfaces(root, files, found)
+    return missing_checks(root, files, found, [*ci_files(root), *hooks], seen)
 
 
 def docs(root: Path) -> dict[str, Any]:
@@ -1662,6 +2178,7 @@ def scan(
     omitted: dict[str, int] = {}
     files, skipped = list_files(root, is_git)
     found = manifests(root, files)
+    seen = interfaces(root, files, found)
     env = environment(root, is_git)
     env["changed_after"] = _cap(env["changed_after"], "environment_changes", omitted)
     git = git_info(root) if is_git else None
@@ -1675,17 +2192,18 @@ def scan(
         "manifests": _cap(found, "manifests", omitted, MAX_MANIFESTS),
         "ci": _cap(ci, "ci", omitted),
         "tests": _cap(tests_of(files), "tests", omitted),
+        "interfaces": seen,
         "scripts": _cap(scripts(root), "scripts", omitted),
         "agent_context": agent_context(root, files),
         "docs_sources": docs_sources(base) if with_docs_sources else None,
         "environment": env,
-        "tools": tools(root, found),
+        "tools": tools(root, found, seen),
         "mcp_servers": mcp_servers(root),
         "hook_off": hook_off(root, files, git["hooks"]) if git else "",
         "once_after_cloning": once_after_cloning(root),
         "asked": asked_before(root) if is_git else None,
         "other_agents": _cap(other_agents(root, files), "other_agents", omitted),
-        "missing_checks": missing_checks(root, files, found, [*ci, *hooks])[0],
+        "missing_checks": missing_checks(root, files, found, [*ci, *hooks], seen)[0],
         "not_judged": _main_languages(files, OTHER_LANGUAGES),
         "no_author": is_git and _git_out(root, "var", "GIT_AUTHOR_IDENT") is None,
         "docs": docs(root),
@@ -1894,6 +2412,9 @@ def render(result: dict[str, Any]) -> str:
         lines.append(f"  {item['path']} [{item['kind']}]{suffix}")
     lines.append(f"CI: {_join(result['ci'])}")
     lines.append(f"Tests: {_join(result['tests'])}")
+    if result["interfaces"]:
+        kinds = ", ".join(result["interfaces"])
+        lines.append(f"Interface: {kinds} (to run it and look at it: {UI_SKILL} skill)")
     lines.append(f"Executable scripts: {_join(result['scripts'])}")
     context = result["agent_context"]
     lines.append(f"Agent context files: {_join(context['files'])}")

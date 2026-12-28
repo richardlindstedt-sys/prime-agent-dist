@@ -1267,6 +1267,519 @@ class BasicCheckTests(Base):
         self.assertEqual(self.missing(), ["linter for Rust", "secret scan"])
 
 
+class InterfaceBase(Base):
+    """Projects as folders without Git, which is also the quickest way to test."""
+
+    def project(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp(dir=self.tmp))
+        for name, text in files.items():
+            write(root / name, text)
+        return root
+
+    def seen(self, files: dict[str, str]) -> list[str]:
+        root = self.project(files)
+        names, _ = repo_scan.list_files(root, False)
+        return repo_scan.interfaces(root, names, repo_scan.manifests(root, names))
+
+    def package(self, *names: str, section: str = "dependencies") -> str:
+        return json.dumps({section: dict.fromkeys(names, "1")})
+
+
+DEV = "devDependencies"
+PAGE = "<!doctype html><html><body><p>Hello</p></body></html>\n"
+CSS = "p { color: red }\n"
+
+
+class InterfaceTests(InterfaceBase):
+    """Whether a project has web pages or a terminal program for its users."""
+
+    def test_web_pages(self):
+        package, react = self.package, self.package("react", "react-dom")
+        spring = "<artifactId>spring-boot-starter-thymeleaf</artifactId>"
+        for name, files in {
+            "react": {"web/package.json": react},
+            "sveltekit": {
+                "package.json": package("@sveltejs/kit", section=DEV),
+                "src/routes/+page.svelte": "",
+            },
+            "electron": {
+                "package.json": package("electron", section=DEV),
+                "index.html": PAGE,
+                "renderer.js": "",
+            },
+            "components without a manifest": {"src/App.vue": ""},
+            "extension of a browser": {
+                "manifest.json": '{"manifest_version": 3}',
+                "popup.html": '<!doctype html><button id="a">Go</button>',
+                "popup.css": CSS,
+            },
+            "zola": {
+                "config.toml": "title = 'a'\n",
+                "templates/base.html": "<nav><a href='/'>Home</a></nav>",
+                "sass/site.scss": CSS,
+            },
+            "hugo with a theme": {
+                "themes/x/layouts/single.html": "<main>{{ .Content }}</main>",
+                "themes/x/assets/a.css": CSS,
+            },
+            "eleventy": {
+                "eleventy.config.js": "",
+                "content/index.njk": "<p>{{ title }}</p>",
+                "public/a.css": CSS,
+            },
+            "hugo": {"layouts/index.html": "{{ .Title }}", "assets/a.css": CSS},
+            "jekyll": {"_layouts/default.html": PAGE, "assets/main.scss": CSS},
+            "one file": {"index.html": f"{PAGE}<script>start()</script>"},
+            "streamlit": {"requirements.txt": "# UI\nstreamlit>=1.50\n"},
+            "gradio": {"pyproject.toml": '[project]\ndependencies = ["gradio[mcp]>5"]'},
+            "poetry": {"pyproject.toml": '[tool.poetry.dependencies]\ndash = "^3"\n'},
+            "django": {
+                "requirements/base.txt": "Django==5.2\n",
+                "shop/templates/shop/list.html": PAGE,
+            },
+            "flask": {
+                "setup.py": "setup(install_requires=['flask>=3'])",
+                "a.htm": PAGE,
+            },
+            "rails": {
+                "Gemfile": 'gem "rails", "~> 8.0"\n',
+                "app/views/docs/show.html.erb": "<%= @doc %>",
+            },
+            "laravel": {
+                "composer.json": '{"require": {"laravel/framework": "^12"}}',
+                "resources/views/welcome.blade.php": PAGE,
+            },
+            "express": {
+                "package.json": package("express", "ejs"),
+                "views/home.ejs": "<h1><%= title %></h1>",
+            },
+            "asp.net": {"Web/Web.csproj": "<Project/>", "Web/Pages/Index.cshtml": ""},
+            "spring": {
+                "pom.xml": spring,
+                "src/main/resources/templates/owners/list.html": PAGE,
+            },
+            "leptos": {"Cargo.toml": '[dependencies]\nleptos = "0.8"\n'},
+            "go without a framework": {
+                "go.mod": "module x\n\ngo 1.25\n",
+                "main.go": 'import (\n\t"html/template"\n)\n',
+                "ui/html/home.tmpl": "<main>{{.Title}}</main>",
+                "ui/static/main.css": CSS,
+            },
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.seen(files), ["web"])
+
+    def test_terminal_programs(self):
+        go = "module x\n\nrequire (\n\t{} v1.2.3\n)\n"
+        raw = "use crossterm::terminal::EnterAlternateScreen;\n"
+        for name, files in {
+            "textual": {"pyproject.toml": '[project]\ndependencies = ["textual>=8"]\n'},
+            "an extra": {
+                "pyproject.toml": "[project.optional-dependencies]\ntui = ['urwid']\n"
+            },
+            "prompts": {"requirements.txt": "prompt_toolkit==3\n"},
+            "curses": {"game.py": "import curses\n\ncurses.wrapper(main)\n"},
+            "ncurses": {
+                "src/main.c": "#include <ncurses.h>\nint main() { initscr(); }"
+            },
+            "ratatui": {"Cargo.toml": '[dependencies]\nratatui = "0.30"\n'},
+            "crossterm": {
+                "Cargo.toml": "[dependencies]\ntermimad = '0.34'\n",
+                "src/main.rs": raw,
+            },
+            "a part for one system": {
+                "Cargo.toml": "[target.'cfg(unix)'.dependencies]\ncursive = '1'\n"
+            },
+            "the library itself": {"pyproject.toml": '[project]\nname = "textual"\n'},
+            "bubble tea": {"go.mod": go.format("charm.land/bubbletea/v2")},
+            "a fork": {"go.mod": go.format("github.com/somebody/tcell/v3")},
+            "ink": {"package.json": self.package("ink", "react")},
+            "ink, bundled": {
+                "package.json": self.package("ink", section=DEV),
+                "src/app.tsx": "",
+            },
+            "inquirer": {
+                "package.json": self.package("inquirer"),
+                "bin/cli.js": "import inquirer from 'inquirer';\n",
+            },
+            "lanterna": {"build.gradle": "implementation 'com.x:lanterna:3.1'"},
+            "terminal.gui": {
+                "App.csproj": '<PackageReference Include="Terminal.Gui" Version="2" />'
+            },
+            "spectre.console": {
+                "App.csproj": '<PackageReference Include="Spectre.Console" />',
+                "Program.cs": "var a = AnsiConsole.Prompt(question);",
+            },
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.seen(files), ["terminal"])
+        both = {
+            "web/package.json": self.package("next"),
+            "cli/package.json": self.package("@clack/prompts"),
+        }
+        self.assertEqual(self.seen(both), ["web", "terminal"])
+
+    def test_what_is_no_interface_of_the_project(self):
+        package, site = self.package, {"index.html": PAGE, "app.js": "", "app.css": CSS}
+        flask = {"requirements.txt": "flask\n"}
+        django = {"requirements.txt": "django\n"}
+        doxygen = "<html><!-- Generated by Doxygen 1.14 --><script></script>"
+        mkdocs = '<meta name="generator" content="mkdocs-1.6"><script></script>'
+        for name, files in {
+            "nothing": {},
+            "only pages": {"report.html": PAGE, "data/page.html": PAGE},
+            "documents": {f"docs/{name}": text for name, text in site.items()},
+            "coverage": {f"htmlcov/{name}": text for name, text in site.items()},
+            "fixtures": {f"tests/data/{name}": text for name, text in site.items()},
+            "samples": {f"examples/one/{name}": text for name, text in site.items()},
+            "doxygen": {"html/index.html": doxygen},
+            "mkdocs": {"public/index.html": mkdocs},
+            "swagger": {"api/index.html": "<script src='swagger-ui.js'></script>"},
+            "docusaurus": {
+                "website/package.json": package("@docusaurus/core", "react-dom"),
+                "website/docusaurus.config.ts": "",
+                "website/src/pages/index.tsx": "",
+            },
+            "starlight": {
+                "package.json": package("astro", "@astrojs/starlight"),
+                "src/components/Hero.astro": "",
+            },
+            "vitepress": {
+                "package.json": package("vitepress", "vue"),
+                ".vitepress/config.ts": "",
+                "theme/Card.vue": "",
+            },
+            "hugo": {
+                "main.go": 'import "html/template"',
+                "site/hugo.toml": "",
+                **{f"site/layouts/{name}": text for name, text in site.items()},
+            },
+            "flask api": {**flask, "app.py": "import flask\n"},
+            "mail of flask": {**flask, "templates/emails/welcome.html": PAGE},
+            "mail of django": {
+                **django,
+                "templates/registration/password_reset_email.html": PAGE,
+            },
+            "rails api": {
+                "Gemfile": 'gem "rails"\n',
+                "app/views/layouts/mailer.html.erb": PAGE,
+            },
+            "settings from templates": {
+                **flask,
+                "deploy/templates/nginx.conf.j2": "listen {{ port }};\n",
+                "charts/app/templates/_helpers.tpl": '{{- define "name" -}}',
+            },
+            "ansible": {"roles/web/templates/index.html.j2": PAGE},
+            "code generator": {"plop/Component.tsx.hbs": "<div>{{name}}</div>"},
+            "a report in go": {
+                "go.mod": "module x\n",
+                "report.go": 'import "html/template"',
+                "report.html": PAGE,
+            },
+            "react native": {
+                "package.json": package("react", "react-native"),
+                "src/App.tsx": "",
+            },
+            "react library": {
+                "package.json": package("react-dom", section=DEV),
+                "src/store.ts": "",
+                "tests/store.test.tsx": "",
+                "src/Button.stories.tsx": "",
+            },
+            "project generator": {
+                "package.json": package("minimist"),
+                "template-react/package.json": package("react-dom"),
+                "template-react/src/App.tsx": "",
+                "templates/base/package.json": "{}",
+                "templates/extras/with-login.tsx": "",
+                "boilerplate/package.json": package("react-dom", "react-native"),
+                "boilerplate/app/index.tsx": "",
+            },
+            "command line": {
+                "pyproject.toml": '[project]\ndependencies = ["click", "rich"]\n',
+                "app.py": "import click, rich\n",
+            },
+            "writes documents": {
+                "pyproject.toml": '[project]\ndependencies = ["weasyprint", "jinja2"]\n',
+                "inv/templates/invoice.html": PAGE,
+                "inv/templates/invoice.css": CSS,
+            },
+            "curses for colors": {
+                "log.py": "import curses\n\ncurses.setupterm()\ncurses.tigetnum('a')\n"
+            },
+            "crossterm for colors": {
+                "Cargo.toml": '[dependencies]\ncrossterm = "0.29"\n',
+                "src/main.rs": "use crossterm::style::Stylize;\n",
+            },
+            "ratatui for tests": {"Cargo.toml": '[dev-dependencies]\nratatui = "1"\n'},
+            "indirect": {
+                "go.mod": "require charm.land/bubbletea/v2 v2.0.1 // indirect\n"
+            },
+            "tools of the developers": {
+                "package.json": package("inquirer"),
+                "scripts/release.js": "const inquirer = require('inquirer');\n",
+                "extra/reset.js": "import inquirer from 'inquirer';\n",
+                "requirements-dev.txt": "questionary\n",
+                "pyproject.toml": "[dependency-groups]\ndev = ['prompt-toolkit']\n"
+                "[project.optional-dependencies]\ndev = ['textual']\n",
+            },
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.seen(files), [])
+
+    def test_a_manifest_that_cannot_be_read_stops_nothing(self):
+        for name, text in (
+            ("package.json", "[1]"),
+            ("package.json", '{"dependencies": 3, "name": ["ink"]}'),
+            ("package.json", '{"dependencies": ' + "[" * 100_000),
+            ("pyproject.toml", "project = 1\n"),
+            ("pyproject.toml", '[project]\noptional-dependencies = ["a"]\n'),
+            ("Cargo.toml", "[target]\nx = 1\n"),
+            ("Cargo.toml", "\0"),
+        ):
+            with self.subTest(name=name, text=text[:40]):
+                root = self.project({name: text, "a.tsx": ""})
+                own = [PurePosixPath("a.tsx"), PurePosixPath(name)]
+                found = [{"path": name, "stack": "node", "kind": "package.json"}]
+                self.assertEqual(repo_scan.interfaces(root, own, found), ["web"])
+
+    def test_the_files_that_say_what_a_user_sees(self):
+        jsx = (
+            "export default function App() {\n  return (\n    <div>Hi</div>\n  );\n}\n"
+        )
+        generated = "// Code generated by x. DO NOT EDIT.\n"
+        root = self.project(
+            {
+                "package.json": self.package("react-dom", "express"),
+                "src/Login.jsx": "",
+                "src/theme.scss": "",
+                "src/App.js": jsx,
+                "src/docs/Help.tsx": "",
+                "src/invoice.html": "<p>Invoices, generated by the system</p>",
+                "views/home.hbs": "<h1>{{title}}</h1>",
+                "ui/screen.py": "    from textual.app import App\n",
+                "ui/app.tcss": "Screen {}",
+                "ui/dashboard.py": "import streamlit as st\n",
+                "cmd/view.go": 'import tea "charm.land/bubbletea/v2"\n',
+                # From here on it is something else.
+                "src/state.js": "export const add = (a, b) => a < b;\n",
+                "src/api.ts": "",
+                "src/Login.test.jsx": "",
+                "src/Login.stories.tsx": "",
+                "src/jquery.min.css": "",
+                "src/tailwind.css": "/*! tailwindcss v4.1.0 | MIT */",
+                "docs/Help.tsx": "",
+                "vendor/a.css": "",
+                "views/settings.hbs": "port={{port}}\n",
+                "views/mails/welcome.html": PAGE,
+                "app.py": "import click\n",
+                "scripts/ask.py": "import questionary\n",
+                "cmd/gen.go": f'{generated}import "charm.land/bubbletea/v2"\n',
+                "README.md": "<p>",
+                "mobile/package.json": self.package("react-native"),
+                "mobile/App.tsx": "",
+            }
+        )
+        names, _ = repo_scan.list_files(root, False)
+        found = [str(name) for name in names if repo_scan.is_ui_file(root, str(name))]
+        expected = ["cmd/view.go", "src/App.js", "src/Login.jsx", "src/docs/Help.tsx"]
+        expected += ["src/invoice.html", "src/theme.scss", "ui/app.tcss"]
+        expected += ["ui/dashboard.py", "ui/screen.py", "views/home.hbs"]
+        self.assertEqual(sorted(found), expected)
+
+    def test_a_deleted_file_is_judged_by_its_name(self):
+        root = self.project({"requirements.txt": "flask\n"})
+        for path, expected in (
+            ("src/Old.tsx", True),
+            ("gone/old.css", True),
+            ("templates/old.html", True),
+            ("templates/old.html.j2", True),
+            ("templates/old.conf.j2", False),
+            ("tests/old.html", False),
+            ("old.py", False),
+        ):
+            with self.subTest(path):
+                self.assertIs(repo_scan.is_ui_file(root, path), expected)
+
+    def test_a_strange_file_takes_no_time(self):
+        """Without care, a search in one of these takes minutes."""
+        root = self.project(
+            {
+                "a.py": "\n" * 900_000,
+                "b.js": "return" + " " * 900_000,
+                "c.go": '"' + '\\"abc/' * 100_000,
+                "test_d.py": "async with " * 80_000,
+                "go.mod": "\n" * 900_000,
+            }
+        )
+        names, _ = repo_scan.list_files(root, False)
+        found = repo_scan.manifests(root, names)
+        self.assertEqual(repo_scan.interfaces(root, names, found), [])
+        self.assertFalse(repo_scan.is_ui_file(root, "b.js"))
+        self.assertFalse(repo_scan._tests_a_screen(root, names))
+
+    def test_odd_paths_are_no_ui_files(self):
+        root = self.project({"folder.py/x": "", "folder.html/x": ""})
+        (root / "loop.html").symlink_to("loop.html")
+        for path in ("", ".", "/", "/etc/x.html", "../x.html", "folder.py", "a/", "\n"):
+            with self.subTest(path):
+                self.assertFalse(repo_scan.is_ui_file(root, path))
+        for path in (
+            "a\0/b.css",
+            f"{'x' * 300}/a.tsx",
+            "\udcff\ud800.html",
+            "loop.html",
+            "\0/templates/a.tsx",
+        ):
+            with self.subTest(ascii(path)[:20]):
+                repo_scan.is_ui_file(root, path)
+        self.assertTrue(repo_scan.is_ui_file(root / "missing", "a.css"))
+
+
+class InterfaceCheckTests(InterfaceBase):
+    """The test and the tools that an interface needs."""
+
+    TABLE = "# Environment\n\n## Tools\n\n| Tool | Version | Install |\n|---|---|---|\n"
+    WEB = {"package.json": '{"dependencies": {"next": "16"}}', "app/page.tsx": ""}
+    TERMINAL = {
+        "pyproject.toml": '[project]\ndependencies = ["textual"]\n',
+        "app.py": "from textual.app import App\n",
+    }
+
+    def missing(self, files: dict[str, str]) -> list[str]:
+        root = self.project(files)
+        names, _ = repo_scan.list_files(root, False)
+        found = repo_scan.manifests(root, names)
+        seen = repo_scan.interfaces(root, names, found)
+        more = repo_scan.ci_files(root)
+        return repo_scan.missing_checks(root, names, found, more, seen)[0]
+
+    def test_an_interface_needs_a_test_of_its_own(self):
+        self.assertIn("browser test", self.missing(self.WEB))
+        self.assertIn("terminal test", self.missing(self.TERMINAL))
+        for name, text in (
+            ("e2e/package.json", self.package("@playwright/test", section=DEV)),
+            ("requirements-dev.txt", "selenium\n"),
+            ("cypress.config.ts", ""),
+            (".github/workflows/ci.yml", "- run: npx playwright test\n"),
+        ):
+            with self.subTest(name):
+                self.assertNotIn("browser test", self.missing({**self.WEB, name: text}))
+        for name, text in (
+            ("requirements-dev.txt", "pytest-textual-snapshot\n"),
+            ("scripts/check", "tmux send-keys -t app q\n"),
+            ("tests/test_app.py", "    async with app.run_test(size=(80, 24)) as p:\n"),
+            ("test_app.py", 'subprocess.run(["tmux", "-L", "x"])\n'),
+        ):
+            with self.subTest(name):
+                files = {**self.TERMINAL, name: text}
+                self.assertNotIn("terminal test", self.missing(files))
+        rust = {
+            "Cargo.toml": '[dependencies]\nratatui = "0.30"\n',
+            "src/main.rs": "ratatui::init();\n",
+        }
+        self.assertIn("terminal test", self.missing(rust))
+        rust["src/ui.rs"] = "let t = Terminal::new(TestBackend::new(80, 24));\n"
+        self.assertNotIn("terminal test", self.missing(rust))
+
+    def test_other_tests_and_words_are_no_test_of_the_interface(self):
+        both = {**self.WEB, **self.TERMINAL}
+        both["tests/test_app.py"] = "def run_test():\n    pass\n"
+        both["tests/page.test.tsx"] = "import { render } from '@testing-library/react';"
+        both[".github/ISSUE_TEMPLATE/bug.md"] = "Do you use tmux?\n"
+        both["README.md"] = "playwright, pexpect\n"
+        found = self.missing(both)
+        self.assertNotIn("tests", found)
+        self.assertLess(found.index("browser test"), found.index("terminal test"))
+
+    def test_a_no_declines_only_the_check_that_it_names(self):
+        files = {**self.WEB, **self.TERMINAL}
+        every = {"tests", "browser test", "terminal test"}
+        self.assertLessEqual(every, set(self.missing(files)))
+        for text, declined in (
+            ("browser test", {"browser test"}),
+            ("browser tests", {"browser test"}),
+            ("Terminal test", {"terminal test"}),
+            ("terminal tests (no time)", {"terminal test"}),
+            ("tests", {"tests"}),
+            ("terminal tests, browser\n  tests", {"browser test", "terminal test"}),
+            ("tests, browser test, terminal test", every),
+        ):
+            with self.subTest(text):
+                files["ENVIRONMENT.md"] = f"# Environment\n\nNot wanted: {text}\n"
+                self.assertEqual(every - set(self.missing(files)), declined)
+
+    def needs(self, root: Path, *commands: str) -> list[str]:
+        """What the scan asks for on a computer that has only these commands."""
+        with tempfile.TemporaryDirectory(prefix="fake-tools-") as folder:
+            for name in commands:
+                write(Path(folder) / name, "#!/bin/sh\nexit 9\n", 0o755)
+            for name in ("git", "node", "python3"):
+                (Path(folder) / name).symlink_to(shutil.which(name) or "/bin/true")
+            with mock.patch.dict(os.environ, PATH=folder):
+                result = repo_scan.scan(root)
+        self.assertNotIn("agent-browser", result["tools"]["unlisted"])
+        self.assertNotIn("tmux", result["tools"]["unlisted"])
+        return repo_scan.needs(result)[0]
+
+    def test_the_tools_for_looking_at_an_interface(self):
+        root = self.project(self.WEB)
+        browser, agent = self.needs(root)
+        start = "tool google-chrome or chromium (for looking at its web interface); "
+        self.assertTrue(browser.startswith(f"{start}install: `python3 ~/.pr"), browser)
+        self.assertTrue(browser.endswith("prints the command for this computer"))
+        self.assertEqual(
+            agent,
+            "tool agent-browser (for looking at its web interface); install: "
+            "`python3 ~/.prime/agent/skills/ui-testing/browser.py install`",
+        )
+        self.assertEqual(self.needs(root, "chromium-browser", "agent-browser"), [])
+        # Its folder can be missing in PATH. A copy in the project is not the agent's.
+        write(root / "node_modules/.bin/agent-browser", "", 0o755)
+        self.assertEqual(self.needs(root, "google-chrome"), [agent])
+        write(self.home / ".local/bin/agent-browser", "", 0o755)
+        self.assertEqual(self.needs(root, "google-chrome"), [])
+        # A row of the project counts more, and so does a no.
+        row = "| chromium | n/a | the CI has it |\n"
+        no = "\nNot wanted: agent-browser\n"
+        write(root / "ENVIRONMENT.md", f"{self.TABLE}{row}{no}")
+        self.assertEqual(self.needs(root), [])
+
+        root = self.project(self.TERMINAL)
+        tmux = "tool tmux (for looking at its terminal interface); install: "
+        self.assertEqual(self.needs(root), [f"{tmux}system package `tmux`"])
+        self.assertEqual(self.needs(root, "tmux"), [])
+        for text, found in (
+            ("interface checks", []),
+            ("terminal test", self.needs(root)),
+        ):
+            write(root / "ENVIRONMENT.md", f"{self.TABLE}\nNot wanted: {text}\n")
+            self.assertEqual(self.needs(root), found)
+
+    def test_a_browser_in_a_snap_is_of_no_use(self):
+        folder = self.tmp / "bin"
+        write(folder / "snap", "", 0o755)
+        (folder / "chromium").symlink_to("snap")
+        write(folder / "chromium-browser", "exec /snap/bin/chromium\n", 0o755)
+        write(folder / "google-chrome", "exec /opt/google/chrome/chrome\n", 0o755)
+        with mock.patch.dict(os.environ, PATH=str(folder)):
+            found = [name for name in repo_scan.BROWSERS if repo_scan._agent_has(name)]
+        self.assertEqual(found, ["google-chrome"])
+
+    def test_the_scan_names_the_interface_in_one_line(self):
+        for files, line in (
+            (self.WEB, "Interface: web (to run it and look at it: ui-testing skill)"),
+            ({"app.py": "", "package.json": "{}"}, ""),
+        ):
+            with self.subTest(line):
+                result = repo_scan.scan(self.project(files))
+                shown = repo_scan.render(result)
+                found = [x for x in shown.splitlines() if "nterface" in x[:12]]
+                self.assertEqual(found, [line] if line else [])
+                self.assertEqual("ui-testing" in shown, bool(line))
+                self.assertEqual("browser" in shown, bool(line))
+
+
 class EnvironmentFileTests(Base):
     def lines(self) -> list[str]:
         out = io.StringIO()

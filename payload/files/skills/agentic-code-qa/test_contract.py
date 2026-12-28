@@ -29,6 +29,7 @@ if str(SKILL_DIR) not in sys.path:
 import contract  # noqa: E402
 
 SCRIPT = SKILL_DIR / "contract.py"
+REAL_DRIFT_SCRIPT = contract.DRIFT_SCRIPT
 FIXED_NOW = datetime.fromisoformat("2026-12-25T10:00:00+00:00")
 GIT_REDIRECTS = (
     "GIT_DIR",
@@ -98,6 +99,11 @@ class Base(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
         os.environ["HOME"] = str(self.home)
+        # What a change leaves behind has its own tests: DriftTests.
+        self.script = self.tmp / "project_drift.py"
+        patcher = mock.patch.object(contract, "DRIFT_SCRIPT", self.script)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def write(self, path: str, text: str, executable: bool = False) -> Path:
         full = self.repo / path
@@ -912,7 +918,7 @@ class ReportListTests(Base):
     def test_short_report_names_what_is_not_met_or_not_run(self):
         self.new("demo", "runs", "looks good", "deploys", "is fast", "old", "later")
         path = ".prime/agent/contracts/2026-12-25-demo.json"
-        self.here("run", "demo", "c1", "--", "true")
+        self.here("run", "demo", "c1", "--", "test", "1")
         self.set("demo", "c2", "passed", "opened the page at 400 px")
         self.set("demo", "c3", "blocked", "needs an account")
         self.set("demo", "c4", "failed", "takes 9 s")
@@ -930,7 +936,7 @@ class ReportListTests(Base):
                 "- c6 open: later",
             ],
         )
-        self.here("run", "demo", "c2,c3,c4,c5,c6", "--", "true")
+        self.here("run", "demo", "c2,c3,c4,c5,c6", "--", "test", "1")
         done = f"Demo: 6 of 6 criteria are met ({path})\n"
         self.assertEqual(self.here("report", "demo", "--short"), (0, done, ""))
         # Another clone has no record of what ran, but the evidence shows it.
@@ -942,15 +948,15 @@ class ReportListTests(Base):
             self.ok("--repo", str(self.repo), "report", "demo", "--short"),
         )
         # That does not change when the first check runs here.
-        self.here("run", "demo", "c2", "--", "true")
+        self.here("run", "demo", "c2", "--", "test", "1")
         out = self.here("report", "demo", "--short")[1]
         self.assertEqual(out.count("\n- "), 1)
         self.assertIn("- c6 stated, not run: later (looked at it)", out)
         # Evidence with that form that was entered here is no run.
-        evidence = self.report()["criteria"][0]["evidence"].replace("true", "make")
+        evidence = self.report()["criteria"][0]["evidence"].replace("test", "make")
         self.set("demo", "c1", "passed", evidence)
         out = self.here("report", "demo", "--short")[1]
-        self.assertIn("- c1 stated, not run: runs (`make`: exit 0", out)
+        self.assertIn("- c1 stated, not run: runs (`make 1`: exit 0", out)
         # For other scripts nothing changes.
         self.assertEqual(self.report("demo", "--short"), self.report("demo"))
 
@@ -959,7 +965,7 @@ class ReportListTests(Base):
         commit_all(self.repo)
         self.plan("new", "demo", {**PLAN, "criteria": PLAN["criteria"][:1]})
         self.set("demo", "c2", "n/a", "small project")
-        self.here("run", "demo", "c1", "--", "true")
+        self.here("run", "demo", "c1", "--", "test", "1")
         self.write("app.py", "x = 2\n")
         code, out, err = self.here("report", "demo", "--short")
         self.assertEqual(code, 1)
@@ -1403,8 +1409,8 @@ class PlanTests(Base):
             ("run", "x"),
             ("run", "x", "c1"),
             ("run", "x", "c1", "--"),
-            ("run", "x", "--", "true"),
-            ("run", "x", "--again", "--", "true"),
+            ("run", "x", "--", "test", "1"),
+            ("run", "x", "--again", "--", "test", "1"),
             ("run", "x", "c1", "--again"),
         ):
             err = io.StringIO()
@@ -1694,6 +1700,12 @@ class GateCriterionTests(Base):
                 self.assertIn("project checks: the search failed", warnings)
 
 
+ENVIRONMENT = (
+    "# Environment\n\n## Target\n\nLinux\n\n## Tools\n\n| Tool | Version | Install |\n"
+    "| --- | --- | --- |\n\n## Commands\n\nTest: `make test`\n"
+)
+
+
 class EnvironmentFileTests(Base):
     def setUp(self):
         super().setUp()
@@ -1721,7 +1733,7 @@ class EnvironmentFileTests(Base):
 
     def test_it_does_not_show_that_the_request_is_met(self):
         self.plan("new", "demo", PLAN)
-        self.write("ENVIRONMENT.md", "Runs anywhere.\n")
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
         self.set("demo", "c1", "n/a")
         self.set("demo", "c2", "n/a")
         self.set("demo", "c3", "passed")
@@ -1778,7 +1790,7 @@ class EnvironmentFileTests(Base):
         report = self.report()
         self.assertFalse(report["ok"])
         self.assertIn("is not in the root of the project", report["gaps"][0])
-        self.write("ENVIRONMENT.md", "Runs anywhere.\n")
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
         self.assertTrue(self.report()["ok"])
         git(self.repo, "add", contract.CONTRACTS_DIR)
         gaps = self.report("demo", "--staged")["gaps"]
@@ -1786,11 +1798,39 @@ class EnvironmentFileTests(Base):
         git(self.repo, "add", "ENVIRONMENT.md")
         self.assertTrue(self.report("demo", "--staged")["ok"])
 
+    def test_a_new_file_needs_the_form_that_the_scripts_read(self):
+        self.write("AGENTS.md", "Be nice.\n")
+        commit_all(self.repo)
+        self.plan("new", "demo", PLAN)
+        self.write("ENVIRONMENT.md", "# Environment\n\n## Overview\n\nLinux\n")
+        self.set("demo", "c1,c2,c3", "passed")
+        gaps = self.report()["gaps"]
+        self.assertIn("ENVIRONMENT.md: no heading ## Target, ## Tools", gaps[0])
+        self.assertIn("not ours: ## Overview", gaps[0])
+        self.assertIn("AGENTS.md: does not name ENVIRONMENT.md", gaps[1])
+        broken = mock.patch.object(contract, "SCAN_SCRIPT", self.tmp / "missing.py")
+        with broken:
+            report = self.report()
+        self.assertTrue(report["ok"])
+        self.assertIn("ENVIRONMENT.md still holds: File", "\n".join(report["warnings"]))
+        self.write("AGENTS.md", "Read ENVIRONMENT.md first.\n")
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
+        self.assertEqual(self.report()["gaps"], [])
+        # The user can want another form, and a file from before keeps its own.
+        other = "# Setup\n\nKept as it is: ENVIRONMENT.md (the form of the team)\n"
+        self.write("ENVIRONMENT.md", other)
+        self.assertEqual(self.report()["gaps"], [])
+        self.write("ENVIRONMENT.md", "# Setup\n")
+        self.assertFalse(self.report()["ok"])
+        commit_all(self.repo)
+        self.write("ENVIRONMENT.md", "# Setup\n\nLinux\n")
+        self.assertEqual(self.report()["gaps"], [])
+
     def test_the_criterion_ages_only_with_files_that_say_where_it_runs(self):
         self.write("Dockerfile", "FROM a\n")
         commit_all(self.repo)
         self.plan("new", "demo", PLAN)
-        self.write("ENVIRONMENT.md", "Runs in a container.\n")
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
         self.set("demo", "c1,c3", "passed", "looked at it")
         self.write("app.py", "x = 1\n")
         (warning,) = self.report()["warnings"]
@@ -1803,8 +1843,8 @@ class EnvironmentFileTests(Base):
             self.report()["warnings"][1],
         )
         with mock.patch.object(contract, "SCAN_SCRIPT", self.tmp / "missing.py"):
-            (warning,) = self.report()["warnings"]
-        self.assertIn("cannot tell whether files changed: FileNotFound", warning)
+            warnings = self.report()["warnings"]
+        self.assertIn("cannot tell whether files changed: FileNotFound", warnings[0])
 
     def test_removing_the_file_keeps_the_contract_open(self):
         self.start()
@@ -1834,7 +1874,543 @@ class EnvironmentFileTests(Base):
             ):
                 report = self.report()
                 self.assertTrue(report["ok"])
-                self.assertIn("ENVIRONMENT.md still holds", report["warnings"][-1])
+                self.assertIn(
+                    "ENVIRONMENT.md still holds", "\n".join(report["warnings"])
+                )
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+class LookTests(Base):
+    """A changed interface needs somebody who looked at it."""
+
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("src/Login.tsx", "export const Login = () => <p>Hello</p>\n")
+        self.write("api.py", "x = 1\n")
+        self.write(".gitignore", "shots/\n")
+        commit_all(self.repo)
+        self.new("demo", "the button is green", "tests pass")
+        self.set("demo", "c1", "passed")
+
+    def edit(self, text: str, path: str = "src/Login.tsx") -> None:
+        self.write(path, f"export const Page = () => <p>{text}</p>\n")
+
+    def picture(self, content: bytes | str = "1", name: str = "a.png") -> str:
+        """A new picture; text stands for the pixels."""
+        path = self.tmp / name
+        path.write_bytes(
+            PNG + content.encode() if isinstance(content, str) else content
+        )
+        return str(path)
+
+    def look(self, *pictures: str, ids: str = "c2", status: str = "passed"):
+        seen = [word for picture in pictures for word in ("--seen", picture)]
+        return self.here(
+            "set", "demo", ids, status, "--evidence", "the button is green", *seen
+        )
+
+    def gaps(self, *extra: str) -> list[str]:
+        return self.report("demo", *extra)["gaps"]
+
+    def test_a_changed_page_needs_a_look_at_how_it_is_now(self):
+        self.set("demo", "c2", "passed")
+        self.assertEqual(self.gaps(), [])
+        self.edit("one")
+        (gap,) = self.gaps()
+        self.assertTrue(gap.startswith("src/Login.tsx changed, but nobody"), gap)
+        self.assertIn("`contract.py set demo <criterion> passed --seen", gap)
+        self.assertFalse(self.report()["ok"])
+        self.assertEqual(self.look(self.picture("one"))[0], 0)
+        self.assertTrue(self.report()["ok"])
+        # Other code does not matter, and the look outlives a new statement about it.
+        self.write("api.py", "x = 2\n")
+        self.assertTrue(self.report()["ok"])
+        self.set("demo", "c2", "passed", "still green")
+        self.assertTrue(self.report()["ok"])
+        self.edit("two")
+        self.edit("new", "src/New.tsx")
+        self.assertIn("src/Login.tsx, src/New.tsx changed", self.gaps()[0])
+        self.assertEqual(self.look(self.picture("two"))[0], 0)
+        self.assertEqual(self.gaps(), [])
+        (self.repo / "src/New.tsx").unlink()
+        self.assertIn("src/New.tsx changed", self.gaps()[0])
+
+    def test_only_a_criterion_that_is_not_open_counts(self):
+        self.edit("one")
+        self.assertEqual(self.look(self.picture(), status="failed")[0], 0)
+        self.assertEqual(len(self.gaps()), 1)
+        self.assertEqual(self.look(self.picture())[0], 0)
+        self.assertEqual(self.gaps(), [])
+        self.here("set", "demo", "c2", "pending")
+        self.assertEqual(len(self.gaps()), 1)
+        # A check that proves the same criterion does not undo the look.
+        self.here("run", "demo", "c2", "--", "test", "1")
+        self.assertEqual(self.gaps(), [])
+
+    def test_formats(self):
+        self.edit("one")
+        for name, content in {
+            "a.jpg": b"\xff\xd8\xff\xe0 1",
+            "a.gif": b"GIF89a 1",
+            "a.webp": b"RIFF\x0a\x00\x00\x00WEBPVP8 ",
+            "a": PNG,
+            "screen.txt": "\u250c Menu \u2510\n".encode(),
+            "screen": b"\x1b[1mMenu\x1b[0m\n",
+        }.items():
+            with self.subTest(name=name):
+                code, _, err = self.look(self.picture(content, name))
+                self.assertEqual((code, err), (0, ""))
+        for name, content in {
+            "b.png": b"I looked at it",
+            "b.svg": b"<svg/>",
+            "b.txt": b" \n",
+            "b": b"\x00\x01",
+            "b.bin": b"\xff\xfe",
+        }.items():
+            with self.subTest(name=name):
+                code, _, err = self.look(self.picture(content, name))
+                self.assertEqual(code, 1)
+                self.assertIn("is no picture (PNG, JPEG, GIF or WebP)", err)
+
+    def test_a_refused_picture_changes_nothing(self):
+        self.edit("one")
+        old = self.picture("old", "old.png")
+        os.utime(old, (1, 1))
+        large = self.tmp / "large.png"
+        with large.open("wb") as file:
+            file.write(PNG)
+            file.truncate(contract.PICTURE_MB * 1_000_000 + 1)
+        self.write("shot.png", "")
+        self.write("shots/a.png", "").write_bytes(PNG)
+        before = self.report()["criteria"]
+        for seen, message in (
+            ((str(self.tmp / "gone.png"),), "there is no file"),
+            ((str(self.tmp),), "there is no file"),
+            ((old,), "is older than the last change of src/Login.tsx; look"),
+            ((self.picture("1"), old), "is older than"),
+            ((str(large),), "has more than 20 MB"),
+            ((str(self.repo / "shot.png"),), "is inside the project"),
+            (("none", self.picture("1")), "pictures or `none`, not both"),
+        ):
+            with self.subTest(message=message):
+                code, _, err = self.look(*seen)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+        self.assertEqual(self.report()["criteria"], before)
+        self.assertEqual(self.look(str(self.repo / "shots/a.png"))[0], 0)
+
+    def test_the_picture_of_an_older_state_does_not_count_again(self):
+        self.edit("one")
+        shot = self.picture("same")
+        self.assertEqual(self.look(shot)[0], 0)
+        # Nothing on the page changed, so other criteria can have the same picture.
+        self.assertEqual(self.look(shot, ids="c1,c2")[0], 0)
+        self.edit("two")
+        again = self.picture("same", "again.png")
+        code, _, err = self.look(again)
+        self.assertEqual(code, 1)
+        self.assertIn("again.png shows the same as before the interface changed", err)
+        self.assertIn("`--seen none`", err)
+        self.assertEqual(len(self.gaps()), 1)
+        # The other size can look as before: one new picture is enough.
+        self.assertEqual(self.look(self.picture("new", "new.png"), again)[0], 0)
+        self.edit("one")
+        self.assertEqual(self.look(self.picture("same", "again.png"))[0], 0)
+
+    def test_nothing_to_see_needs_a_reason(self):
+        self.edit("one")
+        code, _, err = self.here("set", "demo", "c2", "passed", "--seen", "none")
+        self.assertEqual(code, 1)
+        self.assertIn("requires --evidence", err)
+        self.assertEqual(len(self.gaps()), 1)
+        self.assertEqual(self.look("none")[0], 0)
+        self.assertEqual(self.gaps(), [])
+        self.edit("two")
+        self.assertEqual(len(self.gaps()), 1)
+
+    def test_without_a_way_to_look_only_the_criterion_stays_blocked(self):
+        self.edit("one")
+        self.here("set", "demo", "c2", "blocked", "--evidence", "no browser")
+        self.assertFalse(self.report()["only_blocked"])
+        self.assertEqual(self.look("none", status="blocked")[0], 0)
+        self.assertTrue(self.report()["only_blocked"])
+        self.edit("two")
+        self.assertTrue(self.report()["only_blocked"])
+
+    def test_staged_looks_only_at_the_staged_files(self):
+        self.edit("one")
+        self.set("demo", "c2", "passed")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.gaps("--staged"), [])
+        git(self.repo, "add", "src")
+        self.assertEqual(len(self.gaps("--staged")), 1)
+        self.edit("other work", "src/Other.tsx")
+        self.look(self.picture())
+        self.assertEqual(self.gaps("--staged"), [])
+        self.edit("two")
+        self.assertEqual(self.gaps("--staged"), [])
+        self.assertEqual(len(self.gaps()), 1)
+        git(self.repo, "add", "src")
+        self.assertEqual(len(self.gaps("--staged")), 1)
+
+    def test_a_commit_of_a_part_needs_no_new_look(self):
+        self.edit("one")
+        self.edit("one", "src/Other.tsx")
+        self.look(self.picture())
+        git(self.repo, "add", "src/Login.tsx")
+        git(self.repo, "commit", "-q", "-m", "part")
+        self.assertEqual(self.gaps(), [])
+        # Everybody sees the page that was taken back, too.
+        self.edit("two")
+        commit_all(self.repo)
+        self.assertEqual(self.gaps(), [])
+        self.edit("three", "src/Other.tsx")
+        self.assertIn("src/Login.tsx, src/Other.tsx changed", self.gaps()[0])
+
+    def test_what_others_changed_is_not_asked_for_in_a_merge(self):
+        git(self.repo, "switch", "-qc", "theirs")
+        self.edit("theirs", "src/Theirs.tsx")
+        commit_all(self.repo)
+        git(self.repo, "switch", "-q", "main")
+        self.write("api.py", "x = 2\n")
+        commit_all(self.repo)
+        git(self.repo, "merge", "-q", "--no-commit", "--no-ff", "theirs")
+        self.assertEqual(self.gaps(), [])
+        self.assertEqual(self.gaps("--staged"), [])
+        self.edit("both", "src/Theirs.tsx")
+        self.assertEqual(len(self.gaps()), 1)
+
+    def test_a_terminal_program(self):
+        self.write("menu.py", "import curses\n\ncurses.wrapper(print)\n")
+        self.assertIn("menu.py changed", self.gaps()[0])
+        self.look(self.picture("Menu\n".encode(), "screen.txt"))
+        self.assertEqual(self.gaps(), [])
+
+    def test_a_project_can_switch_it_off(self):
+        self.edit("one")
+        self.write("ENVIRONMENT.md", "Not wanted: interface check (a prototype)\n")
+        self.assertEqual(self.gaps(), [])
+
+    def test_a_project_without_an_interface_sees_nothing(self):
+        self.write("api.py", "x = 2\n")
+        self.write("docs/index.html", "<html>")
+        self.write("tests/page.tsx", "")
+        self.assertEqual(self.report()["gaps"], [])
+        self.assertEqual(self.report()["warnings"][1:], [])
+        # A look is welcome also when no file shows that it was needed.
+        self.assertEqual(self.look(self.picture())[0], 0)
+
+    def test_without_git_nothing_is_asked_or_stored(self):
+        self.repo = self.tmp / "plain"
+        self.edit("one")
+        self.new("demo", "works", "tested")
+        self.set("demo", "c1", "passed")
+        self.assertEqual(self.look(self.picture())[0], 0)
+        self.assertEqual(self.look(self.picture("text".encode()))[0], 1)
+        report = self.report()
+        self.assertEqual((report["ok"], report["warnings"]), (True, []))
+
+    def test_a_broken_scanner_only_warns(self):
+        self.edit("one")
+        broken = self.tmp / "repo_scan.py"
+        for text in (None, "raise SystemExit(3)", "is_ui_file = 1"):
+            if text is not None:
+                broken.write_text(text, encoding="utf-8")
+            with (
+                self.subTest(text=text),
+                mock.patch.object(contract, "SCAN_SCRIPT", broken),
+            ):
+                code, _, err = self.look(self.picture())
+                self.assertEqual(code, 0)
+                self.assertIn("cannot tell what the look is about", err)
+                report = self.report()
+                self.assertTrue(report["ok"])
+                self.assertIn(
+                    "warning: cannot tell whether somebody looked at the interface",
+                    "\n".join(report["warnings"]),
+                )
+
+    def test_a_look_that_cannot_be_stored_warns(self):
+        self.edit("one")
+        (self.repo / ".git" / contract.SEEN_DIR).write_text("in the way")
+        code, _, err = self.look(self.picture())
+        self.assertEqual(code, 0)
+        self.assertIn("cannot remember that you looked", err)
+        self.assertEqual(self.report()["open"], [])
+        self.assertEqual(len(self.gaps()), 1)
+
+    def test_the_reviewer_gets_the_pictures_of_the_present_state(self):
+        def pictures() -> list[str]:
+            repo = contract.find_repo(self.repo)
+            return contract.pictures(repo, "2026-12-25-demo.json")
+
+        self.assertEqual(pictures(), [])
+        self.edit("one")
+        old = self.picture("old", "old.png")
+        self.look(old)
+        self.assertEqual(pictures(), [old])
+        self.edit("two")
+        self.assertEqual(pictures(), [])
+        wide, narrow = self.picture("w", "wide.png"), self.picture("n", "narrow.png")
+        self.look(wide, narrow)
+        self.assertEqual(pictures(), [wide, narrow])
+        self.picture("overwritten", "wide.png")
+        self.assertEqual(pictures(), [narrow])
+        Path(narrow).unlink()
+        self.assertEqual(pictures(), [])
+        with mock.patch.object(contract, "SCAN_SCRIPT", self.tmp / "missing.py"):
+            self.assertEqual(pictures(), [])
+        # Nothing about them is in the contract, which others get.
+        self.assertNotIn("wide.png", json.dumps(self.report()))
+
+    def test_looks_go_with_their_contract(self):
+        self.edit("one")
+        self.look(self.picture("same"))
+        (looks,) = (self.repo / ".git" / contract.SEEN_DIR).iterdir()
+        (self.repo / contract.CONTRACTS_DIR / looks.name).unlink()
+        self.new("demo", "works", "tested")
+        self.assertFalse(looks.exists())
+
+
+class DriftTests(Base):
+    """What project_drift.py finds. Here a small script stands for it."""
+
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+        self.drift('[("Go has no linter", ["linter", "Go"])]')
+
+    def drift(self, gaps: str, snapshot: str = '{"languages": ["Python"]}') -> None:
+        self.script.write_text(
+            f"def snapshot(root):\n    return {snapshot}\n"
+            f"def gaps(root, staged, before):\n    return {gaps}\n",
+            encoding="utf-8",
+        )
+
+    def done(self) -> None:
+        self.new("demo", "works", "second")
+        self.write("main.go", "package main\n")
+        self.set("demo", "c1", "passed")
+        self.set("demo", "c2", "passed")
+
+    def state(self) -> dict:
+        (path,) = (self.repo / ".git" / contract.NEXT_DIR).glob("*-demo.json")
+        return json.loads(path.read_text())
+
+    def test_a_gap_stays_until_one_criterion_has_all_its_words(self):
+        self.done()
+        report = self.report()
+        self.assertEqual((report["ok"], report["gaps"]), (False, ["Go has no linter"]))
+        self.assertIn("Go has no linter", report["markdown"])
+        self.set("demo", "c1", "passed", "the linter is there")
+        self.set("demo", "c2", "passed", "Go is there; the category is right")
+        self.assertEqual(len(self.report()["gaps"]), 1)
+        for status in ("passed", "n/a", "blocked"):
+            self.set("demo", "c2", status, "golangci-lint is one of the linters for GO")
+            with self.subTest(status=status):
+                self.assertEqual(self.report()["gaps"], [])
+        self.set("demo", "c2", "failed", "no linter for Go")
+        self.assertEqual(len(self.report()["gaps"]), 1)
+
+    def test_only_the_evidence_settles_a_finding(self):
+        item = {"for": "r1", "text": "the linters pass", "check": "golangci-lint, Go"}
+        plan = {**PLAN, "criteria": [*PLAN["criteria"], item]}
+        self.plan("new", "demo", plan)
+        self.write("main.go", "package main\n")
+        self.assertIn("Go has no linter", self.report()["gaps"])
+        self.set("demo", "c3", "passed")  # its text has the words too
+        self.assertIn("Go has no linter", self.report()["gaps"])
+        self.set("demo", "c3", "passed", "no linter for Go: the user said no")
+        self.assertNotIn("Go has no linter", self.report()["gaps"])
+
+    def test_that_a_command_ran_is_no_reason(self):
+        self.drift("[('old', ['scripts/check', 'npm run'])]")
+        self.done()
+        self.write("scripts/check", "#!/bin/sh\n")
+        check = ("sh", "scripts/check", "npm run")
+        code, _, err = self.here("run", "demo", "c1", "--", *check)
+        self.assertEqual((code, self.report()["gaps"]), (0, ["old"]), err)
+        # Evidence by hand is one, but it takes the place of a check that can run again.
+        given = ("--evidence", "scripts/check keeps npm run for the old site")
+        _, _, err = self.here("set", "demo", "c1", "passed", *given)
+        self.assertIn("replaced the result of a command for c1", err)
+        self.assertIn("contract.py add demo --criterion", err)
+        self.assertEqual(self.report()["gaps"], [])
+        _, _, err = self.here("set", "demo", "c1", "passed", *given)
+        self.assertNotIn("replaced", err)
+
+    def test_many_findings_are_cut_after_the_settled_ones(self):
+        self.drift('[(f"old {n}", [f"old-{n}-x"]) for n in range(25)]')
+        self.done()
+        gaps = self.report()["gaps"]
+        self.assertEqual(len(gaps), contract.GAPS_SHOWN)
+        self.assertEqual(gaps[-1], "old 19. And 5 more like these")
+        self.set("demo", "c1", "passed", " ".join(f"old-{n}-x" for n in range(20)))
+        gaps = self.report()["gaps"]
+        self.assertEqual(gaps, [f"old {n}" for n in range(20, 25)])
+
+    def test_a_gap_without_words_or_with_signs_in_them(self):
+        self.drift('[("a\\nb", []), ("old name", ["docs/a+b.md", ".nvmrc"])]')
+        self.done()
+        self.assertEqual(self.report()["gaps"], ["a b", "old name"])
+        self.set("demo", "c1", "passed", "(docs/a+b.md) names .nvmrc on purpose")
+        self.assertEqual(self.report()["gaps"], ["a b"])
+
+    def test_it_gets_the_project_as_it_was_and_what_to_look_at(self):
+        self.drift('[(f"{root.name} {staged} {before}", ["x"])]')
+        self.done()
+        (gap,) = self.report()["gaps"]
+        self.assertEqual(gap, "repo False {'languages': ['Python']}")
+        # Without a change nothing can be left behind.
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.report("demo", "--staged")["gaps"], [])
+        git(self.repo, "add", "main.go")
+        self.assertIn("repo True {'lang", self.report("demo", "--staged")["gaps"][0])
+        shutil.rmtree(self.repo / ".git" / contract.NEXT_DIR)
+        self.assertEqual(self.report()["gaps"], ["repo False None"])
+
+    def test_the_real_script_works_with_this_one(self):
+        with mock.patch.object(contract, "DRIFT_SCRIPT", REAL_DRIFT_SCRIPT):
+            tool = self.write("tools/export.py", "print(1)\n")
+            self.write("README.md", "Run `python3 tools/export.py`.\n")
+            commit_all(self.repo)
+            self.new("demo", "works")
+            tool.rename(tool.with_name("save.py"))
+            self.set("demo", "c1", "passed")
+            report = self.report()
+            self.assertEqual(report["warnings"], [])
+            (gap,) = report["gaps"]
+            self.assertIn("README.md", gap)
+            self.set("demo", "c1", "passed", gap)
+            self.assertEqual(self.report()["gaps"], [])
+
+    def test_a_broken_script_only_warns(self):
+        self.write("app.py", "x = 2\n")
+        for text in (
+            "raise SystemExit(3)",
+            "x = (",
+            "gaps = snapshot = 1",
+            "def snapshot(root):\n    return {1, 2}\n"
+            "def gaps(root, staged, before):\n    return [1]\n",
+        ):
+            self.script.write_text(text, encoding="utf-8")
+            with self.subTest(text=text):
+                code, _, err = self.here(
+                    "new", "demo", "--title", "T", "--criterion", "works"
+                )
+                self.assertEqual(code, 0)
+                self.assertIn("warning: cannot note how the project is now", err)
+                self.assertIsNone(self.state()["project"])
+                self.set("demo", "c1", "passed")
+                report = self.report()
+                self.assertTrue(report["ok"])
+                self.assertIn("leaves something behind: ", report["warnings"][-1])
+                (self.repo / contract.CONTRACTS_DIR / "2026-12-25-demo.json").unlink()
+
+    def test_without_the_script_or_git_nothing_is_said(self):
+        self.script.unlink()
+        self.done()
+        report = self.report()
+        self.assertEqual((report["ok"], report["warnings"]), (True, []))
+        self.drift("[1]")
+        self.repo = self.tmp / "plain"
+        self.repo.mkdir()
+        self.done()
+        report = self.report()
+        self.assertEqual((report["ok"], report["warnings"]), (True, []))
+
+
+class SimilarTaskTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+
+    def earlier(self, day: str, slug: str) -> str:
+        """A finished task; its contract is deleted with the next one. The commit."""
+        folder = self.repo / contract.CONTRACTS_DIR
+        for old in folder.glob("*.json"):
+            old.unlink()
+        self.new(slug, now=datetime.fromisoformat(f"{day}T10:00:00+00:00"))
+        with mock.patch.dict(os.environ, GIT_COMMITTER_DATE=f"{day}T11:00:00+00:00"):
+            commit_all(self.repo, slug)
+        return git(self.repo, "rev-parse", "--short", "HEAD").strip()
+
+    def start(self, slug: str) -> tuple[list[dict], str]:
+        """What `new` stores for next_step.py, and what it says."""
+        code, _, err = self.here("new", slug, "--title", "T", "--criterion", "works")
+        self.assertEqual(code, 0, err)
+        (path,) = (self.repo / ".git" / contract.NEXT_DIR).glob(f"2026-12-25-{slug}.*")
+        notes = [line for line in err.splitlines() if "tasks like this" in line]
+        return json.loads(path.read_text())["similar"], "".join(notes)
+
+    def test_a_task_that_came_twice_is_named_with_its_commits(self):
+        first = self.earlier("2026-10-01", "update-dependencies")
+        self.assertEqual(self.start("dependency-update"), ([], ""))
+        second = self.earlier("2026-11-02", "update-npm-dependencies-2")
+        similar, note = self.start("update-dependencies")
+        self.assertEqual(
+            similar,
+            [
+                {
+                    "name": "2026-11-02-update-npm-dependencies-2.json",
+                    "commit": second,
+                },
+                {"name": "2026-10-01-update-dependencies.json", "commit": first},
+            ],
+        )
+        self.assertIn(f"2026-10-01-update-dependencies (`git show {first}`)", note)
+        self.assertIn("make them a script", note)
+
+    def test_contracts_that_are_not_committed_count_too(self):
+        for day in ("2026-12-01", "2026-12-02"):
+            now = datetime.fromisoformat(f"{day}T10:00:00+00:00")
+            self.new(f"release-v1-{day[-1]}", now=now)
+        similar, note = self.start("release-v1-3")
+        self.assertEqual([item["commit"] for item in similar], ["", ""])
+        self.assertIn("2026-12-02-release-v1-2, 2026-12-01-release-v1-1.", note)
+
+    def test_parts_of_one_day_and_old_tasks_are_no_task_that_comes_back(self):
+        self.earlier("2025-11-01", "release-v1-1")
+        self.earlier("2026-12-20", "release-v1-2")
+        self.earlier("2026-12-20", "release-v1-3")
+        self.earlier("2026-12-25", "release-v1-4")
+        self.assertEqual(self.start("release-v1-5"), ([], ""))
+
+    def test_which_tasks_are_alike(self):
+        for one, other, alike in (
+            ("update-dependencies", "update-dependencies-2026-12", True),
+            ("update-dependencies", "update-npm-dependencies", True),
+            ("release-v1-2", "release-v2-0-1", True),
+            ("release-2026-11-30", "release", True),
+            ("add-customer-report-for-may", "add-customer-report-for-june", True),
+            ("fix-login-error", "fix-logout-error", False),
+            ("update-dependencies", "update-docs", False),
+            ("release-v1-2", "release-notes-page", False),
+            ("add-user-export", "add-order-export", False),
+            # Only the number of the issue says what these are about.
+            ("fix-1234", "fix-1240", False),
+            ("app-18437", "app-18555", False),
+            ("2026-1", "2026-2", False),
+        ):
+            earlier = [f"2026-0{month}-01-{other}.json" for month in (1, 2)]
+            with (
+                self.subTest(one=one, other=other),
+                mock.patch.object(contract, "worktree_names", return_value=earlier),
+            ):
+                repo = contract.Repo(self.tmp, False)
+                found = contract.similar_tasks(repo, one, "2026-12-25")
+                self.assertEqual(len(found), 2 if alike else 0)
+
+    def test_without_a_history(self):
+        self.repo = init_repo(self.tmp / "fresh")
+        self.assertEqual(self.start("release"), ([], ""))
 
 
 class SkillExampleTests(Base):
@@ -1902,6 +2478,12 @@ class RunTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("as separate words", out)
         self.assertIn("`'no-such-command -q'`: exit 127", self.criterion(1)["evidence"])
+        (locked := self.tmp / "locked").mkdir(mode=0o000)
+        path = f"{locked}{os.pathsep}{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            out = self.run_check("c1", "no-such-command")[1]
+        self.assertIn("there is no program 'no-such-command'", out)
+        self.assertIn("exit 127", self.criterion(1)["evidence"])
         self.write("data.txt", "x")
         self.run_check("c1", "./data.txt")
         self.assertIn("exit 126", self.criterion(1)["evidence"])
@@ -1909,7 +2491,7 @@ class RunTests(Base):
         self.assertIn("ended by signal 9", self.criterion(1)["evidence"])
 
     def test_json(self):
-        code, out, _ = self.here("--json", "run", "demo", "c2", "--", "echo", "hi")
+        code, out, _ = self.here("--json", "run", "demo", "c2", "--", "printf", "hi")
         data = json.loads(out)
         self.assertEqual((code, data["ok"], data["warnings"]), (0, True, []))
         self.assertEqual(
@@ -1919,7 +2501,7 @@ class RunTests(Base):
                     "criteria": ["c2"],
                     "status": "passed",
                     "exit_code": 0,
-                    "evidence": "`echo hi`: exit 0, 2026-12-25 10:00:00",
+                    "evidence": "`printf hi`: exit 0, 2026-12-25 10:00:00",
                     "output": "hi",
                 }
             ],
@@ -1936,7 +2518,7 @@ class RunTests(Base):
             "--",
             "sh",
             "-c",
-            'ls; echo "$1"',
+            'ls; printf "$1"',
             "sh",
             "$HOME; `id`",
         )
@@ -1948,7 +2530,7 @@ class RunTests(Base):
         folder = self.write("sub/marker", "").parent
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "run", "demo", "c1", "--"]
-            + ["sh", "-c", "ls; cat"],
+            + ["sh", "-c", "ls && cat"],
             input="typed\n",
             cwd=folder,
             capture_output=True,
@@ -1956,7 +2538,9 @@ class RunTests(Base):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(proc.stdout.startswith("marker\nc1 passed: `sh -c 'ls; cat'`"))
+        self.assertTrue(
+            proc.stdout.startswith("marker\nc1 passed: `sh -c 'ls && cat'`")
+        )
         self.assertIn(" in sub: exit 0", proc.stdout)
 
     def test_only_the_last_lines_are_shown(self):
@@ -1966,7 +2550,7 @@ class RunTests(Base):
             ["(last 40 lines)", *(str(n) for n in range(61, 101))],
         )
         one_line = "head -c 300000 /dev/zero | tr '\\0' x"
-        _, out, _ = self.run_check("c1", "sh", "-c", one_line)
+        _, out, _ = self.run_check("c1", "bash", "-o", "pipefail", "-c", one_line)
         self.assertLess(len(out), contract.OUTPUT_BYTES + 1000)
 
     def test_a_background_process_does_not_hang_it(self):
@@ -1979,7 +2563,7 @@ class RunTests(Base):
     def test_evidence_names_no_folder_of_this_computer_and_stays_short(self):
         self.run_check(
             "c1",
-            "echo",
+            "printf",
             f"{self.repo}/app.py",
             f"--root={self.repo}",
             f"{self.home}/x",
@@ -1990,11 +2574,11 @@ class RunTests(Base):
         )
         self.assertEqual(
             self.criterion(1)["evidence"],
-            r"`echo ./app.py --root=. ~/x -I~/include /home/site/wwwroot "
+            r"`printf ./app.py --root=. ~/x -I~/include /home/site/wwwroot "
             r"'C:\Users\anna\z' 'two lines'`: exit 0, 2026-12-25 10:00:00",
         )
         self.assertNotIn(str(self.tmp), self.path.read_text(encoding="utf-8"))
-        self.run_check("c1", "echo", "x" * 5000)
+        self.run_check("c1", "printf", "x" * 5000)
         evidence = self.criterion(1)["evidence"]
         self.assertLessEqual(len(evidence), contract.TEXT_MAX)
         self.assertIn("...`: exit 0", evidence)
@@ -2002,7 +2586,7 @@ class RunTests(Base):
     def test_the_report_has_the_whole_command_that_the_evidence_cuts(self):
         script = f"cd {self.home}\n# {'x' * 200}\necho '```' \x1b[0m; exit 0"
         self.run_check("c1,c3", "sh", "-c", script)
-        self.run_check("c2", "echo", "short")
+        self.run_check("c2", "printf", "short")
         self.assertNotIn("exit 0'", self.path.read_text(encoding="utf-8"))
         report = self.report()
         quoted = shlex.quote(script.replace(str(self.home), "~").replace("\x1b", " "))
@@ -2024,11 +2608,11 @@ class RunTests(Base):
 
     def test_the_whole_command_works_when_it_is_copied(self):
         self.write("a/b/x.py", "")
-        script = f"cat {self.repo}/app.py | cut -d'\t' -f1 # {'y' * 200}"
+        script = f"cat {self.repo}/app.py | grep -c '\t*x' # {'y' * 200}"
         folder = str(self.repo / "a/b")
         self.cli("--repo", folder, "run", "demo", "c1", "--", "sh", "-c", script)
         evidence = self.criterion(1)["evidence"]
-        self.assertIn("`sh -c 'cat ../../app.py | cut -d", evidence)
+        self.assertIn("`sh -c 'cat ../../app.py | grep -c", evidence)
         whole = shlex.quote(script.replace(str(self.repo), "../.."))
         self.assertIn(f"\n```\nsh -c {whole}\n```\n", self.report()["markdown"])
 
@@ -2061,25 +2645,25 @@ class RunTests(Base):
 
     def test_a_long_path_does_not_hide_the_check(self):
         path = f"{self.home}/bin:/mnt/c/Program Files/x{':/a/b' * 60}:/usr/bin:/bin"
-        self.run_check("c1", "env", f"PATH={path}", "true", "check")
+        self.run_check("c1", "env", f"PATH={path}", "test", "check")
         start = "~/bin:/mnt/c/Program Files/x:"
         self.assertRegex(
             self.criterion(1)["evidence"],
-            rf"^`env 'PATH={start}[/ab:]*\.\.\.' true check`: exit 0",
+            rf"^`env 'PATH={start}[/ab:]*\.\.\.' test check`: exit 0",
         )
         self.assertIn(
-            f"env 'PATH={path}' true".replace(str(self.home), "~"),
+            f"env 'PATH={path}' test".replace(str(self.home), "~"),
             self.report()["markdown"],
         )
         path = path.replace(" ", "")
-        script = f"export PATH=/usr/bin:/bin:{path}; true check"
+        script = f"export PATH=/usr/bin:/bin:{path}; test check"
         self.run_check("c1", "sh", "-c", script)
         self.assertRegex(
             self.criterion(1)["evidence"],
-            r"^`sh -c 'export PATH=/usr/bin:/bin:\S+\.\.\.; true check'`: exit 0",
+            r"^`sh -c 'export PATH=/usr/bin:/bin:\S+\.\.\.; test check'`: exit 0",
         )
-        self.run_check("c1", "env", "PATH=/usr/bin:/bin", "true")
-        self.assertIn("`env PATH=/usr/bin:/bin true`", self.criterion(1)["evidence"])
+        self.run_check("c1", "env", "PATH=/usr/bin:/bin", "test", "1")
+        self.assertIn("`env PATH=/usr/bin:/bin test 1`", self.criterion(1)["evidence"])
         self.assertNotIn("whole command", self.report()["markdown"])
 
     def test_refused_commands_do_not_run(self):
@@ -2112,6 +2696,82 @@ class RunTests(Base):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.records().exists())
 
+    def test_a_command_that_hides_a_failure_does_not_run(self):
+        before = self.path.read_bytes()
+        for command, found in (
+            ("true", "true"),
+            ("env A=1 /bin/true", "true"),
+            ("echo done", "echo"),
+            ("sh -c :", ":"),
+            ("bash -c 'pytest -q 2>&1 | tail -5'", "| tail"),
+            ("bash -lc 'pytest | tee log.txt'", "| tee"),
+            ("bash -c 'pytest | grep -v x | head -3 && echo ok'", "| head"),
+            ("bash -c 'for f in *; do t $f; done | LC_ALL=C sort'", "| sort"),
+            ("bash -c '(cd web && npm test) |& cat'", "| cat"),
+            ("timeout 9 bash -ec 'npm ci; npm test | tail'", "| tail"),
+            ("env A=1 sh -c 'pytest || true'", "|| true"),
+            ("sh -c 'set -e; pytest || :'", "|| :"),
+            ("sh -c 'test -f x && echo yes || echo no >&2'", "|| echo"),
+            ("sh -c 'pytest; true'", "; true"),
+            ("sh -c 'pytest > log; tail -5 log'", "; tail"),
+            ("sh -c 'pytest > log 2>&1\\ncat log'", "; cat"),
+            ("sh -c 'pytest; echo exit=$?'", "; echo"),
+            ("sh -c 'pytest\nx=$(date; exit)\necho \"exit $?\" # end'", "; echo"),
+        ):
+            command = command.replace("\\n", "\n")
+            with self.subTest(command=command):
+                code, out, err = self.run_check("c1", *shlex.split(command))
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(f"not run, because `{found}` ends with exit code 0", err)
+        self.assertEqual(self.path.read_bytes(), before)
+        _, _, err = self.run_check("c1", "sh", "-c", "pytest | tail")
+        self.assertIn("only the last 40 lines of the output are shown anyway", err)
+        self.assertIn("bash -o pipefail -c", err)
+
+    def test_a_command_that_can_fail_runs(self):
+        for command in (
+            "pytest -k 'true | tail'",
+            "sh tests/run.sh | true",
+            "bash -c 'pytest'",
+            "bash -c 'pytest | grep -q passed'",
+            "bash -c \"pytest | awk '/FAILED/{exit 1}'\"",
+            "bash -c 'sort names | sort -c'",
+            "bash -c \"cat log | sed '/FAILED/q1'\"",
+            "bash -o pipefail -c 'pytest | tail'",
+            "bash -euo pipefail -c 'pytest | tail'",
+            "bash -c 'set -o pipefail; pytest | tee log'",
+            "bash -c 'pytest | tee log; exit ${PIPESTATUS[0]}'",
+            "bash -c 'pytest | tee log; grep -q passed log'",
+            "sh -c 'pytest && echo done'",
+            "sh -c 'pytest || exit 1; echo done'",
+            "sh -c 'set -e; pytest; echo done'",
+            "sh -c 'set -eu\npytest\necho done'",
+            "bash -ec 'pytest; echo done'",
+            "bash -o errexit -c 'pytest; echo done'",
+            "sh -c 'if grep -r TODO src; then false; else echo none; fi'",
+            "sh -c 'pytest || { echo failed; false; }'",
+            "sh -c 'test \"$(git tag | tail -1)\" = v1'",
+            "sh -c 'grep \"a; true\" file'",
+            "sh -c 'grep a\\|tail file'",
+            "sh -c 'cat file'",
+            "sh -c 'pytest > log && tail -5 log'",
+            "sh -c 'pytest > log; code=$?; tail log; exit $code'",
+            "sh -c 'cat a > b; sort b > c'",
+            "sh -c 'sort a > b; sort -c b'",
+            "sh -c 'case $x in y) exit 1;; esac; echo done'",
+            "sh -c 'case $(cat v) in 1) exit 1;; esac; echo done'",
+            "sh -c 'pytest > log || { tail log; exit 1; }; cat log'",
+            "sh -c 'echo text > /dev/full'",
+            "sh -c 'python3 - <<X\nimport app; true\nX\n'",
+            "sh -c '# only a comment'",
+            "env -i",
+            "bash script.sh",
+            "bash",
+        ):
+            command = command.replace("\\n", "\n")
+            with self.subTest(command=command):
+                contract.refuse_hidden_failure(shlex.split(command))
+
     def test_a_folder_outside_the_repository_is_refused(self):
         redirect = {
             "GIT_DIR": str(self.repo / ".git"),
@@ -2126,7 +2786,7 @@ class RunTests(Base):
         self.assertEqual(self.runs(), [])
 
     def test_an_interrupted_check_changes_nothing(self):
-        self.run_check("c1", "true")
+        self.run_check("c1", "test", "1")
         before = self.path.read_bytes()
         # A shell starts background jobs with this signal ignored; undo that.
         handler = signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -2152,11 +2812,11 @@ class RunTests(Base):
     def test_details_stay_in_the_git_directory(self):
         self.write("app.py", "x = 2\n")
         self.write("new.py", "")
-        self.run_check("c1", "true", str(self.home))
+        self.run_check("c1", "test", str(self.home))
         self.assertEqual(set(self.criterion(1)), {"id", "text", "status", "evidence"})
         record = json.loads(self.records().read_text())["c1"]
         self.assertEqual(set(record), contract.RUN_KEYS)
-        self.assertEqual(record["argv"], ["true", str(self.home)])
+        self.assertEqual(record["argv"], ["test", str(self.home)])
         self.assertEqual(record["head"], git(self.repo, "rev-parse", "HEAD").strip())
         # The contract itself is not one of the tested files.
         self.assertEqual(
@@ -2175,7 +2835,7 @@ class RunTests(Base):
 
     def test_result_survives_when_the_details_cannot_be_stored(self):
         (self.repo / ".git" / contract.RUNS_DIR).write_text("in the way")
-        code, _, err = self.run_check("c1", "true")
+        code, _, err = self.run_check("c1", "test", "1")
         self.assertEqual(code, 0)
         self.assertIn("later changes to the tested files will not be noticed", err)
         self.assertEqual(self.criterion(1)["status"], "passed")
@@ -2191,7 +2851,7 @@ class RunTests(Base):
         self.repo = self.tmp / "plain"
         self.repo.mkdir()
         self.new("demo", "works")
-        code, _, err = self.run_check("c1", "true")
+        code, _, err = self.run_check("c1", "test", "1")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual([p.name for p in self.repo.iterdir()], [".prime"])
         report = self.report()
@@ -2304,7 +2964,7 @@ class RunTests(Base):
         self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
 
     def test_damaged_records_are_ignored(self):
-        self.run_check("c1", "true")
+        self.run_check("c1", "test", "1")
         for text in ("{", "[]", '{"c1": 1}', '{"c1": {"argv": ["true"]}}'):
             self.records().write_text(text)
             with self.subTest(text=text):
@@ -2332,8 +2992,8 @@ class RunTests(Base):
         path = os.environ["PATH"]
         (self.tmp / "bin").mkdir()
         other = f"{self.tmp}/bin:{path}"
-        self.run_check("c1,c3", "true")
-        self.run_check("c2", "true", "too")
+        self.run_check("c1,c3", "test", "1")
+        self.run_check("c2", "test", "too")
         self.assertEqual(self.again(path), "")
         expected = (
             "warning: c1, c3, c2: PATH has changed since the check was given or last "
@@ -2346,7 +3006,7 @@ class RunTests(Base):
         self.assertEqual(self.again(other), expected)
         self.assertEqual(self.again(other), "")
         with mock.patch.dict(os.environ, PATH=path):
-            self.run_check("c1,c2,c3", "true")
+            self.run_check("c1,c2,c3", "test", "1")
         self.assertEqual(self.again(path), "")
         # Without --json it is not repeated at the end.
         self.write("app.py", "x = 2\n")
@@ -2360,26 +3020,26 @@ class RunTests(Base):
 
     def test_a_path_that_finds_the_same_programs_does_not_warn(self):
         path = os.environ["PATH"]
-        self.run_check("c1", "true")
+        self.run_check("c1", "test", "1")
         first = path.partition(":")[0]
         self.assertEqual(self.again(f"{self.tmp}/missing:{path}:{first}"), "")
         # A command that sets it does not depend on the one of the session.
         for command in (
             ("env", f"PATH={path}"),
             ("/usr/bin/env", "-i", f"PATH={path}"),
-            ("sh", "-c", f"export PATH={path}; true"),
-            ("timeout", "9", "/bin/bash", "-ec", f"PATH={path} true"),
+            ("sh", "-c", f"export PATH={path}; test 1"),
+            ("timeout", "9", "/bin/bash", "-ec", f"PATH={path} test 1"),
         ):
-            self.run_check("c1", *command, "true")
+            self.run_check("c1", *command, "test", "1")
             self.assertEqual(self.again(f"{path}:{self.tmp}"), "")
         # Another program that is given such a word does, and so does another variable.
-        for command in (("echo", "PATH=x"), ("sh", "-c", "PYTHONPATH=x true")):
+        for command in (("printf", "PATH=x"), ("sh", "-c", "PYTHONPATH=x test 1")):
             with mock.patch.dict(os.environ, PATH=path):
                 self.run_check("c1", *command)
             self.assertIn("c1: PATH has changed", self.again(f"{path}:{self.tmp}"))
 
     def test_records_of_an_older_version_count_without_the_path(self):
-        self.run_check("c1", "true")
+        self.run_check("c1", "test", "1")
         data = json.loads(self.records().read_text())
         self.assertRegex(data["c1"].pop("path_hash"), r"^[0-9a-f]{16}$")
         self.records().write_text(json.dumps(data))
@@ -2390,17 +3050,17 @@ class RunTests(Base):
         commit_all(self.repo)
         linked = self.tmp / "linked"
         git(self.repo, "worktree", "add", "-q", "-b", "feature", str(linked))
-        self.run_check("c1", "true")
+        self.run_check("c1", "test", "1")
         self.repo = linked
         self.assertEqual(self.report()["proofs"], {})
-        self.run_check("c2", "true")
+        self.run_check("c2", "test", "1")
         self.assertEqual(self.report()["proofs"], {"c2": "ran"})
 
     def test_prune_removes_the_records_of_a_pruned_contract(self):
         remote = self.tmp / "remote.git"
         git(self.tmp, "init", "-q", "--bare", str(remote))
         git(self.repo, "remote", "add", "origin", str(remote))
-        self.run_check("c1,c2", "true")
+        self.run_check("c1,c2", "test", "1")
         self.set("demo", "c3", "passed", "looked at it")
         commit_all(self.repo)
         git(self.repo, "push", "-q", "-u", "origin", "main")
@@ -2424,7 +3084,7 @@ class ProofTests(Base):
 
     def prove(self, *ids: str) -> None:
         for criterion_id in ids:
-            code, out, err = self.here("run", "demo", criterion_id, "--", "true")
+            code, out, err = self.here("run", "demo", criterion_id, "--", "test", "1")
             self.assertEqual(code, 0, out + err)
 
     def warnings(self, *extra: str) -> list[str]:
@@ -2462,7 +3122,7 @@ class ProofTests(Base):
                 "repeat the check with `contract.py run demo --again`"
             ],
         )
-        self.here("run", "demo", "c2,c3", "--", "true", "again")
+        self.here("run", "demo", "c2,c3", "--", "test", "again")
         (warning,) = self.warnings()
         self.assertIn("c1 was proven before these files changed: app.py;", warning)
         self.assertEqual(self.here("run", "demo", "--again")[0], 0)
@@ -2475,7 +3135,7 @@ class ProofTests(Base):
     def test_the_plan_file_is_no_changed_file(self):
         plan = self.write("plan.json", json.dumps(PLAN))
         self.assertEqual(self.here("new", "planned", "--from", str(plan))[0], 0)
-        self.here("run", "planned", "c1", "--", "true")
+        self.here("run", "planned", "c1", "--", "test", "1")
         self.set("planned", "c2,c3", "passed", "looked at it")
         git(self.repo, "add", contract.CONTRACTS_DIR)
         self.assertEqual(self.report("planned", "--staged")["warnings"], [])
@@ -2516,7 +3176,7 @@ class ProofTests(Base):
         self.prove("c1")
         before = self.path.read_text()
         later = FIXED_NOW + timedelta(seconds=1)
-        self.here("run", "demo", "c1", "--", "true", now=later)
+        self.here("run", "demo", "c1", "--", "test", "1", now=later)
         self.assertNotEqual(self.path.read_text(), before)
 
     def test_every_kind_of_change_is_named(self):
@@ -2872,7 +3532,7 @@ class StatedTests(Base):
         self.set("demo", "c1", "passed", "looked at it")
         self.assertEqual(self.warnings(), [])
         outdated()
-        self.assertEqual(self.here("run", "demo", "c1", "--", "true")[0], 0)
+        self.assertEqual(self.here("run", "demo", "c1", "--", "test", "1")[0], 0)
         self.assertEqual(self.warnings(), [])
         outdated()
         self.set("demo", "c1", "failed", "looked at it")
@@ -2973,7 +3633,7 @@ class LockTests(Base):
         commands = (
             ("set", "demo", "c1", "passed", "--evidence", "ok"),
             ("add", "demo", "--criterion", "d"),
-            ("run", "demo", "c2", "--", "true"),
+            ("run", "demo", "c2", "--", "test", "1"),
             ("new", "other", "--title", "T", "--criterion", "x"),
             ("prune",),
         )
@@ -3002,7 +3662,7 @@ class LockTests(Base):
     def test_parallel_updates_lose_nothing(self):
         path = self.new("demo", *(f"part {n}" for n in range(8)))
         processes = [
-            self.start("run", "demo", f"c{n}", "--", "echo", str(n))
+            self.start("run", "demo", f"c{n}", "--", "test", str(n))
             for n in range(1, 7)
         ]
         processes += [self.start("add", "demo", "--criterion", f"x{n}") for n in "abc"]

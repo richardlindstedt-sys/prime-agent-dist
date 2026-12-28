@@ -251,7 +251,9 @@ class RecordVerifyTests(Base):
         self.commit()
         out = commit("notes.md", "three\n")
         self.assertNotIn("lacks these", out)
-        self.assertIn("Note: before a push, look for secrets: python3", out)
+        self.assertIn(
+            "looks for secrets. For a push without it, run this first: py", out
+        )
 
     def test_changed_index_blocks_until_rerecorded(self):
         self.ok("record", "reviewed")
@@ -382,11 +384,11 @@ class RecordVerifyTests(Base):
 class ReviewTests(Base):
     def setUp(self):
         super().setUp()
+        write(self.repo / "app.py", "print(1)\n")
         proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.contract("set", "task", "c1", "passed", "--evidence", "tests pass")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        write(self.repo / "app.py", "print(1)\n")
         git(self.repo, "add", "-A")
         self.ok("record", "reviewed")
 
@@ -1199,9 +1201,9 @@ class CleanMergeTests(Base):
 class ContractTests(Base):
     def setUp(self):
         super().setUp()
+        write(self.repo / "app.py", "print(1)\n")
         proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        write(self.repo / "app.py", "print(1)\n")
 
     def set_passed(self) -> None:
         proc = self.contract("set", "task", "c1", "passed", "--evidence", "tests pass")

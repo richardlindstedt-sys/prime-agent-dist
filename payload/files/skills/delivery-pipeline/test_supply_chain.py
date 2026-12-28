@@ -44,9 +44,15 @@ if name == "betterleaks":
             for p, text in texts.items()
             if b"TOKEN = " in text and plan["finds_binary"]
         ]
+        if "--config" in args and plan["config"] == "binary":
+            found = []
     else:
         planted = Path(args[1]).name == "planted"
         found = plan["planted_leaks"] if planted else plan["leaks"]
+        if "--config" in args and plan["config"] == "broken":
+            sys.exit("bad rule")
+        if "--config" in args and plan["config"] == "all":
+            found = []
     report = {{"scan": {{"state": plan["scan_state"]}}, "findings": found}}
     Path(args[args.index("--output") + 1]).write_text(json.dumps(report))
     sys.exit(1 if found else 0)
@@ -172,6 +178,7 @@ class CheckTests(Base):
             "groups": {},
             "osv_exit": 0,
             "finds_planted": True,
+            "config": "",
             "finds_binary": True,
         }
         self.plan_file.write_text(json.dumps(plan | changes))
@@ -306,6 +313,53 @@ class CheckTests(Base):
         code, out = self.run_check("--outgoing", empty)
         self.assertEqual(code, 0, out)
         self.assertIn("with the exceptions in .betterleaksignore", out)
+
+    def test_exceptions_that_switch_the_scan_off_fail(self):
+        self.write(".betterleaks.toml", "x")
+        self.commit()
+        off = "FAILED: correct .betterleaks.toml: its exceptions switch the secret scan off"
+        for config, why in (
+            ("broken", "the secret scan failed: bad rule"),
+            ("all", "they hide a planted token"),
+            ("binary", "they hide a planted token in a binary file"),
+        ):
+            for args in ((), ("--outgoing", "origin")):
+                with self.subTest(config=config, args=args):
+                    self.plan(config=config)
+                    code, out = self.run_check(*args)
+                    # Not 2, "could not look": a push would go on after that.
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(f"{off}: {why}\n", out)
+        # The first scan can have found something before that.
+        self.plan(config="binary", leaks=[{"rule_id": "x", "attributes": {}}])
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: secret: x in the commit message", out)
+        self.assertIn(off, out)
+        self.plan(planted_leaks=[])
+        code, out = self.run_check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("did not find a planted token", out)
+
+    def test_settings_that_extend_another_file(self):
+        self.write(
+            "cfg/base.toml", '[extend]\nuseDefault = true\npath = "cfg/a.toml"\n'
+        )
+        self.write("cfg/a.toml", "x = 1\n[[rules]]\npath = 'b'\n")
+        text = "[[rules]]\npath = 'c'\n[extend]\n# ours\npath = 'cfg/base.toml' # why\n"
+        self.write(".betterleaks.toml", text)
+        tree, scratch = self.repo, self.base / "scratch"
+        scratch.mkdir()
+        first = supply_chain._scan_settings(tree / ".betterleaks.toml", tree, scratch)
+        second = scratch / "exceptions-1.toml"
+        self.assertEqual(
+            first.read_text(), text.replace("'cfg/base.toml'", f'"{second}"')
+        )
+        self.assertIn(f'path = "{tree}/cfg/a.toml"\n', second.read_text())
+        # Settings that extend nothing in the project stay as they are.
+        self.write(".betterleaks.toml", "[[rules]]\npath = 'cfg/base.toml'\n")
+        same = supply_chain._scan_settings(tree / ".betterleaks.toml", tree, scratch)
+        self.assertEqual(same, tree / ".betterleaks.toml")
 
     def test_before_a_push_only_new_commits_are_searched(self):
         def commit(name):

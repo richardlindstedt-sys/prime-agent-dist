@@ -737,6 +737,41 @@ class CopyTests(Case):
         self.assertIn("Stopped: the site asks to wait. Try it again later.", out)
         self.assertEqual(self.asked.count("/d/b"), 0)
 
+    def test_the_search_says_when_a_copy_is_old(self) -> None:
+        base = self.serve()
+        self.site = {"/d/": page("Start")}
+        self.configure({"type": "url", "location": f"{base}/d/", "name": "Site"})
+        self.copy()
+        source = self.source()
+        file = Path(source["copy"], ".git/site.json")
+        state = json.loads(file.read_text())
+
+        def search(days: int) -> str:
+            state["done"] = int(time.time()) - days * 86400
+            file.write_text(json.dumps(state))
+            return self.run_main("sentence")
+
+        self.assertNotIn("OUT OF DATE", search(docs_search.RENEW_DAYS - 1))
+        out = search(docs_search.RENEW_DAYS + 1)
+        day = date.fromtimestamp(state["done"])
+        self.assertIn(f"read {day}; MAY BE OUT OF DATE, last read {day}: ", out)
+        self.assertIn(f"Use it and say so): {source['fetch_command']})\n", out)
+        self.assertIn("1. Start [Site]", out)
+        # The command as it stands there is enough.
+        self.assertIn("complete, 1 pages", self.copy())
+        self.assertNotIn("OUT OF DATE", self.run_main("sentence"))
+
+    def test_a_copy_that_is_still_being_made_is_not_old(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n}" for n in range(3)]
+        self.site = {"/d/": page("Start"), "/sitemap.xml": self.sitemap(base, names)}
+        self.site.update(dict.fromkeys(names, page("Page")))
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.assertIn("are still missing", self.copy("--seconds", "0"))
+        out = self.run_main("sentence")
+        self.assertIn("NOT COMPLETE", out)
+        self.assertNotIn("OUT OF DATE", out)
+
     def test_two_sessions_do_not_copy_at_the_same_time(self) -> None:
         base = self.serve()
         self.site = {"/d/": page("Start")}
@@ -918,13 +953,67 @@ class SearchTests(Case):
             command, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    def test_git_sources_are_searched_in_their_copy(self) -> None:
+    def remote(self) -> Path:
+        """Make a repository with one page."""
         remote = self.tmp / "remote"
         (remote / "docs").mkdir(parents=True)
         (remote / "docs/a.md").write_text("# One\n\nwalrus\n")
         self.git(remote, "init", "-q", "-b", "main")
         self.git(remote, "add", ".")
         self.git(remote, "commit", "-qm", "x")
+        return remote
+
+    def fetch(self, **fields: str) -> tuple[Path, str]:
+        """Configure a Git source and get it. Returns its copy and the command."""
+        self.configure({"type": "git", "name": "Repo", **fields})
+        source = self.source()
+        command = source["fetch_command"]
+        subprocess.run(["sh", "-c", command], check=True, capture_output=True)
+        return Path(source["copy"]), command
+
+    def test_the_search_says_when_a_copy_of_a_repository_is_old(self) -> None:
+        folder, command = self.fetch(location=f"file://{self.remote()}")
+        self.assertNotIn("OUT OF DATE", self.run_main("walrus"))
+        ask = (
+            "get it again and repeat the search (no network, or you are a subagent? "
+            f"Use it and say so): {command})\n"
+        )
+        for more, old in ((-1, False), (1, True)):
+            read = int(time.time()) - (docs_search.FETCH_HOURS + more) * 3600
+            self.git(folder, "config", "copy.fetched", str(read))
+            out = self.run_main("walrus")
+            day = date.fromtimestamp(read)
+            self.assertEqual(
+                f"; MAY BE OUT OF DATE, last read {day}: {ask}" in out, old
+            )
+            self.assertEqual("OUT OF DATE" in out, old)
+            self.assertIn("1. One [Repo]", out)
+        self.git(folder, "config", "--unset", "copy.fetched")
+        config = (folder / ".git/config").read_bytes()
+        out = self.run_main("walrus")
+        self.assertIn(f"; MAY BE OUT OF DATE, nobody knows how old: {ask}", out)
+        # Nothing may stand behind the command.
+        with mock.patch.object(docs_search, "MAX_FILES", 1):
+            out = self.run_main("walrus")
+        self.assertIn("(ONLY ITS FIRST FILES, narrow it with `paths`; 1 files", out)
+        self.assertIn(ask, out)
+        # A search only reads.
+        self.assertEqual((folder / ".git/config").read_bytes(), config)
+        self.assertEqual(self.git(folder, "status", "--porcelain"), "")
+        subprocess.run(["sh", "-c", command], check=True, capture_output=True)
+        self.assertNotIn("OUT OF DATE", self.run_main("walrus"))
+
+    def test_a_fixed_commit_is_never_old(self) -> None:
+        remote = self.remote()
+        commit = self.git(remote, "rev-parse", "HEAD")
+        folder, _ = self.fetch(location=f"file://{remote}", ref=commit)
+        self.git(folder, "config", "copy.fetched", "1000")
+        out = self.run_main("walrus")
+        self.assertIn("1. One [Repo]", out)
+        self.assertNotIn("OUT OF DATE", out)
+
+    def test_git_sources_are_searched_in_their_copy(self) -> None:
+        remote = self.remote()
         self.configure({"type": "git", "location": f"file://{remote}", "name": "Repo"})
         out = self.run_main("walrus")
         command = self.source()["fetch_command"]

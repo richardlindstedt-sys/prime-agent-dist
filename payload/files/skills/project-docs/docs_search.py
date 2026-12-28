@@ -50,7 +50,8 @@ import docs_sources
 AGENT = "project-docs-copy"
 SECONDS = 90
 MAX_PAGES = 1000
-RENEW_DAYS = 14
+RENEW_DAYS = 14  # a website
+FETCH_HOURS = 24  # a Git repository
 PAUSE = 0.5
 MAX_PAUSE = 10.0
 MAX_PAGE_BYTES = 5_000_000
@@ -61,6 +62,7 @@ MAX_TRIES = 3
 MAX_TITLES = 3000  # characters
 NO_TEXT = "it has no text without JavaScript"
 BUSY = "the site asks to wait"
+FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.I)
 # A list with fewer pages than this is not the list of the documentation.
 FEW = 10
 MAX_FILES = 20_000
@@ -1067,6 +1069,30 @@ class Source:
         return f"[{source['label']}] {f'{about} ' if about else ''}({self.note})"
 
 
+def _renewal(source: dict[str, Any], folder: Path, done: int) -> str:
+    """Return the command for a copy that is old, or nothing.
+
+    An old rule looks like a current one, so the search has to say it. `done` is the
+    time that the copy of a website notes.
+    """
+    if source["type"] == "url":
+        read, limit = done, RENEW_DAYS * 86400
+        if not read:  # it is still being copied
+            return ""
+    elif FULL_COMMIT.fullmatch(source.get("ref", "")):
+        return ""  # it never changes
+    else:
+        noted = _git(folder, "config", "--local", "--default", "", "copy.fetched")
+        read, limit = int(noted) if noted.isdecimal() else 0, FETCH_HOURS * 3600
+    if time.time() - read <= limit:
+        return ""
+    age = f"last read {date.fromtimestamp(read)}" if read else "nobody knows how old"
+    return (
+        f"; MAY BE OUT OF DATE, {age}: get it again and repeat the search (no network, "
+        f"or you are a subagent? Use it and say so): {source['fetch_command']}"
+    )
+
+
 def _open_copy(source: dict[str, Any]) -> Source:
     folder = Path(source["copy"])
     notes: dict[str, Any] = {}
@@ -1088,6 +1114,7 @@ def _open_copy(source: dict[str, Any]) -> Source:
         note += f"; NOT COMPLETE, {missing} pages are missing"
     if notes.get("kept"):
         note += f"; {notes['kept']} pages may be out of date"
+    note += _renewal(source, folder, notes.get("done", 0))
     return Source(source, files, revision, note)
 
 
@@ -1112,7 +1139,8 @@ def open_source(source: dict[str, Any]) -> Source:
     except (OSError, CopyError, docs_sources.CheckError) as exc:
         return Source(source, [], note=f"NOT SEARCHED, {exc}")
     if len(found.files) == MAX_FILES:
-        found.note += "; ONLY ITS FIRST FILES, narrow it with `paths`"
+        # In front, because a note can end with a command.
+        found.note = f"ONLY ITS FIRST FILES, narrow it with `paths`; {found.note}"
     return found
 
 

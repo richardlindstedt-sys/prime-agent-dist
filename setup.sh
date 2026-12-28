@@ -94,6 +94,56 @@ install_packages() {
     esac
 }
 
+# Succeeds when there is a browser that programs can control; one in a snap is not.
+# So chromium-browser does not count: in Ubuntu it only starts the snap.
+has_browser() {
+    local name path
+    for name in google-chrome google-chrome-stable chromium; do
+        path=$(type -P -- "$name") && [[ $path != */snap/bin/* ]] && return
+    done
+    return 1
+}
+
+# Fetches Google's package for Debian and Ubuntu and checks that it is one.
+download_browser() {
+    "$python" -I -B -c '
+import http.client, shutil, sys
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+class HttpsOnly(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise OSError("the download was redirected away from HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+url, target = sys.argv[1:]
+try:
+    with build_opener(HttpsOnly).open(url, timeout=60) as source, open(target, "xb") as file:
+        shutil.copyfileobj(source, file)
+        if file.tell() != int(source.headers["Content-Length"] or file.tell()):
+            raise OSError("the download is not complete")
+except (OSError, ValueError, http.client.HTTPException) as error:
+    sys.exit(f"{url}: {error}")
+' "$browser_url" "$work/$browser.deb" || return
+    [[ $(dpkg-deb --field "$work/$browser.deb" Package) == "$browser" ]] || {
+        printf '%s is not the package %s\n' "$browser_url" "$browser" >&2
+        return 1
+    }
+}
+
+install_browser() {
+    case $manager in
+        apt)
+            "$sudo" -n "$package_manager" update || :
+            # The recommended packages of its libraries are about a hundred more.
+            "$sudo" -n env DEBIAN_FRONTEND=noninteractive "$package_manager" install -y --no-install-recommends "$work/$browser.deb"
+            ;;
+        pacman) "$sudo" -n "$package_manager" -S --needed --noconfirm "$browser" ;;
+    esac
+}
+
 # Lets the user run Docker, and starts it unless it already runs or starts on demand.
 enable_docker() {
     "$sudo" -n usermod -aG docker "$user" || return
@@ -104,6 +154,17 @@ enable_docker() {
         # Some containers cannot start services; the closing hint covers that.
         "$sudo" -n service docker start || :
     fi
+}
+
+# Asks a question to which Enter means yes. Without an answer it is a no.
+agreed() {
+    local answer
+    printf '%s [Y/n] ' "$1" >&2
+    read -r answer || { answer=n; printf '\n' >&2; }
+    case ${answer,,} in
+        ''|y|yes) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Succeeds when the user can reach Docker without sudo, now or after the next login.
@@ -192,49 +253,77 @@ work=$("$python" -I -B -c 'import sys, tempfile; print(tempfile.mkdtemp(prefix="
 
 printf '%sPrime Agent setup%s\n' "$bold" "$reset" >&2
 
-missing=() packages=() docker='' login_for='' hints=()
+missing=() packages=() docker='' browser='' login_for='' hints=()
 docker_risk='Programs you run can then control this computer as root.'
 user=$("$id_command" -un) || user=$uid
 type -P -- gh >/dev/null || missing+=(gh)
 # The agent reads PDF documentation with pdftotext.
 type -P -- pdftotext >/dev/null || missing+=(pdftotext)
+# It runs and tests terminal programs in tmux.
+type -P -- tmux >/dev/null || missing+=(tmux)
 if ! type -P -- docker >/dev/null; then
     missing+=(docker)
 elif ! docker_access && getent group docker >/dev/null 2>&1; then
     docker_hint="To let prime-agent use Docker later, run: sudo usermod -aG docker $user"
     printf 'Docker is installed, but your account cannot use it. Setup can add you to the docker group.\n%s\n' "$docker_risk" >&2
-    printf 'Let prime-agent use Docker? [Y/n] ' >&2
-    read -r answer || { answer=n; printf '\n' >&2; }
-    case ${answer,,} in
-        ''|y|yes) docker=access ;;
-        *) hints+=("$docker_hint") ;;
+    if agreed 'Let prime-agent use Docker?'; then docker=access; else hints+=("$docker_hint"); fi
+fi
+if package_manager=$(external_command apt-get); then
+    manager=apt
+elif package_manager=$(external_command pacman); then
+    manager=pacman
+else
+    manager=
+fi
+for tool in "${missing[@]}"; do
+    case $manager:$tool in
+        apt:gh) packages+=(gh) ;;
+        apt:pdftotext) packages+=(poppler-utils) ;;
+        apt:docker) packages+=(docker.io) docker=install ;;
+        pacman:gh) packages+=(github-cli) ;;
+        pacman:pdftotext) packages+=(poppler) ;;
+        pacman:docker) packages+=(docker) docker=install ;;
+        apt:tmux|pacman:tmux) packages+=(tmux) ;;
+        *) warn "$tool is not installed; install it yourself" ;;
     esac
-fi
-if (( ${#missing[@]} )); then
-    if package_manager=$(external_command apt-get); then
-        manager=apt
-    elif package_manager=$(external_command pacman); then
-        manager=pacman
-    else
-        manager=
+done
+if ! has_browser; then
+    browser_hint='To let prime-agent test web pages in a browser later, '
+    case $manager in
+        apt)
+            browser=google-chrome-stable
+            browser_url=https://dl.google.com/linux/direct/${browser}_current_$(dpkg --print-architecture).deb
+            browser_hint+="run: curl -fLO $browser_url && sudo apt install ./${browser_url##*/}"
+            browser_is="Google Chrome from Google's own package (about 460 MB) and adds Google's package source, so that apt updates it"
+            ;;
+        pacman)
+            browser=chromium
+            browser_hint+='run: sudo pacman -S chromium'
+            browser_is='the package chromium (about 450 MB)'
+            ;;
+        *) hints+=("${browser_hint}install Google Chrome or Chromium.") ;;
+    esac
+    if [[ -n $browser ]] && ! type -P -- sudo >/dev/null; then
+        browser=; hints+=("$browser_hint")
+    elif [[ -n $browser ]]; then
+        printf 'Prime Agent needs a browser to test web pages. If you agree, setup installs %s.\n' "$browser_is" >&2
+        agreed 'Let prime-agent test web pages in a browser?' || { browser=; hints+=("$browser_hint"); }
     fi
-    for tool in "${missing[@]}"; do
-        case $manager:$tool in
-            apt:gh) packages+=(gh) ;;
-            apt:pdftotext) packages+=(poppler-utils) ;;
-            apt:docker) packages+=(docker.io) docker=install ;;
-            pacman:gh) packages+=(github-cli) ;;
-            pacman:pdftotext) packages+=(poppler) ;;
-            pacman:docker) packages+=(docker) docker=install ;;
-            *) warn "$tool is not installed; install it yourself" ;;
-        esac
-    done
 fi
-if [[ -n $docker || ${#packages[@]} != 0 ]]; then
+# Before sudo: when the download fails, the browser is no reason to ask for a password.
+if [[ -n $browser && $manager == apt ]] && type -P -- sudo >/dev/null &&
+    ! spin 'Downloading Google Chrome' download_browser; then
+    warn 'Google Chrome was not downloaded; Prime Agent works without it'
+    step_output
+    browser=
+    hints+=("$browser_hint")
+fi
+if [[ -n $docker || -n $browser || ${#packages[@]} != 0 ]]; then
     if ! sudo=$(external_command sudo); then
         problem='sudo is not available'
     else
-        (( ${#packages[@]} == 0 )) || printf 'Installing %s needs sudo.\n' "${packages[*]}" >&2
+        needed=("${packages[@]}" ${browser:+"$browser"})
+        (( ${#needed[@]} == 0 )) || printf 'Installing %s needs sudo.\n' "${needed[*]}" >&2
         [[ $docker != install ]] ||
             printf 'Setup adds %s to the docker group so prime-agent can use Docker. %s\n' "$user" "$docker_risk" >&2
         if "$sudo" -v; then problem=; else problem='sudo failed'; fi
@@ -242,6 +331,7 @@ if [[ -n $docker || ${#packages[@]} != 0 ]]; then
     if [[ -n $problem ]]; then
         (( ${#packages[@]} == 0 )) || warn "$problem; install ${packages[*]} yourself"
         [[ $docker != access ]] || { warn "$problem; Docker access is unchanged"; hints+=("$docker_hint"); }
+        [[ -z $browser ]] || { warn "$problem; no browser was installed"; hints+=("$browser_hint"); }
     else
         if (( ${#packages[@]} )); then
             if spin "Installing ${packages[*]}" install_packages; then
@@ -260,6 +350,15 @@ if [[ -n $docker || ${#packages[@]} != 0 ]]; then
                     hints+=('Docker does not start by itself without systemd. After a restart, run: sudo service docker start')
             else
                 warn "Docker is not fully set up: $(<"$work/err")"
+            fi
+        fi
+        if [[ -n $browser ]]; then
+            if spin "Installing $browser" install_browser; then
+                ok "Installed $browser"
+            else
+                warn "Installing $browser failed; Prime Agent works without it"
+                step_output
+                hints+=("$browser_hint")
             fi
         fi
     fi
@@ -380,6 +479,15 @@ if spin 'Installing Serena (code navigation)' "$python" -I -B "$root/installer.p
 else
     warn 'Serena (code navigation) was not installed; Prime Agent works without it. Run setup again to retry'
     step_output
+fi
+# Without a browser there is nothing to do yet: Prime Agent offers it when it needs one.
+if has_browser; then
+    if spin 'Installing agent-browser (web page tests)' "$python" -I -B "$HOME/.prime/agent/skills/ui-testing/browser.py" install; then
+        ok 'agent-browser ready (web page tests)'
+    else
+        warn 'agent-browser (web page tests) was not installed; Prime Agent works without it. Run setup again to retry'
+        step_output
+    fi
 fi
 spin 'Cleaning old histories' "$python" -I -B "$HOME/.local/bin/prime-agent-clean" --yes --agent-dir "$HOME/.prime/agent" --prime-agent "$prime_agent" && cleaned=1 || cleaned=
 cleaner_output=$(<"$work/out")

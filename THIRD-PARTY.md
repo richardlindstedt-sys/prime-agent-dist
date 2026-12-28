@@ -12,7 +12,9 @@ not part of this project and has its own licenses, which also apply to commercia
 | [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) | the agent itself | MIT, Copyright (c) 2025-2026 Prime Intellect Ltd. |
 | [uv](https://github.com/astral-sh/uv) | Python packages of Prime Agent and Serena | Apache-2.0 or MIT |
 | [Serena](https://github.com/oraios/serena) and its packages | code navigation | GPL-3.0-or-later; each package its own |
-| GitHub CLI, Docker, Poppler (`pdftotext`) | system packages, if missing | their own, from your Linux distribution |
+| [agent-browser](https://github.com/vercel-labs/agent-browser) with [axe-core](https://github.com/dequelabs/axe-core) in it | testing web pages | Apache-2.0; axe-core MPL-2.0 |
+| GitHub CLI, Docker, Poppler (`pdftotext`), tmux, on Arch Chromium | system packages, if missing | their own, from your Linux distribution |
+| Google Chrome | testing web pages on Ubuntu and Debian, if you agree | Google's terms, from Google |
 
 The security check that the agent adds to your repositories downloads its scanners in
 the same way; `supply_chain.py` names them with their publishers.

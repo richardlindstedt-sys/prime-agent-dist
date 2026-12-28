@@ -20,11 +20,13 @@ import runpy
 import shlex
 import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = runpy.run_path(str(HERE / "contract.py"))
@@ -33,6 +35,8 @@ GUARD = runpy.run_path(
 )
 LIBRARY = runpy.run_path(str(HERE.parent / "script-library" / "library.py"))
 SCAN = runpy.run_path(str(HERE / "repo_scan.py"))
+DRIFT_SCRIPT = HERE / "project_drift.py"
+CHECK_SCRIPT = HERE.parent / "delivery-pipeline" / "supply_chain.py"
 Problem = (CONTRACT["ContractError"], GUARD["GuardError"], OSError)
 
 SKILLS = "python3 ~/.prime/agent/skills"
@@ -43,6 +47,7 @@ DOCS_CMD = f"{SKILLS}/project-docs/docs_search.py"
 GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
 LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
 TAKEOVER_FILE = "~/.prime/agent/prompts/takeover.md"
+T = TypeVar("T")
 STATE_DIR = CONTRACT["NEXT_DIR"]  # in the Git directory
 LAST_TASK = GUARD["LAST_TASK"]  # there too: the task of the last step
 OPTIONS = {"docs": True}  # whether the documentation source configuration may be read
@@ -53,19 +58,13 @@ ENDINGS = {
     "push": "a push",
 }
 SHOWN_FILES = 20
+SHOWN_TASKS = 10
+SHOWN_PLACES = 8  # of the documentation
+SHOWN_TITLE = 80  # characters
+SHOWN_EARLIER = 3  # tasks like this one
 REPEATED = 3
 AT_MOST = f"at most {CONTRACT['TEXT_MAX']} characters"  # what contract.py stores
 ONE_LINE = f"one line, at most {GUARD['TEXT_MAX']} characters"  # and commit_guard.py
-KEPT = (
-    "repeated",
-    "fewest",
-    "learned",
-    "asked",
-    "before",
-    "plan",
-    "docs",
-    "late",
-)  # what `remember` keeps
 # The commands of these steps end with one that prints the next step itself.
 LEADS_ON = {"start", "cover", "prove", "repeat", "record", "stage", "review", "commit"}
 NO_CONTRACT = "documentation only"
@@ -95,6 +94,17 @@ class Task:
     state: dict[str, Any] = field(default_factory=dict)  # what `remember` kept
     merge_slug: str | None = None  # contract for a merge of a task without one
     after: bool = False  # asked by a command that did something, not by the agent
+    broken: list[str] = field(default_factory=list)  # what `attempt` could not find
+
+    def attempt(self, instead: T, find: Callable[..., T], *args: Any) -> T:
+        """What a hint needs, or `instead`: a broken helper must not stop the task."""
+        try:
+            return find(*args)
+        except (Exception, SystemExit) as exc:
+            reason = " ".join(f"{type(exc).__name__}: {exc}".split())
+            name = getattr(find, "__name__", "a helper")
+            self.broken.append(f"{name}: {LIBRARY['_short'](reason, 100)}")
+            return instead
 
     @property
     def root(self) -> Path:
@@ -323,7 +333,8 @@ def _goal_and_contract(until: str, slug: str) -> list[str]:
         f"Create the contract: `{CONTRACT_CMD} new {slug}{ending} --from plan.json`, "
         f"with {CONTRACT['PLAN_FORM']} in that file (or `--from -` for standard "
         f"input). For a request with one part: `{CONTRACT_CMD} new {slug}{ending} "
-        '--title "..." --criterion "..."`',
+        '--title "..." --criterion "..."`. Review, commit and push are no part and no '
+        "criterion: later steps lead to them",
     ]
 
 
@@ -449,6 +460,11 @@ def _hook_line(task: Task) -> list[str]:
     ]
 
 
+def _gap_points(gaps: list[str]) -> list[str]:
+    """What the report misses, with commands that run in any folder."""
+    return [f"{gap}.".replace("`contract.py ", f"`{CONTRACT_CMD} ") for gap in gaps]
+
+
 def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
     """The first criterion that is open and does not wait for the user."""
     first = min(criteria, key=_order)
@@ -497,6 +513,8 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
         f'{task.slug} {first["id"]} passed --evidence "<what you saw>"` ({AT_MOST})',
         "Only when the user alone can solve it: the same `set` with `blocked` and "
         "what you need from them. Does it not apply? `n/a` and the reason.",
+        # Now, and not only at the end: a look can change what is still to be proven.
+        *_gap_points([gap for gap in task.report["gaps"] if "--seen" in gap]),
     ]
     notes = []
     if sum(not CONTRACT["_is_automatic"](c) for c in criteria) > 2:
@@ -574,7 +592,14 @@ def contract_step(task: Task) -> Step | None:
         _count_anew(task)
         return prove(task, todo)
     if gaps:
-        return Step("cover", "close the gap in the contract", [f"{g}." for g in gaps])
+        do = _gap_points(gaps)
+        if not all("contract.py add" in gap for gap in gaps):
+            do.append(
+                "A criterion that a command proved keeps its result: "
+                f'`{CONTRACT_CMD} add {task.slug} --criterion "<what it is about>"` '
+                "gives you one to close."
+            )
+        return Step("cover", "close the gap in the contract", do)
     # Checks that change files outdate each other forever, so go on after some time.
     if 0 < _repeats(task) <= REPEATED:
         again = f"`{CONTRACT_CMD} run {task.slug} --again`"
@@ -654,14 +679,143 @@ def keep_line(when: str = "") -> str:
     )
 
 
-def keep(task: Task) -> list[str]:
-    """Once per task, before its work is recorded for the review."""
+def _own_changes(task: Task) -> list[str]:
+    """The uncommitted files of this task, without its contract and plan."""
+    root = task.root
+    if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
+        return []  # nearly all of it is the work of others
+    staged = GUARD["staged_changes"](root, GUARD["head_commit"](root))
+    changed = {*_unstaged(root), *(path for _, path in staged)}
+    changed = {path for path in changed if not CONTRACT["_is_contract"](path)}
+    changed.discard(task.state.get("plan"))
+    # Nothing new since the contract was made? Then it was made after the work.
+    return sorted(changed.difference(task.state.get("before", [])) or changed)
+
+
+def _documented(root: Path, changed: list[str]) -> list[str]:
+    """The point about documentation that names a changed file of the program."""
+    code = [path for path in changed if GUARD["is_code"](path)]
+    if not code:
+        return []
+    places = runpy.run_path(str(DRIFT_SCRIPT))["mentions"](root, code)
+    if not places:
+        return []
+    more = len(places) - SHOWN_PLACES
+    return [
+        f"The documentation names what you changed: {', '.join(places[:SHOWN_PLACES])}"
+        f"{f' and {more} more' if more > 0 else ''}. Read these places now, "
+        "before the review, and correct what no longer holds."
+    ]
+
+
+def _open_tasks(root: Path, changed: list[str]) -> list[str]:
+    """The point about the project's list of open work, which nobody edited yet."""
+    name = SCAN["TASKS_FILE"]
+    text = SCAN["_read_linked"](root, name)
+    if not changed or name in changed or SCAN["_task_list"](text)[1]:
+        return []  # the last one says that the list has another form
+    entries = SCAN["_entries"](SCAN["_without_code"](text))
+    found = [re.match(r"- \[ \] \*\*(.+?)\*\*", entry) for _, _, entry in entries]
+    texts = [SCAN["_plain"](match[1]) for match in found if match]
+    titles = [f'"{LIBRARY["_short"](text, SHOWN_TITLE)}"' for text in texts]
+    if not titles:
+        return []
+    more = len(titles) - SHOWN_TASKS
+    return [
+        f"{name} has as open work: {', '.join(titles[:SHOWN_TASKS])}"
+        f"{f' and {more} more' if more > 0 else ''}. Did this change finish one? Remove "
+        "it there. Does this change leave work open? Add it (ENGINEERING.md, Task list). "
+        "Neither? Leave the file as it is."
+    ]
+
+
+def _came_back(similar: list[Any]) -> list[str]:
+    """The point about a task of which contract.py found two or more earlier ones."""
+    names = [task["name"] if isinstance(task, dict) else task for task in similar]
+    names = [name.removesuffix(".json") for name in names]
+    if len(names) < 2:
+        return []
+    more = (
+        f" and {len(names) - SHOWN_EARLIER} more" if len(names) > SHOWN_EARLIER else ""
+    )
+    return [
+        f"This task came back: {', '.join(names[:SHOWN_EARLIER])}{more}. Was that other "
+        "work? Skip this point. Otherwise a lesson is not enough: make the steps that "
+        "are the same each time a tested script with parameters, in scripts/ when only "
+        "this project needs it, else in the library (`script-library` skill). Does the "
+        "task need several agents or judgment each time, or should it run on a "
+        "schedule? Then propose a factory in the final answer, once: only after a yes "
+        "you create it (`rlm.harness.create_factory`, guide `rlm.factory.help()`, rules "
+        "in ENGINEERING.md); keep a no as a lesson."
+    ]
+
+
+def before_review(task: Task) -> list[str]:
+    """Once per task, before its work is recorded: what a reviewer has seen should not
+    change after that."""
     line = keep_line(", before the review")
     shown_now = task.reread and line in task.state.get("step", [])
     if task.state.get("learned") and not shown_now:
         return []
     task.state["learned"] = 1
-    return [*_left_behind(task), line]
+    changed = task.attempt([], _own_changes, task)
+    return [
+        *_left_behind(task),
+        *task.attempt([], _documented, task.root, changed),
+        *task.attempt([], _open_tasks, task.root, changed),
+        *task.attempt([], _came_back, task.state.get("similar") or []),
+        line,
+    ]
+
+
+def _form_gaps(folder: Path, names: list[str]) -> dict[str, str]:
+    """What these files of the project in this folder lack to have our form."""
+    found = {}
+    for name in names:
+        if name == SCAN["ENVIRONMENT_FILE"]:
+            found[name] = SCAN["_environment_gap"](folder)
+        elif name == SCAN["AGENTS_FILE"]:
+            found[name] = SCAN["_agents_gap"](folder, False)
+        else:
+            problems, _ = SCAN["_task_list"](SCAN["_read_linked"](folder, name))
+            lines = (f"{what}, line {at[0]}" for what, at in problems.items())
+            found[name] = "; ".join(lines)
+    return found
+
+
+def _form_notes(task: Task) -> list[str]:
+    """Say when the change took our form from a file of the project, or never gave it one.
+
+    A file that had another form before stays as it was: a takeover is for that."""
+    root, environment = task.root, SCAN["ENVIRONMENT_FILE"]
+    names = [environment, SCAN["TASKS_FILE"]]
+    if (root / environment).is_file():  # otherwise there is nothing to point to
+        names.append(SCAN["AGENTS_FILE"])
+    changed, kept = _own_changes(task), SCAN["kept_as_it_is"](root)
+    names = [
+        name
+        for name in names
+        if name in changed
+        and (root / name).is_file()
+        and not SCAN["_covers"](kept, name)
+    ]
+    if not names:
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        old = Path(folder)
+        for name in names:
+            if text := _git(root, "cat-file", "blob", f"HEAD:{name}"):
+                (old / name).write_text(text, encoding="utf-8", errors="replace")
+        was = _form_gaps(old, [name for name in names if (old / name).is_file()])
+    now = _form_gaps(root, names)
+    lost = [f"{name}: {now[name]}" for name in names if now[name] and not was.get(name)]
+    if not lost:
+        return []
+    return [
+        "Not in the form that ENGINEERING.md gives (Project environment file, Task "
+        f"list): {'. '.join(lost)}. Correct that now. Is it right as it is? Say so in "
+        f"{environment}: `Kept as it is: <file> (<reason>)`."
+    ]
 
 
 def check_scripts(task: Task) -> Step | None:
@@ -677,6 +831,35 @@ def check_scripts(task: Task) -> Step | None:
         [f"`{LIBRARY_CMD} check {name}`" for name in names],
         ["Did this task not write or change one of them? Leave that one alone."],
     )
+
+
+# What can stand before a script that it starts, unlike `shellcheck` or `bash -n`.
+STARTS_A_SCRIPT = set(
+    "env sh bash dash zsh ksh python python3 node pwsh time timeout pipefail -c -e -u "
+    "-x -eu -ex -lc -ec -euc -euo -NoProfile -File".split()
+)
+UX_REVIEW = "`qa-ux-and-operations` for a user interface or deployment"
+
+
+def _ux_review(task: Task) -> str:
+    """When `qa-ux-and-operations` takes part, with the pictures that it opens."""
+    if not task.name or not task.repo.is_git:
+        return UX_REVIEW
+    files = CONTRACT["interface_files"](task.repo, task.until != "finish")
+    looks = [
+        look
+        for look in CONTRACT["_load_looks"](task.repo, task.name)
+        if not CONTRACT["_changed_since_look"](task.repo, look, files, staged=False)
+    ]
+    if not files or looks and not any(look["pictures"] for look in looks):
+        return UX_REVIEW  # nobody can see the change
+    said = f"`qa-ux-and-operations`, because the interface changed ({_files([*files])})"
+    if pictures := CONTRACT["pictures"](task.repo, task.name):
+        said += (
+            f": it opens these, a picture with `attach_image`, a text as it is: "
+            f"{_files(pictures)}"
+        )
+    return said
 
 
 def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
@@ -724,11 +907,11 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
             '.content; await rlm.spawn(role + task, name="reviewer")`',
             f"The task that you give it: {'; '.join(subject)}.",
             "Also start `qa-security-and-supply-chain` when the change touches input, "
-            "access, secrets, personal data or dependencies, and `qa-ux-and-operations` "
-            "for a user interface or deployment. Only `qa-correctness-and-tests` reruns "
-            "the project's tests; the others use the evidence. Wait with "
-            "`await rlm.collect(handles, timeout_ms=...)`, not with a loop over the "
-            "inbox.",
+            "access, secrets, personal data or dependencies, and "
+            f"{task.attempt(UX_REVIEW, _ux_review, task)}. Only "
+            "`qa-correctness-and-tests` reruns the project's tests; the others use the "
+            "evidence. Wait with `await rlm.collect(handles, timeout_ms=...)`, not with "
+            "a loop over the inbox.",
             "Store each verdict as soon as it arrives, before you change a file, and "
             f"exactly as given: `{GUARD_CMD} review {LABEL} --tree {tree} --reviewer "
             "<name> --verdict approved|changes-requested --summary "
@@ -1004,7 +1187,9 @@ def finish_step(task: Task) -> Step:
         elif record["index_tree"] != tree:  # its verdicts are about other files
             noted = [] if GUARD["_task_of"](record) else record.get("follow_ups", [])
             record = {"follow_ups": noted}
-        return _after_review(task, record, title)
+        step = _after_review(task, record, title)
+        step.notes += task.attempt([], _form_notes, task)
+        return step
     record = _record(root)
     see = f"`git diff HEAD` and the new files; `{GUARD_CMD} tree` confirms the tree"
     if record and record["index_tree"] == tree:
@@ -1019,8 +1204,11 @@ def finish_step(task: Task) -> Step:
     return Step(
         "record",
         "record the finished files for the review" if code else "record the files",
-        [*keep(task), f"`{GUARD_CMD} record {LABEL} --worktree`"],
-        ["Delete files that only a check generated first."],
+        [*before_review(task), f"`{GUARD_CMD} record {LABEL} --worktree`"],
+        [
+            "Delete files that only a check generated first.",
+            *task.attempt([], _form_notes, task),
+        ],
     )
 
 
@@ -1076,7 +1264,15 @@ def commit_step(task: Task, others: list[str]) -> Step:
         ready = ready and task.path in staged and task.path not in unstaged
         if task.path in staged:
             report = CONTRACT["cmd_report"](task.repo, task.name, True).data
-            notes += [f"Still missing: {gap}." for gap in report["gaps"]]
+            before = task.state.get("before", [])  # it can have changes of the user
+            older = sorted((set(staged) & set(unstaged)).difference(before))
+            if report["gaps"] and older and not task.report["gaps"]:
+                notes.append(
+                    f"What is staged of {_files(older)} is older than the file, and only "
+                    "the file has all that the contract needs: stage it again."
+                )
+            else:
+                notes += [f"Still missing: {gap}." for gap in report["gaps"]]
             ready = ready and not report["gaps"]
     if ready and record is not None:
         see = "`git diff --cached`; `git write-tree` confirms the tree"
@@ -1097,7 +1293,8 @@ def commit_step(task: Task, others: list[str]) -> Step:
         if path.startswith(CONTRACT["_rel"]("")) and not (root / path).exists()
     ]
     files = [f":/{path}" for path in dict.fromkeys([*contracts, *old])]
-    do = keep(task) if task.name else []
+    do = before_review(task) if task.name else []
+    notes += task.attempt([], _form_notes, task)
     if old:
         do.append(f"Remove {len(old)} finished contracts: `{CONTRACT_CMD} prune`")
     do.append(
@@ -1286,6 +1483,150 @@ def merge(task: Task, branch: str, newer: list[str], first: list[str]) -> Step:
     return Step("merge", "take in what others pushed", do)
 
 
+def _push_hook(root: Path) -> str:
+    """The hook that checks a push in this clone, or "".
+
+    One that only calls Git LFS uploads files and checks nothing. husky has a file for
+    every hook in `_`, which does something only when the project has that hook."""
+    for hook in SCAN["_hooks"](root)["enabled"]:
+        path = root / hook["path"]
+        if path.parent.name == "_":
+            path = path.parent.parent / path.name
+        if hook["name"] != "pre-push" or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = [line.strip().lower() for line in text.splitlines()]
+        if any(line and line[0] != "#" and "lfs" not in line for line in lines):
+            return hook["path"]
+    return ""
+
+
+def _full_check(root: Path) -> str:
+    """The project's command for all checks, or "" when no file says which it is."""
+    command, missing = runpy.run_path(str(CHECK_SCRIPT))["_check_command"](root)
+    if missing:
+        return ""
+    script = next(word for word in command.split() if "scripts/" in word)
+    text = (root / script).read_text(encoding="utf-8", errors="replace")
+    # A script of other people can refuse an option that it does not know.
+    known = re.search(r"(?<![a-z])full(?![a-z])", text, re.I)
+    return command if known else command.rpartition(" ")[0]
+
+
+def _passed_before(task: Task, command: str) -> bool:
+    """Whether `contract.py run` saw this check pass on the files as they are now."""
+    stored = CONTRACT["load_runs"](task.repo, task.name) if task.name else {}
+    passed = [run for run in stored.values() if _shows(run, command, task.root)]
+    if not passed:
+        return False
+    changes = CONTRACT["read_changes"](task.repo)
+    now = CONTRACT["tested_state"](task.repo, changes)
+    trees = CONTRACT["Trees"](task.repo, CONTRACT["_plan_file"](task.repo, task.name))
+    output = CONTRACT["_own_output"](stored, changes, now, trees)
+    return any(CONTRACT["_changed_since"](trees, run, now) <= output for run in passed)
+
+
+def _shows(run: dict[str, Any], command: str, root: Path) -> bool:
+    """Whether a recorded run is this check and passed. In a shell, `|` and `;` can hide
+    that it failed."""
+    text = " ".join(run["argv"]).replace(f"{root}/", "")
+    if (
+        run["exit"]
+        or run["folder"] != "."
+        or re.search(r"[|;\n]|(?<!&)&(?=\s|$)", text)
+    ):
+        return False
+    script, *options = command[command.index("scripts/") :].split()
+    for part in text.split("&&"):
+        words = [word.removeprefix("./") for word in re.split(r"[\s'\"()&]+", part)]
+        words = [word for word in words if word and not re.match(r"\w+=", word)]
+        if script in words and {*options} <= {*words}:
+            before = {w for w in words[: words.index(script)] if not w.isdecimal()}
+            if before <= STARTS_A_SCRIPT:
+                return True
+    return False
+
+
+# What a script only says.
+SAID_RE = re.compile(
+    r"""\b(?:echo|printf|print)\b(?:[ \t(]*(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()]+))*"""
+)
+# Trivy looks for secrets in files and images, unless an option names other scanners.
+TRIVY_RE = re.compile(
+    r"\btrivy\b(?:.*--(?:scanners|security-checks)[= ]\S*secret"
+    r"|(?!.*--(?:scanners|security-checks))(?:\s+-\S+)*"
+    r"\s+(?:fs|filesystem|repo|repository|rootfs|image)\b)"
+)
+
+
+def _commands(path: Path) -> str:
+    """What a script runs, without its remarks and messages, and without other uses of
+    a program that can also look for secrets."""
+    text = (SCAN["_read"](path) or "").replace("\\\n", " ")
+    text = SAID_RE.sub("", re.sub(r"(?m)(?:^|[^\S\n])(?:#|//).*", "", text))
+    lines = text.splitlines()
+    return "\n".join(x for x in lines if "trivy" not in x or TRIVY_RE.search(x))
+
+
+def _looks_for_secrets(root: Path, path: str, check: str) -> bool:
+    """Whether this hook, or the check that runs now, has a scan. In doubt it has none:
+    a second scan costs little."""
+    if not path:
+        return False
+    text = _commands(root / path)
+    if "/_/" in path:  # husky
+        text += _commands(root / path.replace("/_/", "/"))
+    called = re.search(r"scripts/check[\w.]*(?=\s|$|['\";])(.*)", text)
+    if not check and called:
+        # The scan can be in the part that only runs with the option for all checks.
+        options = _full_check(root).partition(" --")[2]
+        if options in called[1]:
+            text += _commands(root / called[0].removesuffix(called[1]))
+    return re.search(SCAN["SCANS"]["secret scan"], text, re.I) is not None
+
+
+def _push(task: Task, push: str, scan: str) -> list[str]:
+    """The points that end with the push. Whatever has to pass first is in one command
+    with it, so that nobody has to read an exit code.
+
+    `scan` looks for secrets. It is left out when the hook or the check that runs now has
+    one: one that only hosted CI runs, or a hook that is off, is too late."""
+    ran = "The checks of this task ran on these files: do not repeat them"
+    ask = "Does the project require other checks before a push? Run those."
+    first, check = [], ""
+    runs = ""  # what looks at the commit before it leaves this computer
+    if hook := task.attempt("", _push_hook, task.root):
+        do = [f"{ran}, and {hook} runs at the push by itself. {ask}"]
+        runs = hook
+    elif not (check := task.attempt("", _full_check, task.root)):
+        do = [f"{ran}. {ask}"]
+    elif task.attempt(False, _passed_before, task, check):
+        do = [f"`{check}` passed on these files already: do not repeat it."]
+    else:
+        first.append(check)
+        runs = next(word for word in check.split() if "scripts/" in word)
+        do = [
+            "No hook checks a push in this clone, so the command below first runs the "
+            "checks of the project. Do they fail? Then nothing is pushed: fix the cause, "
+            "as a new change of this task. Did they fail before it already, or can they "
+            "not run here? Only the user can decide to push without them."
+        ]
+    if not (
+        SCAN["is_declined"](task.root, "secret scan")
+        or task.attempt(False, _looks_for_secrets, task.root, runs, check)
+    ):
+        first.append(f"{{ {scan} || [ $? -eq 2 ]; }}")
+        do.append(
+            "The push looks for secrets first, and a finding stops it: tell the user the "
+            "kind, the file and the commit, never the value. Could it not look? It pushes "
+            "too: say so in the final answer."
+        )
+    command = " && ".join([*first, f"git push {push}"])
+    if Path.cwd().resolve() != task.root.resolve():  # or it pushes another repository
+        command = f"(cd {_word(str(task.root))} && {command})"
+    return [*do, f"`{command}`"]
+
+
 def committed_step(task: Task, commit: str) -> Step:
     """The change is in `commit`."""
     root, head = task.root, GUARD["head_commit"](task.root)
@@ -1392,23 +1733,11 @@ def committed_step(task: Task, commit: str) -> Step:
             "belongs to others, ask before the push: add them first and push them too, push without them this time, or "
             "never ask again in this repository (ENGINEERING.md, Basic checks)."
         )
-    do.append(
-        "The checks of this task ran on these files: do not repeat them, and a hook for "
-        "the push runs by itself. Does the project require other checks before a push? "
-        "Run those."
-    )
-    if checked.get("before_push"):
-        scan = checked["before_push"].replace("<remote>", _word(remote))
-        do.append(
-            f"Look for secrets: `{scan}`. Exit 1: do not push; tell the user the kind, "
-            "the file and the commit, never the value. Exit 2: it could not run; go on "
-            "and say so in the final answer."
-        )
     new = "" if _git(root, "config", "--get", f"branch.{branch}.merge") else "-u "
     target = _word(branch) if branch else "HEAD:<branch>"
     push = f"{new if branch else ''}{_word(remote)} {target}"
-    do.append(f"`git push {push}`")
-    step = Step("push", "push the commit", do)
+    scan = GUARD["PUSH_SCAN"].format("HEAD").replace("<remote>", _word(remote))
+    step = Step("push", "push the commit", [*do, *_push(task, push, scan)])
     step.notes.append(
         "The push succeeded and this step comes back? Then it is done. It was rejected "
         "because the remote has newer commits? `git fetch` and take the next step "
@@ -1487,8 +1816,9 @@ def remember(task: Task, state: dict[str, Any], step: Step) -> None:
         return
     with suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        new = {"until": task.until, "step": said, "times": times, "after": task.after}
-        new |= {key: state[key] for key in KEPT if key in state}
+        # The rest stays as it is: contract.py keeps things there for its report.
+        new = {**state, "until": task.until, "step": said, "times": times}
+        new["after"] = task.after
         if not OPTIONS["docs"]:
             new["docs"] = False
         path.write_text(json.dumps(new) + "\n", encoding="utf-8")
@@ -1767,6 +2097,11 @@ def main(argv: list[str] | None = None) -> int:
             task, step = next_step(
                 where, args.contract, args.until, args.no_contract, args.after
             )
+            if task.broken:
+                step.notes.append(
+                    f"A script of this setup did not work ({'; '.join(task.broken)}). Go "
+                    "on without it, and name it in the final answer."
+                )
     except Problem as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

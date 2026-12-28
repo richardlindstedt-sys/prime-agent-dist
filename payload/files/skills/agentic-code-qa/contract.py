@@ -11,6 +11,10 @@ stores its result; `set` takes evidence that was seen by hand. What it needs to 
 a check, and to notice that files changed since, stays in the Git directory and is never
 committed. After a change, next_step.py adds the next step of the task to the output.
 
+Two rules look at the uncommitted change itself, so that nobody has to remember them:
+a changed interface needs a look (`set --seen`), and project_drift.py names what the
+change leaves behind.
+
 The only subprocesses are `git`, next_step.py beside this file and, for `run`, the
 given command. Nothing else here uses the network.
 """
@@ -25,6 +29,7 @@ import os
 import re
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +45,8 @@ CONTRACTS_DIR = ".prime/agent/contracts"
 VERSIONS = (1, 2)  # 2 adds the plan: request, out_of_scope, decisions, for, check
 STATUSES = ("pending", "passed", "failed", "blocked", "unknown", "n/a")
 DONE_STATUSES = ("passed", "n/a")
+# A gap that waits for the user must not come back, so a blocked criterion settles it too.
+SETTLED = (*DONE_STATUSES, "blocked")
 TEXT_MAX = 300
 SLUG_MAX = 64
 ABANDONED_AFTER = timedelta(days=14)
@@ -154,6 +161,18 @@ AUTOMATIC_TEXTS = (
     GATE_CRITERION.partition("{")[0],
     ENVIRONMENT_CRITERION,
 )
+DRIFT_SCRIPT = Path(__file__).resolve().parent / "project_drift.py"
+UI_CHECK = "interface check"  # "Not wanted: interface check" switches the rule off
+NOTHING_SEEN = "none"  # of --seen: a change that nobody can see, or no way to look
+PICTURES = {
+    "PNG": rb"\x89PNG\r\n\x1a\n",
+    "JPEG": rb"\xff\xd8\xff",
+    "GIF": rb"GIF8[79]a",
+    "WebP": rb"RIFF.{4}WEBP",
+}
+# A text with such a name is no picture and no screen of a terminal either.
+PICTURE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf"}
+PICTURE_MB = 20  # what `attach_image` of Prime Agent takes
 # A model rarely asks for the next step by itself, so every result ends with it, or
 # at least with this pointer.
 NEXT_SCRIPT = Path(__file__).resolve().parent / "next_step.py"
@@ -165,8 +184,10 @@ NEXT_STEP = (
 RUNS_DIR = "prime-agent-contract"  # in the Git directory
 STATED_DIR = "prime-agent-stated"  # there too: the files when `set` said passed
 NEXT_DIR = "prime-agent-next"  # there too: what next_step.py remembers
+SEEN_DIR = "prime-agent-seen"  # there too: the looks at the interface, `set --seen`
 UNKNOWN_FILES = "(unknown, the tested commit is gone)"
 STATED_KEYS = {"evidence", "head", "files"}
+LOOK_KEYS = {"criteria", "files", "pictures"}
 RUN_KEYS = {*STATED_KEYS, "argv", "folder", "exit", "time", "wrote", "path_hash"}
 UNNOTICED = (
     "warning: the result is in the contract, but later changes to the tested files "
@@ -177,6 +198,27 @@ SHOWN_FOLDER_MAX = 60
 SHOWN_PATH_MAX = 40
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 SETS_PATH_RE = re.compile(r"(?:^|(?<=[\s;&|(]))PATH=")
+# What always ends with exit code 0, and what only passes on or cuts what it reads.
+ALWAYS_PASSES = {"true", ":", "echo"}
+FAILING_CHECK = (
+    "Run a command that fails when the criterion is not met. Can no command show it? "
+    "Then use `set` with what you saw."
+)
+FILTERS = set(
+    "cat column cut fold head less more nl sed sort tail tac tee tr uniq wc".split()
+)
+# Two of them can also check something: `sort -c`, `sed '/FAILED/q1'`.
+CHECKING_FILTER_RE = re.compile(
+    r"\bsort\b[^|]*\s(?:-\w*[cC]\b|--check)|\bsed\b[^|]*[qQ] *[1-9]"
+)
+QUOTED_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`""", re.S)
+# Not what a task is about: v1, 2, rc3, 2026, and the number of an issue: fix-1234.
+NUMBER_WORDS_RE = re.compile(
+    r"\b[a-z]+-(?!20\d\d)\d{3,}(?=-|$)|(?:^|(?<=-))(?:v|rc|q)?\d+(?=-|$)"
+)
+TASKS_KEPT = timedelta(days=365)
+SIMILAR_SHOWN = 3
+GAPS_SHOWN = 20
 RUN_EVIDENCE_RE = re.compile(r"`.+`(?: in .+)?: exit 0, [\d-]{10} [\d:]{8}")
 OUTPUT_LINES = 40
 OUTPUT_BYTES = 64_000
@@ -888,10 +930,11 @@ def environment_gaps(repo: Repo, contract: dict[str, Any], staged: bool) -> list
     ):
         where = "staged" if staged else "in the root of the project"
         return [f"{ENVIRONMENT_FILE} is not {where}, although its criterion is passed"]
+    if wrong := _wrong_form(repo, criteria):
+        return wrong
     if not repo.is_git or any(_about_environment(criterion) for criterion in criteria):
         return []
-    changes = read_changes(repo)
-    paths = set(changes.staged) | (set() if staged else changes.unstaged)
+    paths = _changed_paths(read_changes(repo), staged)
     if not exists:
         return [f"{ENVIRONMENT_FILE} was removed"] if ENVIRONMENT_FILE in paths else []
     found = _environment_files(paths)
@@ -903,13 +946,284 @@ def environment_gaps(repo: Repo, contract: dict[str, Any], staged: bool) -> list
     ]
 
 
+def _wrong_form(repo: Repo, criteria: list[dict[str, Any]]) -> list[str]:
+    """What an environment file that this task wrote lacks to be read by the scripts.
+
+    One that the project had before keeps its own form."""
+    if (
+        not repo.is_git
+        or not any(
+            "environment" in _for(c) and c["status"] == "passed" for c in criteria
+        )
+        or _git(repo.root, "cat-file", "-e", f"HEAD:{ENVIRONMENT_FILE}").returncode == 0
+    ):
+        return []
+    try:
+        scan = runpy.run_path(str(SCAN_SCRIPT))
+        kept = scan["kept_as_it_is"](repo.root)
+        found = {
+            ENVIRONMENT_FILE: scan["_environment_gap"](repo.root),
+            scan["AGENTS_FILE"]: scan["_agents_gap"](repo.root, False),
+        }
+        return [
+            f"{name}: {gap}"
+            for name, gap in found.items()
+            if gap and not scan["_covers"](kept, name)
+        ]
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        raise _broken(exc) from None
+
+
 def _environment_files(paths: set[str]) -> set[str]:
     """Those that say what the project runs on."""
     try:
         is_environment_file = runpy.run_path(str(SCAN_SCRIPT))["is_environment_file"]
         return {path for path in paths if is_environment_file(path)}
     except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
-        raise ContractError(_printable(f"{type(exc).__name__}: {exc}")) from None
+        raise _broken(exc) from None
+
+
+def _changed_paths(changes: Changes, staged: bool) -> set[str]:
+    return set(changes.staged) | (set() if staged else changes.unstaged)
+
+
+def _broken(exc: BaseException) -> ContractError:
+    """The failure of another script, for a warning: it must not stop the task."""
+    return ContractError(_printable(f"{type(exc).__name__}: {exc}"))
+
+
+def interface_files(repo: Repo, staged: bool = False) -> dict[str, str | None]:
+    """The changed files that say what a user sees, with their content now, or none when
+    the project does not want the rule."""
+    changes = read_changes(repo)
+    paths = _changed_paths(changes, staged)
+    if not paths:
+        return {}
+    try:
+        scan = runpy.run_path(str(SCAN_SCRIPT))
+        shown = {path for path in paths if scan["is_ui_file"](repo.root, path)}
+        if not shown or scan["is_declined"](repo.root, UI_CHECK):
+            return {}
+    except (Exception, SystemExit) as exc:
+        raise _broken(exc) from None
+    files = {path: blob for path, blob in changes.staged.items() if path in shown}
+    if not staged:
+        files |= _file_ids(repo, shown & changes.unstaged)
+    if _rev_exists(repo, "MERGE_HEAD"):  # what others changed was looked at there
+        theirs = _tree_blobs(repo, "MERGE_HEAD", "")
+        files = {p: blob for p, blob in files.items() if blob != theirs.get(p)}
+    return files
+
+
+def ui_gaps(repo: Repo, contract: dict[str, Any], staged: bool, name: str) -> list[str]:
+    """Name changed interface files when no criterion has a look at how they are now."""
+    files = interface_files(repo, staged) if repo.is_git else {}
+    if not files:
+        return []
+    since = []
+    looks = _load_looks(repo, name)
+    for criterion in contract["criteria"]:
+        look = next((k for k in looks[::-1] if criterion["id"] in k["criteria"]), None)
+        if look is None or criterion["status"] not in SETTLED:
+            continue
+        if criterion["status"] == "blocked" and not look["pictures"]:
+            return []  # nobody can look here, however the files change
+        changed = _changed_since_look(repo, look, files, staged)
+        if staged:  # what an earlier look saw is older, and not a part of the file
+            changed |= {
+                path
+                for path, blob in files.items()
+                if blob != look["files"].get(path)
+                and any(path in k["files"] and k["files"][path] == blob for k in looks)
+            }
+        since.append(changed)
+    changed = min(since, key=len, default=set(files))
+    if not changed:
+        return []
+    return [
+        f"{_names(changed)} changed, but nobody has looked at the interface since: open "
+        f"it and look (`ui-testing` skill), then `contract.py set {_slug_of(name)} "
+        "<criterion> passed --seen <picture, or text of the terminal> --evidence "
+        '"<what you saw>"`, for a criterion that no command proves; none is there? '
+        f'`contract.py add {_slug_of(name)} --criterion "<what has to look right>"`. '
+        "Can nobody see this change, or is it not yours? `passed --seen none` and why. "
+        "No pictures here? `--seen <the text of the page or screen in a file>`, and say "
+        "in the final answer that nobody looked at a picture"
+    ]
+
+
+def _changed_since_look(
+    repo: Repo, look: dict[str, Any], files: dict[str, str | None], staged: bool
+) -> set[str]:
+    """The interface files that are not as they were at a look. Others do not matter."""
+    then = look["files"]
+    changed = {p for p, blob in files.items() if p not in then or then[p] != blob}
+    if staged:  # only a part of a file, or as it was before a later fix
+        now = _file_ids(repo, changed & then.keys())
+        return changed - {path for path, blob in now.items() if blob == then[path]}
+    # Those that are committed since, or changed back.
+    now = _file_ids(repo, then.keys() - files.keys())
+    return changed | {path for path, blob in now.items() if blob != then[path]}
+
+
+def pictures(repo: Repo, name: str) -> list[str]:
+    """The pictures and screens of the interface as it is now that still exist, for the
+    reviewer."""
+    try:
+        looks = _load_looks(repo, name)
+        files = interface_files(repo) if looks else {}
+        return list(
+            dict.fromkeys(
+                picture["path"]
+                for look in looks
+                if not _changed_since_look(repo, look, files, staged=False)
+                for picture in look["pictures"]
+                if _digest(Path(picture["path"])) == picture["hash"]
+            )
+        )
+    except (ContractError, OSError):  # only a help for the reviewer
+        return []
+
+
+def _digest(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_looks(repo: Repo, name: str) -> list[dict[str, Any]]:
+    """What `set --seen` stored in this clone, the last look at the end."""
+    try:
+        text = _runs_path(repo, name, SEEN_DIR).read_text(encoding="utf-8")
+        looks = json.loads(text)
+        return [k for k in looks if {*k} == LOOK_KEYS]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _store_look(repo: Repo, name: str, look: dict[str, Any]) -> list[str]:
+    try:
+        looks = [*_load_looks(repo, name), look]
+        _write_text(_runs_path(repo, name, SEEN_DIR), json.dumps(looks) + "\n")
+    except (ContractError, OSError) as exc:
+        return [f"warning: cannot remember that you looked: {exc}"]
+    return []
+
+
+def take_look(
+    repo: Repo, name: str, ids: list[str], seen: list[str]
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Check the pictures of `--seen` and note how the interface files are now."""
+    nothing = NOTHING_SEEN in seen
+    if nothing and len(seen) > 1:
+        raise ContractError("--seen: give pictures or `none`, not both")
+    warnings = []
+    files: dict[str, str | None] = {}
+    if repo.is_git:
+        try:
+            files = interface_files(repo)
+        except ContractError as exc:
+            warnings = [f"warning: cannot tell what the look is about: {exc}"]
+    found = [] if nothing else [_picture(repo, given, files) for given in seen]
+    if not repo.is_git or warnings:
+        return None, warnings
+    hashes = {picture["hash"]: picture["path"] for picture in found}
+    then: dict[bool, set[str]] = {True: set(), False: set()}
+    for look in _load_looks(repo, name):
+        changed = bool(_changed_since_look(repo, look, files, staged=False))
+        then[changed] |= {picture["hash"] for picture in look["pictures"]}
+    # One size can look as before when only the other one changed.
+    if hashes and hashes.keys() <= then[True] - then[False]:
+        raise ContractError(
+            f"{next(iter(hashes.values()))} shows the same as before the interface "
+            "changed: look at the part that changed. Nobody can see this change? "
+            "`--seen none`, with the reason as evidence"
+        )
+    return {"criteria": ids, "files": files, "pictures": found}, warnings
+
+
+def _picture(repo: Repo, given: str, files: dict[str, str | None]) -> dict[str, str]:
+    """Check a picture, or the text of a terminal, and describe it."""
+    path, given = Path(given).expanduser().resolve(), _printable(given)
+    if not path.is_file():
+        raise ContractError(f"--seen: there is no file {given}")
+    if path.stat().st_size > PICTURE_MB * 1_000_000:
+        raise ContractError(
+            f"{given} has more than {PICTURE_MB} MB; take only the part that changed"
+        )
+    if repo.is_git and path.is_relative_to(repo.root):
+        rel = path.relative_to(repo.root).as_posix()
+        if _git(repo.root, "check-ignore", "-q", "--", rel).returncode == 1:
+            raise ContractError(
+                f"{given} is inside the project and would get into a commit; save "
+                "pictures in a temporary folder outside it"
+            )
+    taken = path.stat().st_mtime_ns
+    for name in files:
+        with suppress(OSError):  # a deleted file
+            if (repo.root / name).lstat().st_mtime_ns > taken:
+                raise ContractError(
+                    f"{given} is older than the last change of {_printable(name)}; look "
+                    "at the interface again and take a new picture"
+                )
+    content = path.read_bytes()
+    return {
+        "path": str(path),
+        "kind": _kind(path.suffix.lower(), content, given),
+        "hash": hashlib.sha256(content).hexdigest(),
+    }
+
+
+def _kind(suffix: str, content: bytes, given: str) -> str:
+    """What the content is, whatever its name says."""
+    for kind, start in PICTURES.items():
+        if re.match(start, content, re.S):
+            return kind
+    if suffix not in PICTURE_SUFFIXES and b"\0" not in content:
+        with suppress(UnicodeDecodeError):
+            if content.decode("utf-8").strip():
+                return "text"
+    raise ContractError(
+        f"{given} is no picture (PNG, JPEG, GIF or WebP) and no text of a terminal"
+    )
+
+
+def drift_gaps(
+    repo: Repo, contract: dict[str, Any], staged: bool, name: str
+) -> list[str]:
+    """What the change leaves behind, as project_drift.py finds it, without what a
+    criterion settles: one that is closed, or waits for the user, and has its words."""
+    if not repo.is_git or not DRIFT_SCRIPT.is_file():
+        return []
+    if not _changed_paths(read_changes(repo), staged):
+        return []
+    # Only a reason counts. "README.md names b.sh instead of a.sh" as the text of one is
+    # none to keep a.sh, and neither is that a command ran.
+    settled = [
+        c["evidence"]
+        for c in contract["criteria"]
+        if c["status"] in SETTLED and not RUN_EVIDENCE_RE.fullmatch(c["evidence"])
+    ]
+    before = _begun(repo, name).get("project")
+    try:
+        found = runpy.run_path(str(DRIFT_SCRIPT))["gaps"](repo.root, staged, before)
+        left = [
+            _printable(message)
+            for message, words in found
+            if not any(_has_words(text, words) for text in settled)
+        ]
+        if len(left) > GAPS_SHOWN:  # after the settled ones, or they hide the others
+            left[GAPS_SHOWN - 1] += f". And {len(left) - GAPS_SHOWN} more like these"
+        return left[:GAPS_SHOWN]
+    except (Exception, SystemExit) as exc:
+        raise _broken(exc) from None
+
+
+def _has_words(text: str, words: list[str]) -> bool:
+    """Whether a text has all of these words; "linter" is also in "linters"."""
+    return bool(words) and all(
+        re.search(rf"(?<!\w){re.escape(word)}", text, re.I) for word in words
+    )
 
 
 def read_plan(source: str, allowed: set[str]) -> dict[str, Any]:
@@ -1022,6 +1336,68 @@ def _review_warnings(criteria: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _task_words(slug: str) -> set[str]:
+    """What a task is about: its slug without numbers, dates and plural endings."""
+    words = NUMBER_WORDS_RE.sub("", slug).split("-")
+    return {re.sub(r"ies$", "y", word).removesuffix("s") for word in words} - {""}
+
+
+def similar_tasks(repo: Repo, slug: str, today: str) -> list[dict[str, str]]:
+    """Earlier contracts of tasks like this one, the newest first: file name and commit.
+
+    Only when they are from two other days, because one day can have parts of one task.
+    Two of three words have to be the same: "update-dependencies" is like
+    "update-npm-dependencies", but "fix-login-error" not like "fix-logout-error".
+    Finished contracts are deleted, so the history has most of them; a bounded time
+    keeps reading it fast.
+    """
+    names = dict.fromkeys(worktree_names(repo), "")
+    if repo.is_git:
+        added = _git(
+            repo.root,
+            "log",
+            f"--since={(_now() - TASKS_KEPT).isoformat()}",
+            "--diff-filter=A",
+            "--no-renames",  # a new contract can look like the deleted one beside it
+            "--name-only",
+            "--format=%h",
+            "--",
+            f"{CONTRACTS_DIR}/",
+        )
+        commit = ""
+        for line in added.stdout.split("\n"):
+            name = line.removeprefix(f"{CONTRACTS_DIR}/")
+            if FILE_RE.fullmatch(name):
+                names[name] = names.get(name) or commit
+            elif line:
+                commit = line
+    words = _task_words(slug)
+    found = [
+        {"name": name, "commit": names[name]}
+        for name in sorted(names, reverse=True)
+        if not name.startswith(today)
+        and 3 * len(words & (other := _task_words(_slug_of(name))))
+        >= 2 * len(words | other)
+        > 0
+    ]
+    return found if len({item["name"][:10] for item in found}) > 1 else []
+
+
+def _similar_note(similar: list[dict[str, str]]) -> list[str]:
+    if not similar:
+        return []
+    shown = [
+        item["name"].removesuffix(".json")
+        + (f" (`git show {item['commit']}`)" if item["commit"] else "")
+        for item in similar
+    ]
+    return [
+        f"note: tasks like this one were done before: {_some(shown, SIMILAR_SHOWN)}. "
+        "Look at how. Are some steps the same each time? Then make them a script "
+        "(`script-library` skill)"
+    ]
+
+
 def cmd_new(
     repo: Repo,
     slug: str,
@@ -1050,8 +1426,10 @@ def cmd_new(
         contract["issue"] = validate_issue(issue)
     contract.update({key: lists[key] for key in PLAN_LISTS if lists and lists[key]})
     contract["criteria"] = _numbered(items, 1)
-    name = f"{contract['created'][:10]}-{slug}.json"
+    today = contract["created"][:10]
+    name = f"{today}-{slug}.json"
     _refuse_symlinked_dir(repo)
+    similar = similar_tasks(repo, slug, today)
     repo.contracts_dir.mkdir(parents=True, exist_ok=True)
     with locked(repo):
         existing = [n for n in worktree_names(repo) if _slug_of(n) == slug]
@@ -1059,7 +1437,7 @@ def cmd_new(
             raise ContractError(f"a contract for slug {slug!r} exists: {existing[0]}")
         write_contract(repo.contracts_dir / name, contract)
     warnings += _review_warnings(contract["criteria"])
-    warnings += _uncovered_warnings(contract, slug)
+    warnings += _uncovered_warnings(contract, slug) + _similar_note(similar)
     if not repo.is_git:
         warnings.append(
             f"warning: {repo.root} is not a Git repository; the contract cannot "
@@ -1074,17 +1452,17 @@ def cmd_new(
             "with the work, so fix the ignore rule"
         )
     text = [f"Created {_rel(name)}", *_criterion_lines(contract["criteria"], "")]
-    return Result(
-        0,
-        {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
-        "\n".join(text),
-        warnings,
-    )
+    data = {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract}
+    data["similar"] = similar
+    return Result(0, data, "\n".join(text), warnings)
 
 
-def _begin(repo: Repo, name: str, args: argparse.Namespace) -> None:
-    """Tell next_step.py how the task ends and what was changed before it."""
+def _begin(repo: Repo, result: Result, args: argparse.Namespace) -> None:
+    """Note for next_step.py and `report` how the task ends, and how the project was
+    before it."""
+    name = Path(result.data["path"]).name
     with suppress(ContractError, OSError):  # only helps to tell whose change it is
+        _runs_path(repo, name, SEEN_DIR).unlink(missing_ok=True)  # of a deleted one
         changes = read_changes(repo)
         before, plan = {*changes.staged, *changes.unstaged}, ""
         if args.source not in (None, "-"):  # the plan was written for this task
@@ -1096,7 +1474,28 @@ def _begin(repo: Repo, name: str, args: argparse.Namespace) -> None:
         docs = not args.no_docs_sources
         state = {"until": args.until, "docs": docs, "before": sorted(before)}
         state["plan"] = plan
+        state["similar"] = result.data["similar"]
+        state["project"] = _snapshot(repo, result.warnings)
         _write_text(_runs_path(repo, name, NEXT_DIR), json.dumps(state) + "\n")
+
+
+def _snapshot(repo: Repo, warnings: list[str]) -> dict[str, Any] | None:
+    """How the project is when the task begins, for project_drift.py.
+
+    A contract that is made late misses what this task did before it. HEAD would not:
+    but it also lacks the changes that the user had made before the task, which nobody
+    can tell apart, and to scan it takes a copy of all files. What HEAD shows without a
+    copy, changed documentation and interface files, is compared with it anyway.
+    """
+    if not DRIFT_SCRIPT.is_file():
+        return None
+    try:
+        found: dict[str, Any] = runpy.run_path(str(DRIFT_SCRIPT))["snapshot"](repo.root)
+        json.dumps(found)
+        return found
+    except (Exception, SystemExit) as exc:
+        warnings.append(f"warning: cannot note how the project is now: {_broken(exc)}")
+        return None
 
 
 def _load_worktree(repo: Repo, ref: str) -> tuple[str, dict[str, Any]]:
@@ -1136,19 +1535,41 @@ def cmd_add(
 
 
 def cmd_set(
-    repo: Repo, ref: str, ids: list[str], status: str, evidence: str | None
+    repo: Repo,
+    ref: str,
+    ids: list[str],
+    status: str,
+    evidence: str | None,
+    seen: list[str] | None = None,
 ) -> Result:
+    """Set criteria by hand. `seen` are the pictures of a look at the interface."""
     with locked(repo):
         name, contract = _load_worktree(repo, ref)
         matches = _criteria_with(contract, name, ids)
         if status != "pending" and (evidence is None or not evidence.strip()):
             raise ContractError(f"status {status!r} requires --evidence")
         given = evidence if evidence and evidence.strip() else None
+        ran = [
+            c["id"]
+            for c in matches
+            if c["status"] == "passed" and RUN_EVIDENCE_RE.fullmatch(c["evidence"])
+        ]
         for criterion in matches:
             criterion["status"] = status
             criterion["evidence"] = given_text(repo, given, "evidence") if given else ""
+        look, warnings = take_look(repo, name, ids, seen) if seen else (None, [])
         write_contract(repo.contracts_dir / name, contract)
-        warnings = _store_stated(repo, name, matches) if status == "passed" else []
+        if status == "passed":
+            warnings += _store_stated(repo, name, matches)
+            if ran:
+                warnings.append(
+                    f"warning: this statement replaced the result of a command for "
+                    f"{', '.join(ran)}, so nothing repeats that check any more. `run` "
+                    f"stores it again; for this statement, `contract.py add "
+                    f'{_slug_of(name)} --criterion "..."` gives a criterion'
+                )
+        if look:
+            warnings += _store_look(repo, name, look)
     return Result(
         0,
         {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
@@ -1230,6 +1651,89 @@ def _shown_job(repo: Repo, job: Job) -> str:
     return validate_text(shown, "command")
 
 
+def refuse_hidden_failure(argv: list[str]) -> None:
+    """Refuse a command whose exit code is 0 whatever the check finds.
+
+    It knows the usual forms and lets every unusual one through.
+    """
+    words = argv
+    if PurePosixPath(argv[0]).name == "env":
+        words = [w for w in argv[1:] if not re.match(r"-|\w+=", w)] or argv
+    found, instead = PurePosixPath(words[0]).name, FAILING_CHECK
+    if found not in ALWAYS_PASSES:
+        found, instead = _hiding_end(*_shell_script(argv))
+    if found:
+        raise ContractError(
+            f"not run, because `{found}` ends with exit code 0 also when the check "
+            f"fails, and the exit code is the result. {instead}"
+        )
+
+
+def _shell_script(argv: list[str]) -> tuple[str, str]:
+    """The script of `bash -c`, also behind another command, and the shell's options."""
+    shells = (n for n, word in enumerate(argv) if PurePosixPath(word).name in SHELLS)
+    options, words = "", iter(argv[next(shells, len(argv)) + 1 :])
+    for word in words:
+        if not word.startswith(("-", "+")):
+            return (word if re.search(r" -\w*c", options) else ""), options
+        options += f" {word}"
+        if re.fullmatch(r"[-+]\w*[oO]", word):  # its value is the next word
+            options += f" {next(words, '')}"
+    return "", options
+
+
+def _hiding_end(script: str, options: str) -> tuple[str, str]:
+    """The end of a shell script that hides a failure, and what to do instead."""
+    plain = _outline(script)
+    statements = [part for part in re.split(r"[;\n]", plain) if part.strip()]
+    leaves = r"<<|(?:^|[;&|){\n]|\b(?:then|else|do)\b)\s*exit\b"  # not `echo exit=$?`
+    if not statements or re.search(leaves, _outline(script, r"\$?\([^()]*\)")):
+        return "", ""
+    if re.search(r"[(){}]", statements[-1]):
+        return "", ""
+    parts = re.split(r"(&&|\|\|)", statements[-1])
+    while len(parts) > 1 and parts[-2] == "&&" and _command(parts[-1]) in ALWAYS_PASSES:
+        parts = parts[:-2]  # `check && echo done` has the result of the check
+    last, settings = _command(parts[-1]), f"{options} {plain}"
+    if last in FILTERS and "|" in parts[-1]:
+        if "pipefail" in settings or CHECKING_FILTER_RE.search(script):
+            return "", ""
+        return f"| {last}", (
+            f"Leave that out: only the last {OUTPUT_LINES} lines of the output are shown "
+            "anyway. Does the check need it? `bash -o pipefail -c '...'`"
+        )
+    shows = last in FILTERS and len(statements) > 1 and len(parts) == 1
+    if not (last in ALWAYS_PASSES or shows and not CHECKING_FILTER_RE.search(script)):
+        return "", ""
+    if ">" in parts[-1]:  # `echo a > b` can fail
+        return "", ""
+    if len(parts) > 1:
+        return f"|| {last}", "Leave that out."
+    if len(statements) == 1:
+        return last, FAILING_CHECK
+    if re.search(r"(?:^| |\bset\s+)-\w*e|\berrexit\b", settings):
+        return "", ""
+    return f"; {last}", f"Write `&& {last}`, or leave it out."
+
+
+def _outline(script: str, groups: str = r"\$?\([^(){}]*\)|\$?\{[^(){}]*\}") -> str:
+    """A shell script without quoted text, comments, redirections and these groups."""
+    text = QUOTED_RE.sub("_", script.replace("\\\n", " "))
+    text = re.sub(r"(?:^|(?<=\s))#.*", "", text, flags=re.M)
+    text = re.sub(r"\d*[<>]&[\d-]+", "", text).replace("|&", "|")
+    text = re.sub(r"&>>?|>&|>\|", ">", text)
+    inner = re.compile(groups)
+    while inner.search(text):
+        text = inner.sub("_", text)
+    return text
+
+
+def _command(part: str) -> str:
+    """The name of the last command of a pipeline, without VARIABLE=value before it."""
+    words = [w for w in part.rpartition("|")[2].split() if not re.match(r"\w+=", w)]
+    return PurePosixPath(words[0]).name if words else ""
+
+
 def execute(argv: list[str], folder: Path) -> tuple[int, str]:
     """Run a command without a shell and return its exit code and last output.
 
@@ -1252,9 +1756,13 @@ def execute(argv: list[str], folder: Path) -> tuple[int, str]:
                 check=False,
             ).returncode
         except OSError as exc:
-            code = 127 if isinstance(exc, FileNotFoundError) else 126  # as in a shell
+            # As in a shell. A folder in PATH that nobody may read, as Windows has one
+            # in WSL, hides that the program is not there.
+            missing = "/" not in argv[0] and shutil.which(argv[0]) is None
+            code = 127 if missing or isinstance(exc, FileNotFoundError) else 126
+            reason = f"there is no program {argv[0]!r}" if missing else exc
             return code, (
-                f"cannot start the command: {exc}\nGive the program and its arguments "
+                f"cannot start the command: {reason}\nGive the program and its arguments "
                 "as separate words; for pipes or && use: bash -c '...'"
             )
         except KeyboardInterrupt:
@@ -1421,12 +1929,19 @@ def _load_records(repo: Repo, name: str, folder: str) -> dict[str, dict[str, Any
     return {i: record for i, record in data.items() if isinstance(record, dict)}
 
 
+def _begun(repo: Repo, name: str) -> dict[str, Any]:
+    """What `new` noted when the task began, or nothing in another clone."""
+    with suppress(ContractError, OSError, ValueError):
+        state = _runs_path(repo, name, NEXT_DIR).read_text(encoding="utf-8")
+        noted = json.loads(state)
+        return noted if isinstance(noted, dict) else {}
+    return {}
+
+
 def _plan_file(repo: Repo, name: str) -> set[str]:
     """The file that `new --from` read. It is no part of the project, so it can go."""
-    with suppress(ContractError, OSError, ValueError, KeyError, TypeError):
-        state = _runs_path(repo, name, NEXT_DIR).read_text(encoding="utf-8")
-        return {json.loads(state)["plan"]}
-    return set()
+    plan = _begun(repo, name).get("plan")
+    return {plan} if isinstance(plan, str) else set()
 
 
 def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
@@ -1540,6 +2055,7 @@ def cmd_run(repo: Repo, ref: str, ids: list[str], argv: list[str], at: Path) -> 
     """
     name, contract = _load_worktree(repo, ref)
     _criteria_with(contract, name, ids)
+    refuse_hidden_failure(argv)
     try:
         folder = at.resolve().relative_to(repo.root).as_posix()
     except ValueError:
@@ -1842,6 +2358,30 @@ def _seen_unstaged(
     }
 
 
+def change_gaps(
+    repo: Repo, contract: dict[str, Any], staged: bool, name: str
+) -> tuple[list[str], list[str]]:
+    """What the change itself still asks for, and what could not be told."""
+    gaps, warnings = [], []
+    find_gaps = {
+        f"{ENVIRONMENT_FILE} still holds": lambda: environment_gaps(
+            repo, contract, staged
+        ),
+        "somebody looked at the interface": lambda: ui_gaps(
+            repo, contract, staged, name
+        ),
+        "the change leaves something behind": lambda: drift_gaps(
+            repo, contract, staged, name
+        ),
+    }
+    for question, find in find_gaps.items():
+        try:
+            gaps += find()
+        except ContractError as exc:
+            warnings.append(f"warning: cannot tell whether {question}: {exc}")
+    return gaps, warnings
+
+
 def _validate_stored_text(contract: dict[str, Any]) -> None:
     """A hand-edited contract must not carry a secret into a commit either."""
     validate_text(contract["title"], "title")
@@ -1877,12 +2417,9 @@ def cmd_report(repo: Repo, ref: str, staged: bool, short: bool = False) -> Resul
     proofs, earlier, found = check_proofs(repo, name, contract, staged, stored)
     warnings += found
     gaps = plan_gaps(contract)
-    try:
-        gaps += environment_gaps(repo, contract, staged)
-    except ContractError as exc:
-        warnings.append(
-            f"warning: cannot tell whether {ENVIRONMENT_FILE} still holds: {exc}"
-        )
+    of_change, found = change_gaps(repo, contract, staged, name)
+    gaps += of_change
+    warnings += found
     done = is_done(contract, gaps)
     shown = (contract, _rel(name), staged, proofs, gaps)
     text = render_report(*shown, cut_commands(repo, _recorded(contract, stored)))
@@ -2042,7 +2579,7 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
     if not dry_run:
         for rel in removed:
             (repo.root / rel).unlink()
-            for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR):
+            for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR, SEEN_DIR):
                 _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
     open_count = len(valid) - len(done)
     verb = "Would remove" if dry_run else "Removed"
@@ -2120,6 +2657,14 @@ def _parser() -> argparse.ArgumentParser:
     set_.add_argument("criterion_ids", metavar="c1[,c2]")
     set_.add_argument("status", choices=STATUSES)
     set_.add_argument("--evidence", help=f"Short evidence (max {TEXT_MAX} chars)")
+    set_.add_argument(
+        "--seen",
+        action="append",
+        metavar="FILE|none",
+        help="Picture (PNG, JPEG, GIF, WebP) of the changed interface, or the text of a "
+        "terminal; can be repeated. Keep the file outside the project until the review "
+        "is done. `none` with the reason as evidence when nobody can see the change",
+    )
     check = sub.add_parser(
         "run",
         parents=[common],
@@ -2215,7 +2760,7 @@ def run(args: argparse.Namespace, command: list[str]) -> Result:
     if args.command == "new":
         result = _new(repo, args, start)
         if repo.is_git:
-            _begin(repo, Path(result.data["path"]).name, args)
+            _begin(repo, result, args)
         return result
     if args.command == "add":
         plan = None
@@ -2224,7 +2769,7 @@ def run(args: argparse.Namespace, command: list[str]) -> Result:
         return cmd_add(repo, args.contract, args.criterion or [], plan)
     if args.command == "set":
         ids = _split_ids(args.criterion_ids)
-        return cmd_set(repo, args.contract, ids, args.status, args.evidence)
+        return cmd_set(repo, args.contract, ids, args.status, args.evidence, args.seen)
     if args.command == "run":
         if args.again:
             return cmd_run_again(repo, args.contract)

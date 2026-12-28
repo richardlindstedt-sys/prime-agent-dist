@@ -32,6 +32,7 @@ SETUP_SKILLS = (
     "delivery-pipeline",
     "project-docs",
     "script-library",
+    "ui-testing",
     "version-control-workflows",
 )
 STAMP = ".checked"  # what `check` found, for exactly these files

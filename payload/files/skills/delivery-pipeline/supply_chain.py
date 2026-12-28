@@ -284,6 +284,11 @@ jobs:
 """
 # The options of the secret scanner for the files of a project with exceptions.
 EXCEPTIONS = {"--config": ".betterleaks.toml", "--ignore-file": ".betterleaksignore"}
+SCAN_OFF = "correct .betterleaks.toml: its exceptions switch the secret scan off"
+# The other file that these settings begin with.
+EXTENDS = re.compile(
+    r"""(?ms)^(\[extend\](?:(?!^\[).)*?^\s*path\s*=\s*)(["']+)(.+?)\2"""
+)
 WORKFLOW_FILE = ".github/workflows/supply-chain.yml"
 HOOK_FILE = ".githooks/pre-push"
 HOOK_ON = "git config --local core.hooksPath .githooks"
@@ -376,6 +381,10 @@ CHECKS = {
 
 class CheckError(Exception):
     """The check could not run, which is not the same as finding nothing."""
+
+
+class SettingsError(CheckError):
+    """The settings of the project are the reason, so only the project can correct it."""
 
 
 @dataclass(frozen=True)
@@ -756,12 +765,28 @@ def _scan_portion(
             (Path(item.get("location", {}).get("path", "?")).parts[0], item)
             for item in _leaks(tool, folder, None, options, env)
         ]
-    if not any(sha == "planted" for sha, _ in found):
-        raise CheckError(
-            "the secret scan did not find a token in a binary file; does an exception "
-            "in .betterleaks.toml cover too much?"
-        )
+        works = any(sha == "planted" for sha, _ in found)
+        if not works and options and _leaks(tool, folder, None, [], env):
+            raise SettingsError(
+                f"{SCAN_OFF}: they hide a planted token in a binary file"
+            )
+    if not works:
+        raise CheckError("the secret scan did not find a token in a binary file")
     return [(sha, item) for sha, item in found if sha in blobs]
+
+
+def _scan_settings(path: Path, tree: Path, scratch: Path, depth: int = 0) -> Path:
+    """The settings of the scan, with the whole path of the file that they extend: it
+    counts from the project, and the scan runs in another folder."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    match = EXTENDS.search(text)
+    if not match or depth > 3 or not (tree / match[3]).is_file():
+        return path
+    other = _scan_settings(tree / match[3], tree, scratch, depth + 1)
+    copy = scratch / f"exceptions-{depth}.toml"
+    text = f"{text[: match.end(1)]}{json.dumps(str(other))}{text[match.end() :]}"
+    copy.write_text(text, encoding="utf-8")
+    return copy
 
 
 def _accepted(path: Path) -> set[str]:
@@ -798,7 +823,7 @@ def check_secrets(
     exceptions = []
     for option, name in EXCEPTIONS.items():
         if (tree / name).is_file():
-            exceptions += [option, str(tree / name)]
+            exceptions += [option, str(_scan_settings(tree / name, tree, scratch))]
             report.lines.append(f"  with the exceptions in {name}")
 
     planted = scratch / "planted"
@@ -810,8 +835,14 @@ def check_secrets(
     _git(planted, env, "add", "settings.py")
     author = ("-c", "user.name=check", "-c", "user.email=check@example.invalid")
     _git(planted, env, *author, "commit", "-q", "--no-gpg-sign", "-m", "planted")
-    if not _leaks(tool, planted, "HEAD", exceptions, env):
-        raise CheckError("the secret scan did not find a planted token")
+    try:
+        works, reason = bool(_leaks(tool, planted, "HEAD", exceptions, env)), ""
+    except CheckError as exc:
+        works, reason = False, f": {exc}"
+    if not works and exceptions and _leaks(tool, planted, "HEAD", [], env):
+        raise SettingsError(f"{SCAN_OFF}{reason or ': they hide a planted token'}")
+    if not works:
+        raise CheckError(f"the secret scan did not find a planted token{reason}")
 
     if new is None:
         commits = int(_git(root, env, "rev-list", "--count", revision))
@@ -827,7 +858,13 @@ def check_secrets(
         ]
     if commits:
         found = {_fingerprint(item) for item in findings}
-        binary, large = _binary_leaks(tool, root, wanted, exceptions, token, env)
+        binary, large = [], 0
+        try:
+            binary, large = _binary_leaks(tool, root, wanted, exceptions, token, env)
+        except CheckError as exc:
+            if not findings:
+                raise
+            report.failures.append(str(exc))  # with what the first scan found
         findings += [item for item in binary if _fingerprint(item) not in found]
         accepted = _accepted(tree / ".betterleaksignore")
         findings = [item for item in findings if _fingerprint(item) not in accepted]
@@ -1296,7 +1333,12 @@ def check(options: argparse.Namespace) -> int:
         files = ["--all"]
         if options.outgoing is not None:  # it needs only the exceptions
             listed = _git(root, index, "ls-files", "-sz", "--", *EXCEPTIONS.values())
-            if "120000 " not in listed:  # a link needs the file that it names
+            settings = EXCEPTIONS["--config"]
+            text = (
+                _git(root, index, "show", f":{settings}") if settings in listed else ""
+            )
+            # A link needs the file that it names, and settings the one they extend.
+            if "120000 " not in listed and not EXTENDS.search(text):
                 entries = filter(None, listed.split("\0"))
                 files = ["--", *(entry.partition("\t")[2] for entry in entries)]
         _git(root, index, "checkout-index", f"--prefix={tree}/", *files)
@@ -1317,6 +1359,9 @@ def check(options: argparse.Namespace) -> int:
             for job in jobs:
                 try:
                     report = job.result()
+                except SettingsError as exc:
+                    failures.append(str(exc))
+                    continue
                 except CheckError as exc:
                     broken.append(str(exc))
                     continue
@@ -1462,7 +1507,9 @@ def setup(options: argparse.Namespace) -> int:
             f"into ENVIRONMENT.md as `Once after cloning: {HOOK_ON}`.{hint}"
         )
     print(
-        "Next: commit these files and run `python3 scripts/supply_chain.py` once. "
+        "Next: leave scripts/supply_chain.py out of the formatter, linter and type "
+        "checker of the project (ruff: `extend-exclude`), so that `setup --update` can "
+        "replace it. Commit these files and run `python3 scripts/supply_chain.py` once. "
         f"{hook} Run the full check when dependencies change, and let the command that "
         "releases or deploys run it first and stop when it fails."
     )

@@ -533,7 +533,8 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
 
     The command for Git gets only the folders in `paths`. Both commands note the
     project, so that the cleaner of prime-agent-setup can remove copies that no
-    project uses any more.
+    project uses any more. The one for Git notes when it succeeded, for docs_search.py:
+    the time of .git/FETCH_HEAD is new after a failed fetch too.
     """
     if source["type"] == "url":
         location = source["location"].strip()
@@ -569,6 +570,7 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
             *("origin", ref),
         ),
         "git checkout -qf FETCH_HEAD",
+        "git config copy.fetched $(date +%s)",
         "git rev-parse HEAD",
     ]
     for path in paths:

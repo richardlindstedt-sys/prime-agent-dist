@@ -31,6 +31,8 @@ PAYLOAD_FILES = (
     "skills/agentic-code-qa/next_step.py",
     "skills/agentic-code-qa/test_next_step.py",
     "skills/agentic-code-qa/repo_scan.py",
+    "skills/agentic-code-qa/project_drift.py",
+    "skills/agentic-code-qa/test_project_drift.py",
     "skills/agentic-code-qa/test_repo_scan.py",
     "skills/agentic-code-qa/references/risk-areas.md",
     "skills/agentic-code-qa/references/sources.md",
@@ -46,6 +48,11 @@ PAYLOAD_FILES = (
     "skills/code-navigation/SKILL.md",
     "skills/code-navigation/start_serena.py",
     "skills/code-navigation/test_start_serena.py",
+    "skills/ui-testing/SKILL.md",
+    "skills/ui-testing/terminal.py",
+    "skills/ui-testing/test_terminal.py",
+    "skills/ui-testing/browser.py",
+    "skills/ui-testing/test_browser.py",
 )
 MAX_FILE = 16 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024

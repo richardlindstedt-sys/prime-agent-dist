@@ -171,7 +171,7 @@ DOCS_NEW = "does not name its project, but is newer than 90 days"
 # What Python's tempfile makes for setup.sh, the programs in scripts and the skills.
 TEMPORARY = re.compile(
     r"(?:prime-(?:agent-setup|check(?:-fixtures)?|ci|library|qa-bootstrap|release"
-    r"|supply-chain|tree)|\.prime-(?:qa|security)-stage)-[a-z0-9_]{8}"
+    r"|supply-chain|tree|ui)|\.prime-(?:qa|security)-stage)-[a-z0-9_]{8}"
 )
 TOOLS = (
     (

@@ -67,7 +67,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_the_skills_of_the_setup_are_known(self) -> None:
         ours = sorted(path.parent.name for path in HERE.parent.glob("*/SKILL.md"))
-        self.assertLessEqual(set(library.SETUP_SKILLS), set(ours))
+        self.assertEqual(sorted(library.SETUP_SKILLS), ours)
         self.save("project-docs")
         self.assertIn("is empty", self.run_main())
         self.assertIn(

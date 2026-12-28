@@ -10,6 +10,8 @@ It installs rules, skills, scripts, roles for subagents and settings below
 - The agent asks its questions once at the start and works until the task is done. It
   writes down the parts of your request, proves each one with a check and has the
   result reviewed before it calls it finished.
+- **UI testing:** it runs web pages in a real browser and terminal programs in a real
+  terminal, uses them and looks at pictures of them, without a window or your help.
 - **Documentation:** name a website, Git repository, folder or PDF file, and the agent
   searches and follows it.
 - **Script library:** steps that come back become tested scripts for all your
@@ -41,12 +43,16 @@ Setup shows one line per step and prints the output of a step that fails.
 - your `sudo` password, when it installs a system package or sets up Docker access;
 - whether to stop Prime Agent, if it is running;
 - whether the agent may use Docker, if Docker was already installed and your
-  account has no access to it.
+  account has no access to it;
+- whether to install a browser for testing web pages, if there is none.
 
 1. **System packages.** Installs GitHub CLI, `pdftotext` (for documentation in PDF
-   files) and Docker if they are missing, with `apt-get` or `pacman`, then adds you
+   files), `tmux` (for testing terminal programs) and Docker if they are missing, with `apt-get` or `pacman`, then adds you
    to the `docker` group and starts Docker.
    If Docker was already installed, it does the latter two only when you agree.
+   A browser is installed only when you agree: `chromium` on Arch, and on Ubuntu and
+   Debian Google Chrome from Google's package (about 460 MB), which adds Google's
+   package source so that updates come with the others.
    **Members of the `docker` group can control the computer as root, and so can
    every program they run, including the agent.** Without `sudo`, or with another
    package manager, setup prints a warning and continues.
@@ -66,7 +72,11 @@ Setup shows one line per step and prints the output of a step that fails.
    only a warning, because everything else works without it. Language servers that
    Serena downloads later go into the same folder. A Serena that you installed
    yourself and `~/.serena` stay untouched.
-6. **Old histories.** Deletes saved sessions whose project folder was deleted, as
+6. **agent-browser 0.45.1**, when there is a browser. Downloads this one program
+   (about 26 MB, checked against a hash) into `~/.local/share/agent-browser`, with a
+   link in `~/.local/bin`, because no system has a package of it. A failure is only a
+   warning; the agent can install it later.
+7. **Old histories.** Deletes saved sessions whose project folder was deleted, as
    described below.
 
 At the end, setup tells you if you have to log out and in again, for example to
