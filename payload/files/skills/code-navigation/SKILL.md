@@ -10,7 +10,7 @@ Setup installs Serena as the MCP server `serena`. It understands code through la
 ## When
 
 - **Use it** to find every use of a symbol before you change its signature, behaviour or name; to rename or delete it; to see the outline of a long file; and to check a changed file for type errors before the project's own checks run.
-- **Use a text search** (`rg`) for strings, comments, configuration, small projects, and languages that it does not serve.
+- **Use a text search** (`rg`, or `git grep` where it is missing) for strings, comments, configuration, small projects, and languages that it does not serve.
 - Each agent that calls it starts its own server, with several hundred MB of memory in a larger project. Let one agent look things up and pass the result on, instead of having every parallel worker start one.
 
 ## Calls

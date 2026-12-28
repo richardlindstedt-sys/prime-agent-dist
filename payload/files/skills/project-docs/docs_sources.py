@@ -123,9 +123,11 @@ def _has_credentials(location: str) -> bool:
             return True
     try:
         parts = urlsplit(location)
-        # A short name is normal, as in https://team@dev.azure.com or ssh://git@host.
+        # A short name is normal, as in ssh://git@host, and also a long one that begins
+        # the path, as in https://team@dev.azure.com/team/project.
         name = parts.username or ""
-        return bool(parts.password or len(name) >= 20 or TOKEN_RE.match(name))
+        long = len(name) >= 20 and not parts.path.startswith(f"/{name}/")
+        return bool(parts.password or long or TOKEN_RE.match(name))
     except ValueError:
         return False
 
@@ -635,7 +637,8 @@ def _run_git(*args: str, **settings: str) -> subprocess.CompletedProcess[str]:
         GIT_ALLOW_PROTOCOL="https:http:ssh:file",
         LC_ALL="C",
     )
-    command = ["timeout", "-s", "KILL", str(GIT_STOP_SECONDS)]
+    # With `-s KILL`, the timeout of uutils stops only Git and not its helpers.
+    command = ["timeout", "-k", "1", str(GIT_STOP_SECONDS)]
     command += ["git", "-c", "credential.interactive=false", *args]
     with subprocess.Popen(  # noqa: S603 - fixed read-only git command, no shell
         command,

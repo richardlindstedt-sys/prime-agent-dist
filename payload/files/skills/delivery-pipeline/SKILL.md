@@ -9,14 +9,31 @@ Use when a user asks to set up, improve or verify QA, local CI, a delivery
 pipeline or a repository check gate. Follow global `AGENTS.md`, `project-docs`,
 `agentic-code-qa`, project instructions and the user's explicit scope. A
 read-only review stays read-only. Do not assume a language, Git host, model,
-cloud provider, container or hosted CI.
+cloud provider, container or hosted CI. Is the request to use Prime Agent in an
+existing project, or to align or convert one? Then follow
+`~/.prime/agent/prompts/takeover.md`, which uses this skill for the pipeline.
+
+## The pipeline of a project
+
+A new project gets this form from the start, and a takeover replaces the old
+pipeline with it. In other projects improve what is there and do not add a second one.
+
+| Part | What it does |
+| --- | --- |
+| `scripts/check` | The one command for all checks, in the language that the project uses for scripts (`scripts/check.py`, `scripts/check.ps1`). Without an option it is fast enough to run after every change: format, lint, types and the quick tests. `--full` (`-Full` in PowerShell) adds the slow tests and builds. It only calls the tools of the project, side by side where they do not depend on each other, and ends with exit code 0 only when all of them ran and passed; a missing tool is a failure. No records of what passed before, no more levels, no switches that skip a check |
+| `scripts/supply_chain.py` | Secrets, vulnerable packages and the SBOM, from `supply_chain.py setup` (below) |
+| `.githooks/pre-push` | Written by `supply_chain.py setup --hook`: a look for secrets in the outgoing commits, then `scripts/check --full` on the files as they are here. It stops when a file that the pushed commits have changed is changed again and not committed, and only names other differences. Each clone turns it on with `git config --local core.hooksPath .githooks`, the "Once after cloning" command in `ENVIRONMENT.md`. That turns off every hook in the folder that `git config core.hooksPath` names now, or else in `.git/hooks`, so look there first: what has to go on needs a place in ours. The upload of Git LFS is part of it already. The hook reads Git's list of pushed commits once, into `$refs`: give that to a command that wants it on standard input. A branch or worktree from before this commit has no hook at all: merge the new commit into it before you push it. Write `scripts/check` before you run `setup --hook`, which also adds a small `.gitattributes` beside each of the two so that they work in a clone with Windows line ends. It replaces a hook manager |
+| Hosted CI, such as GitHub Actions | Only where the project has one already or the user asks for it. It runs `scripts/check --full` and `scripts/supply_chain.py` once more, nothing that only exists there, and never replaces the run on this computer. `supply_chain.py setup --github` writes a workflow for the second one |
+| Release or deployment | The command that delivers runs `scripts/supply_chain.py` first, with `--artifact` for a file or an image, and stops when it fails or cannot run. This is what stops a vulnerable package |
+
+`ENVIRONMENT.md` names these commands below "Commands".
 
 ## Discover and plan
 
 1. Establish the requested outcome, authorized effects and target. Consult
    only documentation and configuration the user permits. Inspect the actual
    stack, toolchains, lockfiles, existing checks, version-control state and
-   delivery artifacts without exposing credentials or private configuration.
+   delivery artifacts without exposing credentials or other secrets.
 2. Reuse existing project-native checks and compatible tools, and a starter for
    this language or toolchain from the script library, if it has one
    (`script-library` skill). For real gaps,
@@ -51,14 +68,19 @@ cloud provider, container or hosted CI.
    the repository already has an equivalent one or the user does not want it. In
    the repository, run
    `python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup`. It adds
-   `scripts/supply_chain.py`, and for a GitHub repository a workflow that also runs
-   each week, because new vulnerabilities become known without a change. Then
+   `scripts/supply_chain.py`. Does the user want hosted CI on GitHub? Then
+   `--github` also adds a workflow, which runs each week too, because new
+   vulnerabilities become known without a change. Then
    - in the pre-push hook, look only for secrets:
      `python3 scripts/supply_chain.py --commit <pushed sha> --outgoing <remote>`. A new
-     vulnerability in an old package must not stop the push of other work. Found the
-     full check in an older hook? Change it to this;
+     vulnerability in an old package must not stop the push of other work. `setup
+     --hook` writes such a hook. Found the full check in an older hook? Change it to
+     this, once the CI or the command that releases or deploys stops on a
+     vulnerability; ask first, because it changes what stops a release;
    - for another CI system, add `python3 scripts/supply_chain.py` as a job on a full
-     clone. Without any CI, run it when dependencies change and before a release;
+     clone;
+   - run it when dependencies change, and let the command that releases or deploys
+     run it first and stop when it fails or cannot run;
    - run it, and fix what it reports: update vulnerable packages, create missing
      lock files, and tell the user about a leaked secret, which only they can
      replace. For what cannot be fixed now, add an exception for that one finding,
@@ -69,12 +91,18 @@ cloud provider, container or hosted CI.
      with `--artifact <path or docker:image> --sbom <file>` and ship that SBOM.
 
    It scans the commit and its history for secrets, writes a CycloneDX SBOM and
-   fails on known vulnerabilities from severity 7. It downloads pinned scanners and
+   fails on known vulnerabilities from severity 7 (`--fail-on`). A comment such as
+   `betterleaks:allow` in a line does not count, only `.betterleaksignore` does.
+   Pictures, fonts, binary files over 20 MB, the files that Git LFS keeps and the
+   message of a tag are not searched. A path in
+   `.betterleaks.toml` begins with `(?:^|/)`, not `^`, because binary files are
+   scanned below another folder. It downloads pinned scanners and
    the vulnerability list, and sends nothing about the project; `--online` is faster
    but sends package names, so use it only when the user agrees. It runs on Linux
    and macOS. It does not analyze the project's own code: add the ecosystem's
    scanner for that when the risk calls for it.
-3. In a pipeline with its own tools, cover the same: use redacted secret scans of the current
+3. In a pipeline with its own tools, cover the same. Does it keep results for a
+   state of the files? Leave `.prime/agent/contracts/` out of the key. Use redacted secret scans of the current
    tree and the exact authorized outgoing content when a push is possible,
    an up-to-date dependency vulnerability audit,
    and an artifact-matched SBOM for distributable artifacts. Assess the tools
@@ -94,7 +122,10 @@ cloud provider, container or hosted CI.
    Obtain authorization before network access or transmitting private
    dependency metadata, source, artifacts or findings to external services.
    Use disposable fixtures and explicit authorization for dynamic testing.
-4. Prefer the user's chosen local or hosted CI. A versioned per-repository
+4. The CI is local: the full gate runs on this computer before a push and before a
+   release, unless the user says something else. Hosted CI is an addition. Never leave
+   a check to it because the check is slow, or cannot run here: solve that, for
+   example in a container, or report the check as blocked. A versioned per-repository
    pre-push hook may run the full local gate when authorized, without the check of
    all packages for vulnerabilities (step 2); preserve any
    existing hook configuration and never change global Git configuration.
@@ -102,7 +133,9 @@ cloud provider, container or hosted CI.
    single owner. Avoid an identical full run immediately beforehand when the
    required gate will run on equivalent inputs; preserve all mandatory checks,
    broader pre-commit requirements and existing gate rules.
-   Ensure the gate checks the content actually being pushed, reports blocked
+   The look for secrets covers the pushed commits; the other checks see the files as
+   they are, so do not call them a check of the commit when the hook names a
+   difference. Ensure that the gate reports blocked
    prerequisites and documents recovery and any deliberate bypass.
 5. Verify the final workflow with project-native commands and independent
    evidence. Follow global [AGENTS.md](../../AGENTS.md) for risk-based

@@ -138,7 +138,7 @@ class Base(unittest.TestCase):
                     .replace("<name>", "qa")
                     .replace("approved|changes-requested", verdict)
                     .replace("<what they checked and found>", "looked at it")
-                    .replace("<their words>", "just ship it")
+                    .replace("<their words in one line>", "just ship it")
                 ]
             elif step["step"] == "push":
                 commands = [c for c in commands if c.startswith("git push")]
@@ -367,9 +367,12 @@ class FollowTests(Base):
         for until in ("finish", "commit"):
             self.sh("git add -A")
             step = self.step("--no-contract", "--until", until)
-            self.assertEqual(step["step"], "start")
-            self.assertIn("Code is changed: app.py. Did this", step["notes"][0])
-            self.assertIn("leave it alone", step["notes"][0])
+            self.assertEqual(step["title"], "changed code needs a contract")
+            self.assertIn("Code is changed: app.py. Did this", step["do"][0])
+            self.assertIn("leave it alone", step["do"][0])
+            self.assertIn("Set the goal", step["do"][1])
+            self.assertIn("contract.py new <slug>", step["do"][2])
+            self.assertEqual((len(step["do"]), step["notes"]), (3, []))
 
     def test_a_repository_without_a_commit(self) -> None:
         self.sh("git init -q -b main")
@@ -394,13 +397,23 @@ class StepTests(Base):
     def change(self, text: str = "X = 2\n") -> None:
         self.write("app.py", text)
 
-    def approve(self, verdict: str = "approved") -> None:
+    def record(self, more: str = "") -> str:
         guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
-        tree = json.loads(self.sh(f"{guard} record reviewed --json"))["index_tree"]
+        said = self.sh(f"{guard} record reviewed {more} --json")
+        return json.loads(said)["index_tree"]
+
+    def judge(
+        self, tree: str, verdict: str, more: str = "", said: str = "qa: checked"
+    ) -> None:
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        name, _, summary = said.partition(": ")
         self.sh(
-            f"{guard} review reviewed --tree {tree} --reviewer qa --verdict {verdict} "
-            "--summary checked --json"
+            f"{guard} review reviewed --tree {tree} --reviewer {name} --verdict {verdict} "
+            f"--summary {shlex.quote(summary)} --json {more}"
         )
+
+    def approve(self, verdict: str = "approved") -> None:
+        self.judge(self.record(), verdict)
 
     def test_the_ending_is_remembered_for_its_contract_only(self) -> None:
         self.new()
@@ -496,6 +509,17 @@ class StepTests(Base):
             (path / ".checked").write_text(json.dumps(stamp))
         return path
 
+    def test_the_search_for_lessons_prints_all_of_them(self) -> None:
+        (point,) = [p for p in self.step()["do"] if "Look for lessons" in p]
+        self.assertIn("follow those that fit before you run anything", point)
+        entry = mock.Mock(title="Trap", content="Use -B.")
+        rlm = mock.Mock()
+        rlm.harness.search.return_value = [entry]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            exec(re.findall(r"`(.+?)`", point)[0], {"rlm": rlm})  # noqa: S102
+        self.assertEqual(out.getvalue(), "Trap \n Use -B.\n")
+
     def test_the_first_step_names_the_scripts_of_the_library(self) -> None:
         start = "\n".join(self.step()["do"])
         self.assertNotIn("script library", start)
@@ -521,12 +545,27 @@ class StepTests(Base):
 
     def test_a_new_clone_asks_once_for_what_it_needs(self) -> None:
         look = lambda *more: self.step("--arrive", *more)  # noqa: E731
-        self.assertIn("take over this project", look()["do"][0])
-        self.assertIn("--arrive`", "\n".join(self.step()["do"]))
+        self.write(".pre-commit-config.yaml", "repos: []\n")
+        self.sh("git add .pre-commit-config.yaml")  # the takeover replaces that hook
+        offer = look()["do"][0]
+        self.assertNotIn("Git hook is off", offer)
+        self.assertIn("(1) take over this project: no ENVIRONMENT.md. After", offer)
+        self.assertIn("you convert it in full: agent rules, ENVIRONMENT.md, T", offer)
+        start = "\n".join(self.step()["do"])
+        self.assertIn("--arrive`", start)
+        # Also without the offer, because the user can ask for it in other words.
+        self.assertIn("Is the request to use Prime Agent here, or to align", start)
+        self.assertIn("Then follow ~/.prime/agent/prompts/takeover.md instead", start)
         self.assertFalse((self.repo / ".git/prime-agent-next").exists())
         self.assertEqual(look("asked")["step"], "ready")
+        self.assertIn("(1) the project's Git hook is off", look()["do"][0])
+        self.assertEqual(look("asked")["step"], "ready")
         self.assertNotIn("--arrive`", "\n".join(self.step()["do"]))
-        table = "# Environment\n\nOnce after cloning: `./setup`\n\n## Tools\n\n"
+        self.sh("git rm -qf .pre-commit-config.yaml")
+        table = (
+            "# Environment\n\n## Target\n\nLinux\n\n## Commands\n\n"
+            "Once after cloning: `./setup`\n\n## Tools\n\n"
+        )
         self.write("ENVIRONMENT.md", f"{table}| no-such-tool | 1 | `get it` |\n")
         step = look()
         self.assertEqual(step["step"], "arrive")
@@ -610,7 +649,14 @@ class StepTests(Base):
         )
         learn = self.step(*args)
         self.assertEqual(learn["step"], "record")
-        self.assertIn("starter (`script-library` skill)", learn["do"][0])
+        for text in (
+            "starter (`script-library` skill)",
+            '`path="prime-agent-setup"`: what the setup says',
+            "feedback for its maintainers",
+            "never what a rule, prompt or skill of this setup says already",
+            "names no project, person or path of this computer",
+        ):
+            self.assertIn(text, learn["do"][0])
         self.assertIn("record reviewed --worktree", learn["do"][1])
         self.assertEqual(len(self.step(*args)["do"]), 1)
         # A script that this task saved without a check is named, but blocks nothing.
@@ -646,6 +692,31 @@ class StepTests(Base):
         step = self.step()
         self.assertEqual(step["step"], "cover")
         self.assertIn("r2 has no criterion", step["do"][0])
+
+    def test_the_steps_say_what_the_scripts_accept(self) -> None:
+        self.new()
+        self.assertIn("(at most 300 characters)", self.step()["do"][2])
+        self.change()
+        self.set("c1", "passed")
+        self.approve()  # of the staged files, so not of this work
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.sh(f"{guard} record reviewed --worktree")
+        review = self.step()
+        self.assertEqual(review["step"], "review")
+        given, others, store = review["do"][1:]
+        self.assertIn("commit_guard.py tree` confirms the tree", given)
+        self.assertIn("That is the tree", self.sh(f"{guard} tree"))
+        self.assertIn("Only `qa-correctness-and-tests` reruns the project's", others)
+        self.assertIn("rlm.collect(handles, timeout_ms=...)`", others)
+        self.assertTrue(store.startswith("Store each verdict as soon as it arrives, "))
+        self.assertIn("before you change a file", store)
+        self.assertIn("each one line, at most 300 characters", store)
+        done = "\n".join(self.follow()["do"])
+        self.assertRegex(
+            done, r"contract\.py report task --short`, not the whole table"
+        )
+        self.assertIn("Then only what is new since then", done)
+        self.assertIn("still running in the background? Let it end first", done)
 
     def test_blocked_work_does_not_stop_the_rest(self) -> None:
         self.new("task", "one", "two")
@@ -692,8 +763,9 @@ class StepTests(Base):
         self.approve()
         step = self.step()
         self.assertEqual(step["step"], "commit")
-        self.assertIn("pre-commit", step["do"][0])
-        self.assertIn('--hooks-checked "ran pre-commit on the', step["do"][1])
+        self.assertIn("Is another reviewer that you started still", step["do"][0])
+        self.assertIn("pre-commit", step["do"][1])
+        self.assertIn('--hooks-checked "ran pre-commit on the', step["do"][2])
         self.assertIn("Not part of the commit: notes.txt", step["notes"][0])
         # A staged file that changed after the review has to be staged again.
         self.approve("changes-requested")
@@ -753,12 +825,18 @@ class StepTests(Base):
         self.new()
         self.change()
         notes = "\n".join(self.step("--contract", "task")["notes"])
-        self.assertIn("changes before this task: own.py, test_app.py. Keep", notes)
+        # They can be work of this task too, so the step does not say whose it is.
+        said = (
+            "when the contract was made: own.py, test_app.py. Your own change of this"
+        )
+        self.assertIn(said, notes)
+        self.assertIn("Otherwise keep it, and do not fix", notes)
         self.set("c1", "failed")
         self.assertIn("in own.py, test_app.py? Then do not", self.step()["do"][2])
         self.set("c1", "passed")
         step = self.step("--contract", "task", "--until", "commit")
-        self.assertIn("own.py, test_app.py. Leave those out", "".join(step["notes"]))
+        self.assertIn(said, "".join(step["notes"]))
+        self.assertIn("Otherwise leave it out", "".join(step["notes"]))
         self.sh("git add app.py .prime")
         record = f"{SKILLS}/version-control-workflows/commit_guard.py record --json"
         self.sh(record)
@@ -766,11 +844,11 @@ class StepTests(Base):
         self.assertNotIn("own.py", self.step()["do"][1])
         self.sh(f"{record} --worktree")
         done = ("--contract", "task", "--until", "finish")
-        said = "that own.py, test_app.py had uncommitted changes before this task. The "
-        self.assertIn(f"{said}approval covers them too", self.step(*done)["do"][1])
+        said = "unless it is your own change: that own.py, test_app.py was already"
+        self.assertIn(said, self.step(*done)["do"][1])
         (self.repo / "own.py").unlink()
         self.sh(f"{record} --worktree")
-        self.assertIn("that test_app.py had", self.step(*done)["do"][1])
+        self.assertIn("that test_app.py was", self.step(*done)["do"][1])
 
     def test_documentation_that_was_left_out_becomes_a_commit(self) -> None:
         self.new()
@@ -814,7 +892,7 @@ class StepTests(Base):
         self.sh(
             f"{SKILLS}/agentic-code-qa/contract.py new task --json --from plan.json"
         )
-        self.assertIn("this task: own.txt. Keep", str(self.step()["notes"]))
+        self.assertIn("was made: own.txt. Your own", str(self.step()["notes"]))
         # Neither of them is a forgotten part of the task after the commit.
         done = self.follow("--contract", "task", "--until", "commit")
         self.assertNotIn("Not committed", str(done))
@@ -833,6 +911,72 @@ class StepTests(Base):
         self.follow("--contract", "task", "--until", "commit", files="app.py")
         changed = self.sh("git show --format= --name-status --no-renames HEAD")
         self.assertRegex(changed, r"D\t\S+-old\.json")
+
+    def test_other_finished_work_is_named_before_the_commit(self) -> None:
+        for slug in ("second", "first"):
+            self.new(slug)
+            self.write(f"{slug}.py", "X = 2\n")
+            self.sh(
+                f"{SKILLS}/agentic-code-qa/contract.py set {slug} c1 passed --json "
+                "--evidence seen"
+            )
+            self.follow("--contract", slug)
+        (path,) = (self.repo / ".prime/agent/contracts").glob("*-first.json")
+        contract = json.loads(path.read_text())
+        contract["created"] = "2026-01-01T00:00:00+00:00"
+        path.write_text(json.dumps(contract))
+        until = ("--until", "commit")
+        said = "\n".join(self.step("--contract", "second", *until)["do"])
+        only = "first. Did the user ask for a commit of this task only? Then leave them"
+        self.assertIn(f"Finished and not committed either: {only} out", said)
+        self.assertIn("First `python3 ~/", said)
+        self.assertIn("next_step.py --contract first --until commit`.", said)
+        # Seen from the older task, that one is first, so the two never wait in a circle.
+        (second,) = path.parent.glob("*-second.json")
+        repo = next_step.CONTRACT["find_repo"](self.repo)
+        older = next_step.Task(repo, "commit", path.name)
+        (said,) = next_step._other_tasks(older, [second.name])
+        self.assertTrue(said.endswith("A commit for each? This one first."), said)
+        # Its work goes into the same commit, and the check before that names both.
+        self.sh("git add -A")
+        self.approve()
+        whole = path.read_text()
+        path.write_text(whole[:-20])  # nobody can read the older one any more
+        self.sh("git add -A")
+        self.approve()
+        commit = self.step("--contract", "second")
+        self.assertNotIn("--contract first", commit["do"][-1])
+        path.write_text(whole)
+        self.sh("git add -A")
+        self.approve()
+        commit = self.step("--contract", "second")
+        self.assertIn("--contract second --contract first ", commit["do"][-1])
+        self.sh(self.commands(commit)[-1].replace("<message>", "Both"))
+        self.assertEqual(self.sh("git status --porcelain"), "")
+        self.assertEqual(self.step("--contract", "second")["step"], "done")
+
+    def test_a_commit_without_a_name_asks_the_user_for_it(self) -> None:
+        self.new()
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git config user.useConfigOnly true && git add -A")
+        self.approve()
+        until = ("--contract", "task", "--until", "commit")
+        self.assertNotIn("Ask the user", "\n".join(self.step(*until)["do"]))
+        for name in ENV:
+            if name.startswith(("GIT_AUTHOR", "GIT_COMMITTER")):
+                del os.environ[name]
+        _, ask, commit = self.step(*until)["do"]
+        self.assertIn("Git does not know who commits here. Ask the user", ask)
+        self.assertIn("do not change the Git configuration", ask)
+        command = re.findall(r"`(python3 .+)`", commit)[0]
+        for text, value in (("name", "Ann"), ("address", "a@b.c"), ("message", "X")):
+            command = command.replace(f"<{text}>", value)
+        self.sh(command)
+        self.assertEqual(
+            self.sh("git log -1 --format='%an %ae %cn'"), "Ann a@b.c Ann\n"
+        )
+        self.sh("git config user.name", expect=1)
 
     def test_the_guard_goes_on_with_the_task_of_the_last_step(self) -> None:
         guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
@@ -857,10 +1001,11 @@ class StepTests(Base):
         self.set("c1", "passed")
         self.sh("git add -A")
         self.approve()
-        self.sh("git commit -qm unchecked")
+        self.change("X = 2  # more\n")
+        self.sh("git commit -qam unchecked")
         step = self.step("--contract", "task", "--until", "push")
         self.assertEqual(step["step"], "stop")
-        self.assertIn("did not pass before this commit", step["do"][0])
+        self.assertIn("committed tree differs", step["do"][0])
         self.assertIn("Do not push", step["do"][1])
         # Section 4 asks for a review of the commit itself; after that it goes on.
         self.sh(self.commands(step)[0])
@@ -868,7 +1013,7 @@ class StepTests(Base):
         self.approve("changes-requested")
         fix = self.step()
         self.assertEqual(fix["step"], "fix")
-        self.assertIn("a commit of its own", fix["do"][-1])
+        self.assertIn("a new change on top of the commit", fix["do"][-1])
         self.change("X = 2  # fixed\n")
         self.set("c1", "passed", "seen again")
         self.assertEqual(self.step()["step"], "stage")
@@ -966,6 +1111,41 @@ class StepTests(Base):
         done = self.follow()
         self.assertIn("Files changed after some checks ran", "\n".join(done["do"]))
 
+    def test_checks_that_are_proven_one_at_a_time_all_come_back(self) -> None:
+        self.new("task", *"abcde")
+        self.change()
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        check = f"{sys.executable} -B -c 'import app'"
+        for number in range(1, 6):
+            self.sh(f"{run} c{number} --json -- {check} {number}")
+        self.change("X = 3\n")
+        self.assertIn("(c1, c2, c3, c4, c5).", self.step()["do"][0])
+        for number in range(1, 5):
+            said = self.sh(f"{run} c{number} -- {check} {number}")
+            self.assertIn("NEXT STEP: repeat the checks", said)
+            self.assertNotIn("This same step came", said)
+        self.assertIn("again` (c5).", said)
+        self.sh(f"{run} c5 -- {check} 5")
+        self.assertEqual(self.step()["step"], "record")
+
+    def test_checks_that_outdate_now_more_and_now_less_come_to_an_end(self) -> None:
+        self.new("task", "one", "two", "three")
+        self.change()
+        self.write("a.txt", "0\n")
+        self.write("b.txt", "0\n")
+        self.sh("git add a.txt b.txt && git commit -qm files")
+        write = "import sys, time; open(sys.argv[1], 'w').write(str(time.time_ns()))"
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        check = f"{sys.executable} -B -c {shlex.quote(write)}"
+        for number, file in enumerate(("a.txt", "b.txt", os.devnull), 1):
+            self.sh(f"{run} c{number} --json -- {check} {file}")
+        left = []
+        while (step := self.step())["step"] == "repeat" and len(left) < 9:
+            left.append(step["do"][0].count("c", step["do"][0].index("(")))
+            self.sh(f"{run} --again --json")
+        self.assertEqual(left, [1, 2, 1])
+        self.assertEqual(step["step"], "record")
+
     def test_every_outdated_check_is_repeated(self) -> None:
         self.new("task", "one", "two")
         run = f"{SKILLS}/agentic-code-qa/contract.py run task"
@@ -1006,10 +1186,580 @@ class StepTests(Base):
         self.sh("git add -A && git commit -qm wip")
         self.assertEqual(self.step("--contract", "task")["step"], "prove")
         self.set("c1", "passed")
+        self.change()
         self.sh("git add -A && git commit -qm done")
         step = self.step("--contract", "task")
         self.assertEqual(step["step"], "done")
         self.assertIn("needs its own contract", step["notes"][0])
+        self.assertRegex(step["do"][0], r"^This clone knows of no review of \w+ \w+\.")
+        self.approve()
+        self.assertNotIn("no review", self.step("--contract", "task")["do"][0])
+
+    def test_work_that_the_user_commits_with_open_findings_is_reviewed(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        tree = self.record("--worktree")
+        self.judge(tree, "changes-requested")
+        whole = self.sh("git rev-parse HEAD").strip()
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                if fixed:
+                    self.sh(f"git reset -q {whole}")
+                    self.judge(self.record("--worktree"), "changes-requested")
+                    self.change("X = 2  # fixed\n")
+                    self.set("c1", "passed", "seen again")
+                self.sh("git add -A && git commit -qm mine")
+                step = self.step("--contract", "task")
+                if not fixed:  # the commit has what the reviewer saw
+                    self.assertEqual(step["step"], "fix")
+                    self.assertIn("contract.py run task --again", step["do"][-1])
+                    self.approve()
+                    self.assertEqual(self.step("--contract", "task")["step"], "done")
+                    continue
+                self.assertEqual(step["step"], "stop")
+                self.assertIn("what the review found: qa: checked", step["do"][0])
+                self.sh(self.commands(step)[0])
+                step = self.step("--contract", "task")
+                self.assertEqual(step["step"], "review")
+                self.assertIn("nobody has looked at again: qa: checked", step["do"][1])
+                self.judge(self.record(), "approved")
+                done = self.step("--contract", "task")
+                self.assertEqual(done["step"], "done")
+                self.assertNotIn("review found", done["do"][0])
+
+    def test_work_that_the_user_commits_as_it_was_approved_is_done(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.write("other.py", "Y = 1\n")
+        self.set("c1", "passed")
+        self.judge(self.record("--worktree"), "approved")
+        self.sh("git add app.py .prime && git commit -qm mine")
+        self.assertNotIn("No review", self.step("--contract", "task")["do"][0])
+        # Somebody goes on with another commit; the reviewer finds something after all.
+        self.sh("git add -A && git commit -qm more")
+        self.assertIn("Nobody", str(self.late("No review covers")))
+
+    def late(self, before: str) -> str:
+        """What the last step says first, before and after a finding came."""
+        said = self.step("--contract", "task")["do"][0]
+        self.assertNotIn(before, said)
+        self.judge(self.record_tree(), "changes-requested")
+        return self.step("--contract", "task")["do"][0]
+
+    def record_tree(self) -> str:
+        path = self.repo / ".git/prime-agent-guard/reviewed.json"
+        return json.loads(path.read_text())["index_tree"]
+
+    def until_checked(self) -> None:
+        """A task that ends with a push, up to its commit."""
+        self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
+        self.sh("git push -qu up main")
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task", "--until", "push")
+        self.sh(self.commands(step)[0].replace("<message>", "Change"))
+
+    def document(self) -> None:
+        """A checked commit of documentation on top."""
+        self.write("README.md", f"{len(self.seen)}\n")
+        self.sh("git add README.md")
+        step = self.step("--no-contract", "--until", "commit")
+        self.sh(self.commands(step)[-1])
+        step = self.step("--no-contract", "--until", "commit")
+        self.sh(self.commands(step)[0].replace("<message>", "Docs"))
+
+    def test_a_commit_that_was_not_checked_is_found_below_others(self) -> None:
+        self.until_checked()
+        self.document()
+        # The usual order: both were checked.
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        self.sh("git push -q")
+        self.change("X = 2  # more\n")
+        self.set("c1", "passed", "again")
+        self.watch()
+        self.sh("git add -A && git commit -qm unchecked")
+        self.document()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn("was not checked, and a later one is on top", step["do"][0])
+        self.sh(self.commands(step)[0])
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("and what came after it", step["do"][1])
+        self.approve()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        self.assertIn("it was reviewed after the commit", step["do"][0])
+        self.assertNotIn("HEAD is a later commit", "\n".join(step["do"]))
+        self.document()  # that changes nothing about it
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+
+    def test_a_finding_after_the_commit_is_named_until_it_is_settled(self) -> None:
+        self.until_checked()
+        self.judge(self.record_tree(), "changes-requested")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        said = self.sh(self.commands(step)[-1])
+        self.assertIn("until a reviewer has looked again", said)
+        self.document()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn(": qa: checked. Do they apply?", step["do"][0])
+        # It was pushed all the same.
+        self.sh("git push -q")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "done")
+        self.assertIn("found this in what was pushed: qa: checked", step["do"][0])
+        # A new change of the same task settles it.
+        self.change("X = 2  # fixed\n")
+        self.set("c1", "passed", "again")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[0].replace("<message>", "Fix"))
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+
+    def user_commits(self, file: str = "README.md", text: str = "user\n") -> None:
+        """A commit without the guard."""
+        self.write(file, text)
+        self.sh(f"git add {file} && git commit -qm user")
+
+    def checked(self) -> dict[str, str]:
+        path = self.repo / ".git/prime-agent-checked.json"
+        found = json.loads(path.read_text())
+        return {name: said for name, said in found.items() if name != "since"}
+
+    def head(self) -> str:
+        return self.sh("git rev-parse HEAD").strip()
+
+    def test_a_finding_is_kept_when_a_second_reviewer_has_another(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git add -A")
+        self.judge(self.record(), "changes-requested", said="one: F1; F1b")
+        self.change("X = 2  # F1\n")
+        self.sh("git add -A")
+        # The second one still looked at the first tree.
+        self.judge(self.record(), "changes-requested", said="two: F2")
+        self.change("X = 2  # F2\n")
+        self.sh("git add -A")
+        self.set("c1", "passed", "again")
+        self.sh("git add -A")
+        self.record()
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("at again: two: F2; one: F1; F1b.", step["do"][1])
+        self.approve()
+        self.assertEqual(self.step("--contract", "task")["step"], "commit")
+
+    def test_a_finding_below_a_later_commit_is_not_lost(self) -> None:
+        self.until_checked()
+        commit, tree = self.head(), self.record_tree()
+        self.user_commits()
+        self.judge(tree, "changes-requested")
+        self.assertEqual(self.checked()[commit], "qa: checked")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn(f"about commit {commit[:12]}: qa: checked", step["do"][0])
+        # A fix of the same task settles it, whatever is on top.
+        self.change("X = 2  # fixed\n")
+        self.set("c1", "passed", "again")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[0].replace("<message>", "Fix"))
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        self.assertEqual(set(self.checked().values()), {""})
+
+    def test_a_finding_about_the_documentation_on_top_is_not_lost(self) -> None:
+        self.until_checked()
+        self.document()
+        self.judge(self.record_tree(), "changes-requested")
+        for task in ("--contract task", "--no-contract"):
+            step = self.step(*task.split(), "--until", "push")
+            self.assertIn("qa: checked", "\n".join(step["do"]), task)
+            self.assertIn(step["step"], ("stop", "fix"), task)
+        self.document()  # this settles nothing: nobody looked at it
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn(": qa: checked. Do they apply?", step["do"][0])
+        self.sh(self.commands(step)[-1])
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("qa: checked", step["do"][1])
+        self.approve()
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        self.assertEqual(set(self.checked().values()), {""})
+
+    def test_a_finding_needs_a_look_also_when_only_a_merge_follows(self) -> None:
+        self.until_checked()
+        self.others_push()
+        self.sh("git fetch -q")
+        self.assertEqual(self.step("--contract", "task")["step"], "merge")
+        self.sh("git merge -q --no-commit --no-ff up/main")
+        self.judge(self.record_tree(), "changes-requested")
+        self.set("c1", "passed", "merged")
+        self.sh("git add -A")
+        self.assertNotIn("reviewed", self.record())
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("qa: checked", step["do"][1])
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.sh(f"{guard} verify reviewed --contract task", expect=1)
+        self.approve()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "commit")
+        self.sh(self.commands(step)[0].replace("<message>", "Merge"))
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+
+    def test_a_checked_commit_stays_checked(self) -> None:
+        self.until_checked()
+        # A second reviewer approves after the commit.
+        self.judge(self.record_tree(), "approved", said="two: fine")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        self.assertNotIn("not checked", "\n".join(step["do"]))
+        # Another task is recorded, with its own follow-ups.
+        self.write("b.py", "B = 1\n")
+        self.sh(f"{SKILLS}/agentic-code-qa/contract.py new bb --title B --criterion b")
+        self.judge(self.record("--worktree"), "approved", '--follow-up "of bb"')
+        self.sh("git stash -qu")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        self.sh("git push -q")
+        done = self.step("--contract", "task")
+        self.assertEqual(done["step"], "done")
+        for wrong in ("not checked", "of bb"):
+            self.assertNotIn(wrong, "\n".join(done["do"]))
+
+    def test_a_later_commit_that_was_reviewed_is_not_named_again(self) -> None:
+        self.until_checked()
+        self.user_commits()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        self.assertIn("HEAD is a later commit that was not checked", step["do"][0])
+        self.approve()
+        step = self.step("--contract", "task")
+        self.assertNotIn("HEAD is a later commit", "\n".join(step["do"]))
+
+    def test_the_user_commits_what_was_approved_and_wants_a_push(self) -> None:
+        self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
+        self.sh("git push -qu up main")
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.judge(self.record("--worktree"), "approved")
+        self.assertEqual(self.step("--contract", "task")["step"], "done")
+        self.sh("git add -A && git commit -qm mine")
+        self.assertEqual(
+            self.step("--contract", "task", "--until", "push")["step"], "push"
+        )
+        self.assertEqual(self.checked(), {self.head(): ""})
+
+    def watch(self, since: str = "1") -> None:
+        """What is known about checked commits begins now, at this time."""
+        path = self.repo / ".git/prime-agent-checked.json"
+        path.write_text(json.dumps({"since": since}))
+
+    def test_commits_from_before_this_version_are_not_called_unchecked(self) -> None:
+        self.until_checked()
+        self.document()
+        # Another branch was in use when that version came.
+        self.sh("git branch old && git reset -q --hard HEAD~2")
+        self.watch("9999999999")
+        self.sh("git merge -q --ff-only old")
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        self.watch()
+        (self.repo / ".git/prime-agent-guard/reviewed.json").unlink()
+        self.assertEqual(self.step("--contract", "task")["step"], "stop")
+
+    def others_push(self, file: str = "lib.py") -> None:
+        """A commit of somebody else that is only on the remote."""
+        self.sh("rm -rf ../other && git clone -q ../o.git ../other")
+        self.sh(
+            f"cd ../other && echo 'Y = 1' > {file} && git add -A && git commit -qm lib "
+            "&& git push -q"
+        )
+
+    def test_a_late_finding_is_not_lost_when_the_commit_was_replaced(self) -> None:
+        self.until_checked()
+        checked, tree = self.head(), self.record_tree()
+        self.others_push()
+        again = {
+            "a rebase": "git pull -q --rebase",
+            "an amend": "echo more > README.md && git commit -q --amend -am more",
+            "a part": "git reset -q --soft HEAD^ && git reset -q -- .prime && "
+            "git commit -qm part && git add -A && git commit -qm rest",
+        }
+        guard = self.repo / ".git/prime-agent-guard/reviewed.json"
+        record = guard.read_text()
+        for name, command in again.items():
+            for asked in (True, False):  # whether a step came in between
+                with self.subTest(name=name, asked=asked):
+                    self.sh(f"git reset -q --hard {checked}")
+                    guard.write_text(record)
+                    self.sh(command)
+                    if asked:
+                        step = self.step("--contract", "task")
+                        self.assertIn(step["step"], ("push", "merge"))
+                    self.judge(tree, "changes-requested")
+                    step = self.step("--contract", "task")
+                    self.assertEqual(step["step"], "stop")
+                    self.assertIn(": qa: checked. Do they apply?", step["do"][0])
+                    self.sh(self.commands(step)[-1])
+                    step = self.step("--contract", "task")
+                    self.assertEqual(step["step"], "review")
+                    self.assertIn("at again: qa: checked", step["do"][1])
+                    self.approve()
+                    step = self.step("--contract", "task")
+                    self.assertIn(step["step"], ("push", "merge"))
+
+    def test_a_rebase_keeps_what_is_known_about_commits(self) -> None:
+        self.until_checked()
+        self.document()
+        self.others_push()
+        self.sh("git pull -q --rebase")
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        # Others changed another part of the same file.
+        self.sh("git push -q")
+        lines = "".join(f"A{number} = 0\n" for number in range(20))
+        self.change(f"X = 2\n{lines}")
+        self.set("c1", "passed", "more")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[0].replace("<message>", "Lines"))
+        self.sh("git push -q")
+        self.change(f"X = 3\n{lines}")
+        self.set("c1", "passed", "again")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[0].replace("<message>", "Three"))
+        self.document()
+        self.sh("rm -rf ../other && git clone -q ../o.git ../other")
+        self.sh("cd ../other && echo 'B = 1' >> app.py && git commit -qam b")
+        self.sh("cd ../other && git push -q")
+        self.sh("git pull -q --rebase")
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        # A changed amend is no rebase.
+        self.sh("git reset -q --hard HEAD^")
+        self.change(f"X = 4\n{lines}B = 1\n")
+        self.sh("git commit -q --amend -am Four")
+        self.user_commits()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn("was not checked", step["do"][0])
+
+    def test_an_amend_with_another_change_is_reviewed(self) -> None:
+        self.until_checked()
+        self.watch()
+        guard = self.repo / ".git/prime-agent-guard/reviewed.json"
+        checked = self.head()
+        known = {"since": "1", checked: ""}
+        self.sh("git commit -q --amend -m 'another message'")
+        for change, expected in (
+            ("true", "push"),
+            (
+                "printf 'X = 2\\r\\n' > app.py && git commit -q --amend -a -C HEAD",
+                "stop",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                self.sh(change)
+                guard.unlink(missing_ok=True)  # only the commit itself is known
+                path = self.repo / ".git/prime-agent-checked.json"
+                path.write_text(json.dumps(known))
+                self.assertEqual(self.step("--contract", "task")["step"], expected)
+
+    def test_a_submodule_that_git_ignores_is_not_overlooked(self) -> None:
+        self.sh("git init -q ../sub && cd ../sub && git commit -q --allow-empty -m a")
+        self.sh("git -c protocol.file.allow=always submodule --quiet add ../sub sub")
+        self.sh("git config -f .gitmodules submodule.sub.ignore all")
+        self.sh("git add -A && git commit -qm sub")
+        self.until_checked()
+        self.sh("cd sub && git commit -q --allow-empty -m newer")
+        self.sh("git add -f sub && git commit -q --amend --no-edit")
+        self.assertIn("sub", self.sh("git show --raw --ignore-submodules=none"))
+        self.assertEqual(self.step("--contract", "task")["step"], "stop")
+
+    def test_signatures_that_git_shows_do_not_matter(self) -> None:
+        # A stand-in for GnuPG: it signs and checks everything.
+        self.write(
+            "../gpg",
+            "#!/bin/sh\ncase \"$*\" in\n*--verify*) echo 'Good signature' >&2;;\n"
+            "*) cat >/dev/null; echo '[GNUPG:] SIG_CREATED ' >&2\n"
+            "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n"
+            "-----END PGP SIGNATURE-----\\n';;\nesac\n",
+        )
+        self.sh('chmod +x ../gpg && git config gpg.program "$PWD/../gpg"')
+        self.sh("git config commit.gpgsign true && git config log.showSignature true")
+        self.until_checked()
+        self.assertIn("Good signature", self.sh("git log -1 --format=%H 2>&1"))
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        for ending in ("push", "commit"):
+            if ending == "push":
+                self.sh("git push -q")
+            step = self.step("--contract", "task", "--until", ending)
+            self.assertEqual(step["step"], "done")
+
+    def test_a_finding_goes_with_a_rebase(self) -> None:
+        self.until_checked()
+        self.judge(self.record_tree(), "changes-requested")
+        self.document()
+        self.others_push()
+        self.sh("git pull -q --rebase")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "stop")
+        self.assertIn(": qa: checked. Do they apply?", step["do"][0])
+
+    def test_what_the_user_decided_needs_no_second_decision(self) -> None:
+        self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
+        self.sh("git push -qu up main")
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git add -A")
+        self.judge(self.record(), "changes-requested")
+        self.judge(self.record_tree(), "skipped", said="user: push it anyway")
+        step = self.step("--contract", "task", "--until", "push")
+        self.sh(self.commands(step)[0].replace("<message>", "Change"))
+        self.others_push()
+        self.sh("git fetch -q")
+        self.assertEqual(self.step("--contract", "task")["step"], "merge")
+        self.sh("git merge -q --no-commit --no-ff up/main")
+        self.set("c1", "passed", "merged")
+        self.sh("git add -A")
+        self.record()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "commit")
+        self.sh(self.commands(step)[0].replace("<message>", "Merge"))
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        # New code gets its review, and that reviewer hears of it.
+        self.change("X = 3\n")
+        self.set("c1", "passed", "again")
+        self.sh("git add -A")
+        self.record()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("at again: qa: checked", step["do"][1])
+
+    def test_an_approval_of_another_task_does_not_count(self) -> None:
+        self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
+        self.sh("git push -qu up main")
+        self.watch()
+        contract = f"{SKILLS}/agentic-code-qa/contract.py"
+        for slug, file in (("task", "app.py"), ("bb", "b.py")):
+            self.sh(f"{contract} new {slug} --title T --criterion one")
+            self.sh(f"{contract} set {slug} c1 passed --evidence seen")
+            self.write(file, "X = 2\n")
+            self.sh("git add -A && git commit -qm unchecked")
+        self.assertEqual(
+            self.step("--contract", "bb", "--until", "push")["step"], "stop"
+        )
+        self.record()
+        self.assertEqual(self.step("--contract", "bb")["step"], "review")
+        self.approve()
+        self.assertEqual(self.step("--contract", "bb")["step"], "push")
+        for _ in range(2):  # that reviewer saw nothing of the first task
+            step = self.step("--contract", "task", "--until", "push")
+            self.assertEqual(step["step"], "review")
+            self.assertIn("and what came after it", step["do"][1])
+        self.approve()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        self.assertIn("reviewed after the commit", step["do"][0])
+
+    def test_uncommitted_work_in_a_commit_is_reviewed_once(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.judge(self.record("--worktree"), "approved")
+        self.change("X = 2  # the user\n")
+        self.sh("git add -A && git commit -qm mine")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "done")
+        self.assertRegex(step["do"][0], r"^No review covers commit \w+ as it is\.")
+        self.record()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("`git show HEAD`", step["do"][1])
+        self.approve()
+        for name in ("task", "task"):
+            done = self.step("--contract", name)
+            self.assertEqual(done["step"], "done")
+            self.assertNotIn("review", done["do"][0])
+            # Another task takes the record.
+            self.write("b.py", "B = 1\n")
+            self.record("--worktree")
+
+    def test_names_of_branches_are_quoted_in_commands(self) -> None:
+        self.until_checked()
+        self.sh("git checkout -q -b 'fix(api)$(touch$IFS$9bad)'")
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[-1])
+        self.assertFalse((self.repo / "bad").exists())
+        name = "'fix(api)$(touch$IFS$9bad)'"
+        self.sh("git reset -q --hard HEAD^ && git commit -q --allow-empty -m theirs")
+        self.sh(f"git push -qf up {name} && git reset -q --hard ORIG_HEAD")
+        self.sh("git fetch -q")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "merge")
+        for command in self.commands(step):
+            self.sh(command)
+        self.assertFalse((self.repo / "bad").exists())
+
+    def test_a_verdict_after_the_commit_of_the_user_is_not_lost(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git add -A")
+        tree = self.record()
+        self.sh("git commit -qm work")  # the user did not wait for the review
+        self.judge(tree, "changes-requested")
+        step = self.step("--contract", "task")
+        self.assertEqual((step["step"], step["do"][0]), ("fix", "qa: checked"))
+        self.assertIn("needs its own contract", step["notes"][-1])
+        self.judge(tree, "approved", '--follow-up "rename x"')
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "done")
+        self.assertIn("without what is settled by now: rename x.", step["do"][-1])
+        self.judge(tree, "skipped")
+        self.assertIn(
+            "no review approved this", self.step("--contract", "task")["do"][-2]
+        )
+
+    def test_a_review_of_documentation_is_not_lost(self) -> None:
+        self.write("README.md", "new\n")
+        tree = self.record("--worktree")
+        self.judge(tree, "changes-requested")
+        step = self.step("--no-contract")
+        self.assertEqual((step["step"], step["do"][0]), ("fix", "qa: checked"))
+        self.judge(tree, "approved", '--follow-up "rename x"')
+        step = self.step("--no-contract")
+        self.assertEqual(step["step"], "done")
+        self.assertIn("without what is settled by now: rename x.", step["do"][-1])
+        self.write("README.md", "newer\n")
+        step = self.step("--no-contract")
+        self.assertIn("without what is settled by now: rename x.", step["do"][-1])
+
+    def test_a_reviewer_hears_of_findings_that_are_still_open(self) -> None:
+        self.new("task", "one")
+        self.change()
+        self.set("c1", "passed")
+        self.sh("git add -A")
+        self.approve("changes-requested")
+        self.change("X = 3\n")
+        self.sh("git add -A")
+        self.record()
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "review")
+        self.assertIn("nobody has looked at again: qa: checked", step["do"][1])
 
     def test_conflicts_come_first(self) -> None:
         self.new()
@@ -1040,7 +1790,9 @@ class OutsideGitTests(Base):
     def test_the_last_step_has_everything(self) -> None:
         self.write("app.py", "X = 1\n")
         with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.tmp)}):
-            self.assertEqual(self.step()["step"], "start")
+            start = self.step()
+            self.assertEqual(start["step"], "start")
+            self.assertNotIn("takeover.md", "\n".join(start["do"]))
             self.new()
             self.assertEqual(self.step()["step"], "prove")
             self.sh(

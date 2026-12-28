@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -32,8 +33,20 @@ plan = json.loads(Path({plan!r}).read_text())
 with open({log!r}, "a") as log:
     log.write(json.dumps([name, args, sorted(os.environ)]) + "\n")
 if name == "betterleaks":
-    planted = Path(args[1]).name == "planted"
-    found = plan["planted_leaks"] if planted else plan["leaks"]
+    if args[0] == "fs":
+        texts = {{p: p.read_bytes() for p in Path(args[1]).rglob("*") if p.is_file()}}
+        found = [
+            {{
+                "rule_id": "token",
+                "match": {{}} if p.suffix == ".p12" else {{"fingerprint": "b1"}},
+                "location": {{"path": str(p), "start_line": 2}},
+            }}
+            for p, text in texts.items()
+            if b"TOKEN = " in text and plan["finds_binary"]
+        ]
+    else:
+        planted = Path(args[1]).name == "planted"
+        found = plan["planted_leaks"] if planted else plan["leaks"]
     report = {{"scan": {{"state": plan["scan_state"]}}, "findings": found}}
     Path(args[args.index("--output") + 1]).write_text(json.dumps(report))
     sys.exit(1 if found else 0)
@@ -159,6 +172,7 @@ class CheckTests(Base):
             "groups": {},
             "osv_exit": 0,
             "finds_planted": True,
+            "finds_binary": True,
         }
         self.plan_file.write_text(json.dumps(plan | changes))
 
@@ -200,6 +214,98 @@ class CheckTests(Base):
         self.assertTrue(
             all("--redact" in args for args, _ in self.calls("betterleaks"))
         )
+        # A commit message is searched too, and has no path.
+        for args, _ in self.calls("betterleaks"):
+            if args[0] == "git":
+                self.assertIn("merges,commit-messages", args)
+        self.plan(leaks=[leak | {"location": {"start_line": 1}}])
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("github-pat in the commit message, commit aaaaaaaaaaaa,", out)
+
+    def test_a_marker_in_the_line_does_not_accept_a_secret(self):
+        self.write("a.py", "\nx = 1  # betterleaks:allow (sample)\n")
+        self.commit()
+        place = {"path": "a.py", "start_line": 2, "end_line": 2}
+        leak = {"rule_id": "x", "attributes": {"git.sha": self.head()}}
+        for path, count in (("a.py", 1), ("b.zip!a.py", 0)):
+            with self.subTest(path=path):
+                self.plan(leaks=[leak | {"location": place | {"path": path}}])
+                code, out = self.run_check()
+                self.assertEqual(code, 1, out)
+                self.assertEqual(
+                    out.count("  1 of these have a comment such as"), count
+                )
+                self.assertIn("If it is none, add its fingerprint to .betterleaks", out)
+
+    def test_binary_files_are_searched_too(self):
+        text = 'TOKEN = "x"\n'
+        files = {
+            "old.bin": b"\0" + text.encode(),
+            "keys/new file.bin": b"\0" + text.encode() + b"2",
+            "windows.ps1": text.encode("utf-16"),
+            "text.py": text.encode(),
+            "photo.PNG": b"\0" + text.encode(),
+            "clean.bin": b"\0",
+        }
+
+        def commit(*names):
+            for name in names:
+                (self.repo / name).parent.mkdir(exist_ok=True)
+                (self.repo / name).write_bytes(files[name])
+            self.commit()
+            return self.head()
+
+        pushed = commit("old.bin")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", pushed)
+        new = commit(*list(files)[1:])
+        git(self.repo, "rm", "-q", "keys/new file.bin", "windows.ps1")
+        self.commit()  # that does not take it out of the commits
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Secrets: 2 found in 2 commits", out)
+        for name in ("keys/new file.bin", "windows.ps1"):
+            said = f"secret: token in {name}, commit {new[:12]}, fingerprint b1"
+            self.assertIn(said, out)
+        code, out = self.run_check()
+        self.assertIn("Secrets: 3 found in 4 commits", out)
+        self.assertIn(f"token in old.bin, commit {pushed[:12]}", out)
+        # They are never all on the disk together, and no path of that folder shows.
+        before = len(self.calls("betterleaks"))
+        with mock.patch.object(supply_chain, "BINARY_PORTION", 1):
+            again = self.run_check()[1]
+        self.assertEqual(sorted(again.splitlines()), sorted(out.splitlines()))
+        scans = [args for args, _ in self.calls("betterleaks")[before:]]
+        scans = [args[1] for args in scans if args[0] == "fs"]
+        self.assertEqual(scans, ["."] * 6)
+        with mock.patch.object(supply_chain, "BINARY_MAX", 1):
+            out = self.run_check()[1]
+        self.assertIn("Secrets: 0 found", out)
+        self.assertIn("files over 0 MB were searched only if they are text", out)
+        self.plan(finds_binary=False)
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 2, out)
+        self.assertIn("did not find a token in a binary file", out)
+
+    def test_a_kind_of_file_is_accepted_by_its_git_id(self):
+        (self.repo / "test.p12").write_bytes(b"\0TOKEN = ")
+        self.commit()
+        found = git(self.repo, "rev-parse", "HEAD:test.p12")
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"fingerprint {found}\n", out)
+        self.write(".betterleaksignore", f"# {found[1:]}\n\n{found}\n")
+        self.commit()
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        # Before a push too, also when the file is a link.
+        git(self.repo, "mv", ".betterleaksignore", ".gitleaksignore")
+        (self.repo / ".betterleaksignore").symlink_to(".gitleaksignore")
+        self.commit()
+        empty = self.remote("empty.git")
+        code, out = self.run_check("--outgoing", empty)
+        self.assertEqual(code, 0, out)
+        self.assertIn("with the exceptions in .betterleaksignore", out)
 
     def test_before_a_push_only_new_commits_are_searched(self):
         def commit(name):
@@ -300,6 +406,16 @@ class CheckTests(Base):
         os.chdir(self.base / "partial")
         self.assertEqual(self.outgoing("origin"), (0, 0))
         self.assertEqual(git(self.base / "partial", "count-objects", "-v"), before)
+        # Nor for the files of the commit, which were not changed.
+        shutil.rmtree(self.base / "partial")
+        git(self.base, *partial[:-2], "--no-checkout", *partial[-2:])
+        message = ("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "new")
+        new = git(self.base / "partial", *message).strip()
+        git(self.base / "partial", "update-ref", "HEAD", new)
+        os.chdir(self.base / "partial")
+        before = git(self.base / "partial", "count-objects", "-v")
+        self.assertEqual(self.outgoing("origin"), (0, 1))
+        self.assertEqual(git(self.base / "partial", "count-objects", "-v"), before)
 
     def test_the_remote_itself_says_what_it_has(self):
         remote, outgoing = self.remote, self.outgoing
@@ -385,7 +501,8 @@ class CheckTests(Base):
         self.assertEqual(code, 0, out)
         out = self.run_check("--since", first)[1]
         self.assertIn("0 found in 1 commits", out)
-        self.assertEqual(self.calls("betterleaks")[-1][0][3], f"{first}..{self.head()}")
+        said = f"--revision {first}..{self.head()} "
+        self.assertIn(said, " ".join(self.calls("betterleaks")[-2][0]))
 
     def test_the_projects_own_package_is_not_looked_up(self):
         self.write("package.json", '{"name": "App", "version": "1.0.0"}')
@@ -460,8 +577,7 @@ class CheckTests(Base):
         self.assertIn("fetch-depth: 0", out)
 
     def test_setup_adds_the_files_and_keeps_existing_ones(self):
-        self.write(".github/keep")
-        code, out = self.run_check("setup")
+        code, out = self.run_check("setup", "--github")
         self.assertEqual(code, 0, out)
         script = self.repo / "scripts/supply_chain.py"
         workflow = self.repo / ".github/workflows/supply-chain.yml"
@@ -481,17 +597,452 @@ class CheckTests(Base):
         self.assertEqual(workflow.read_text(), "mine")
 
     def test_the_workflow_checks_the_main_branch(self):
-        self.write(".github/keep")
         git(self.repo, "checkout", "-q", "-b", "feature/x")
-        self.run_check("setup")
+        self.run_check("setup", "--github")
         workflow = self.repo / ".github/workflows/supply-chain.yml"
         self.assertIn("branches: [main]", workflow.read_text())
 
-    def test_setup_without_github_adds_no_workflow(self):
-        self.assertEqual(self.run_check("setup")[0], 0)
-        self.assertFalse((self.repo / ".github").exists())
-        self.assertEqual(self.run_check("setup", "--github")[0], 0)
-        self.assertTrue((self.repo / ".github/workflows/supply-chain.yml").is_file())
+    def test_only_the_user_wants_a_workflow_on_github(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/x/y.git")
+        self.write(".github/keep")
+        code, out = self.run_check("setup")
+        self.assertEqual(code, 0, out)
+        workflow = self.repo / ".github/workflows/supply-chain.yml"
+        self.assertFalse(workflow.exists())
+        self.assertIn(
+            "written: .github/workflows", self.run_check("setup", "--github")[1]
+        )
+        # One that is there stays.
+        self.assertIn("unchanged: .github/workflows", self.run_check("setup")[1])
+
+
+# The project's command for all checks in each language: it notes how it was started,
+# and fails when a file "broken" is there.
+PYTHON_CHECK = """\
+import os, sys
+with open(os.environ["LOG"], "a") as log:
+    print("check", *sys.argv[1:], file=log)
+sys.exit(os.path.exists("broken"))
+"""
+SHELL_CHECK = 'echo "check $*" >>"$LOG"\ntest ! -e broken\n'
+NODE_CHECK = """\
+fs.appendFileSync(process.env.LOG, ["check", ...process.argv.slice(2)].join(" ") + "\\n");
+process.exit(fs.existsSync("broken") ? 1 : 0);
+"""
+POWERSHELL_CHECK = """\
+param([switch]$Full)
+Add-Content $env:LOG ("check" + $(if ($Full) { " --full" }))
+exit [int](Test-Path broken)
+"""
+# Stands in for scripts/supply_chain.py: a file "leak" is a secret.
+FAKE_SCAN = """\
+import os, sys
+with open(os.environ["LOG"], "a") as log:
+    print("scan", *sys.argv[1:], sys.stdin.read(), file=log)
+sys.exit(os.path.exists("leak"))
+"""
+# Stands in for Git LFS, which gets the list of pushed refs like a hook.
+FAKE_LFS = """\
+#!/bin/sh
+{ echo "lfs $*"; cat; } >>"$LOG"
+test ! -e unreachable
+"""
+
+
+class HookTests(Base):
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.base, "init", "-q", "--bare", "shared.git")
+        git(self.repo, "remote", "add", "origin", str(self.base / "shared.git"))
+        self.log = self.base / "log"
+        self.hook = self.repo / ".githooks/pre-push"
+
+    def check_file(self, name, text, mode=0o644):
+        self.write(name, text)
+        (self.repo / name).chmod(mode)
+
+    def commit(self, name):
+        self.write(name, name)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", name)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def set_up(self):
+        """A project with the hook turned on, and its first commit."""
+        self.check_file("scripts/check", "#!/bin/sh\n" + SHELL_CHECK, 0o755)
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 0, out)
+        self.write("scripts/supply_chain.py", FAKE_SCAN)
+        git(self.repo, "config", "--local", "core.hooksPath", ".githooks")
+        return self.commit("one")
+
+    def push(self, *args, folder=None, path=None):
+        """The exit code of a push, its output, and what the hook ran."""
+        self.log.write_text("")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        # PowerShell writes into the home folder, and sends when it was used.
+        env |= {"HOME": str(self.base), "POWERSHELL_TELEMETRY_OPTOUT": "1"}
+        # It needs no ICU library then, which can be one of the user only.
+        env |= {"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1"}
+        result = subprocess.run(
+            ["git", "push", *args],
+            cwd=folder or self.repo,
+            env=env | {"LOG": str(self.log), "PATH": path or os.environ["PATH"]},
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        ran = [line.rstrip() for line in self.log.read_text().splitlines()]
+        return result.returncode, result.stderr, ran
+
+    def scan(self, sha, remote="origin"):
+        return f"scan --commit {sha} --outgoing {remote}"
+
+    AS_THEY_ARE = "the checks passed with the files that are here now"
+
+    def test_a_push_is_scanned_and_checked_once(self):
+        first = self.set_up()
+        code, out, ran = self.push("origin", "main")
+        self.assertEqual((code, ran), (0, [self.scan(first), "check --full"]), out)
+        self.assertNotIn("pre-push:", out)
+        # Another name for the same commit does not need a second look.
+        second = self.commit("two")
+        git(self.repo, "tag", "-a", "v1", "-m", "v1")
+        code, out, ran = self.push("origin", "main", "v1", "main:new")
+        self.assertEqual((code, ran), (0, [self.scan(second), "check --full"]), out)
+        self.assertNotIn("pre-push:", out)
+        # From a folder of the project, to an address instead of a name.
+        third, address = self.commit("three"), str(self.base / "shared.git")
+        code, out, ran = self.push(address, "main", folder=self.repo / "scripts")
+        self.assertEqual(ran, [self.scan(third, address), "check --full"], out)
+        self.assertEqual(code, 0, out)
+
+    def test_a_new_branch_that_is_not_checked_out_is_pushed_with_a_note(self):
+        first = self.set_up()
+        git(self.repo, "branch", "old")
+        second = self.commit("two")
+        code, out, ran = self.push("origin", "old")
+        self.assertEqual((code, ran), (0, [self.scan(first), "check --full"]), out)
+        self.assertEqual(out.count(self.AS_THEY_ARE), 1)
+        git(self.repo, "checkout", "-q", "old")
+        other = self.commit("other")
+        git(self.repo, "checkout", "-q", "main")
+        code, out, ran = self.push("origin", "main", "old")
+        scans = [self.scan(second), self.scan(other)]
+        self.assertEqual((code, sorted(ran)), (0, sorted([*scans, "check --full"])))
+        self.assertEqual(ran[-1], "check --full")
+        self.assertEqual(out.count(self.AS_THEY_ARE), 1)
+
+    def test_older_commits_are_scanned_with_the_newest(self):
+        self.set_up()
+        git(self.repo, "tag", "v1")
+        self.commit("two")
+        git(self.repo, "tag", "-a", "v2", "-m", "v2")
+        third = self.commit("three")
+        code, out, ran = self.push("origin", "v1", "main", "v2")
+        self.assertEqual((code, ran), (0, [self.scan(third), "check --full"]), out)
+        self.assertNotIn(self.AS_THEY_ARE, out)
+        # Only here does the one come after the other; the scan sees two histories.
+        git(self.repo, "checkout", "-q", "--orphan", "older")
+        older = self.commit("four")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "replace", "--graft", git(self.repo, "rev-parse", "v1"), older)
+        fourth = self.commit("five")
+        ran = self.push("origin", "main", "older")[2]
+        self.assertEqual(
+            sorted(ran[:-1]), sorted([self.scan(fourth), self.scan(older)])
+        )
+
+    def test_a_source_with_spaces_is_understood(self):
+        self.set_up()
+        commit = self.commit("fix 0 x")
+        self.commit("next")
+        code, out, ran = self.push("origin", "HEAD^{/fix 0 x}:refs/heads/fix")
+        self.assertEqual((code, ran), (0, [self.scan(commit), "check --full"]), out)
+
+    def test_git_lfs_uploads_after_the_checks(self):
+        first = self.set_up()
+        # Only these programs are there, so Git LFS is not.
+        programs = self.base / "bin"
+        programs.mkdir()
+        for name in ("git", "sh", "cat", "python3"):
+            (programs / name).symlink_to(shutil.which(name) or name)
+        path = str(programs)
+        self.write("art/.gitattributes", "# *.psd filter=lfs\n")
+        self.commit("two")
+        self.assertEqual(self.push("origin", "main", path=path)[0], 0)
+        self.write("art/.gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n")
+        third = self.commit("three")
+        failed = "stopped the push: Git LFS did not upload the files of this repository"
+        code, out, ran = self.push("origin", "main:new", path=path)
+        self.assertEqual((code, ran), (1, [self.scan(third), "check --full"]))
+        self.assertIn(f"{failed}. Is git-lfs installed?", out)
+        (programs / "git-lfs").write_text(FAKE_LFS)
+        (programs / "git-lfs").chmod(0o755)
+        lfs = f"lfs pre-push origin {self.base / 'shared.git'}"
+        listed = f"refs/heads/main {third} refs/heads/new {'0' * 40}"
+        code, out, ran = self.push("origin", "main:new", path=path)
+        expected = [self.scan(third), "check --full", lfs, listed]
+        self.assertEqual((code, ran), (0, expected), out)
+        # The pushed commit does not have the rule, but the files here do.
+        code, out, ran = self.push("origin", f"{first}:refs/heads/old", path=path)
+        self.assertEqual((code, ran[2:3]), (0, [lfs]), out)
+        # The files here do not have the rule, but the pushed commit does.
+        git(self.repo, "rm", "-q", "art/.gitattributes")
+        self.commit("four")
+        code, out, ran = self.push("origin", "main", "HEAD^:refs/heads/x", path=path)
+        self.assertEqual((code, ran[2:3]), (0, [lfs]), out)
+        self.write("unreachable")
+        code, out, ran = self.push("origin", "HEAD^:refs/heads/y", path=path)
+        self.assertEqual((code, ran[2:3]), (1, [lfs]))
+        self.assertIn(failed, out)
+        (self.repo / "unreachable").unlink()
+        # Only a commit before the pushed one has the rule.
+        self.write("art/.gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n")
+        self.commit("five")
+        git(self.repo, "rm", "-q", "art/.gitattributes")
+        self.commit("six")
+        code, out, ran = self.push("origin", "main", path=path)
+        self.assertEqual((code, ran[2:3]), (0, [lfs]), out)
+        self.commit("seven")
+        code, out, ran = self.push("origin", "main", path=path)
+        self.assertEqual((code, ran[2:]), (0, []), out)
+
+    def test_files_that_are_not_committed_are_named(self):
+        self.set_up()
+        self.push("origin", "main")
+        for name in ("one", "untracked"):
+            with self.subTest(name=name):
+                self.commit("next " + name)
+                self.write(name, "changed")
+                code, out, ran = self.push("origin", "main")
+                self.assertEqual((code, len(ran)), (0, 2), out)
+                self.assertEqual(out.count(self.AS_THEY_ARE), 1)
+                self.assertRegex(out, rf"(?m)^(remote: )? ?(M|\?\?) {name}$")
+                git(self.repo, "checkout", "-q", "--", "one")
+
+    def test_a_repair_that_is_not_committed_does_not_count(self):
+        self.set_up()
+        for name in ("broken", "two words", "å", 'a"b\tc', "new\nline", "-x", ":(top)"):
+            with self.subTest(name=name):
+                self.commit(name)
+                self.write(name, "repaired")
+                code, out, ran = self.push("origin", "main")
+                self.assertEqual((code, len(ran)), (1, 1), out)
+                self.assertIn("stopped the push: commit or stash these first", out)
+                self.assertIn(name, out)
+                git(self.repo, "--literal-pathspecs", "rm", "-qf", "--", name)
+                self.commit("next")
+        self.commit("broken")
+        git(self.repo, "mv", "broken", "repaired")
+        code, out, ran = self.push("origin", "main")
+        self.assertEqual((code, len(ran)), (1, 1), out)
+        self.assertRegex(out, r"(?m)^(remote: )?broken$")
+
+    def test_a_repair_counts_for_each_remote_on_its_own(self):
+        self.set_up()
+        for name in ("deploy", "mirror"):
+            git(self.base, "init", "-q", "--bare", f"{name}.git")
+            git(self.repo, "remote", "add", name, str(self.base / f"{name}.git"))
+        self.push("deploy", "main")
+        self.commit("later")
+        self.assertEqual(self.push("origin", "main")[0], 0)
+        self.write("later", "repaired")
+        code, out, ran = self.push("deploy", "main")  # only origin has it
+        self.assertEqual((code, len(ran)), (1, 1), out)
+        self.assertIn("stopped the push: commit or stash these first", out)
+        code, out, ran = self.push("origin", "main:new")
+        self.assertEqual((code, len(ran)), (0, 2), out)
+        # Nothing is known about this one, so what the others have counts.
+        self.assertEqual(self.push("mirror", "main")[0], 0)
+
+    def test_a_failure_stops_the_push(self):
+        self.set_up()
+        self.push("origin", "main")
+        before = git(self.base / "shared.git", "for-each-ref")
+        commit = self.commit("broken")
+        code, out, ran = self.push("origin", "main")
+        self.assertEqual((code, ran), (1, [self.scan(commit), "check --full"]))
+        self.assertIn("stopped the push: ./scripts/check --full failed", out)
+        commit = self.commit("leak")
+        code, out, ran = self.push("origin", "main")
+        self.assertEqual((code, ran), (1, [self.scan(commit)]))
+        failed = f"stopped the push: scripts/supply_chain.py failed for commit {commit}"
+        self.assertIn(failed, out)
+        self.assertEqual(git(self.base / "shared.git", "for-each-ref"), before)
+
+    def test_a_deletion_runs_nothing(self):
+        self.set_up()
+        self.push("origin", "main", "main:old", "main:older")
+        self.commit("broken")
+        code, out, ran = self.push("origin", "--delete", "old")
+        self.assertEqual((code, ran), (0, []), out)
+        # Together with a commit, only that one counts.
+        code, out, ran = self.push("origin", ":older", "main")
+        self.assertEqual((code, len(ran)), (1, 2), out)
+
+    def test_git_in_the_checks_does_not_meet_this_repository(self):
+        self.set_up()
+        text = '#!/bin/sh\nmkdir "$HOME/other" && cd "$HOME/other" && git init -q\n'
+        self.check_file("scripts/check", text, 0o755)
+        self.commit("two")
+        git(self.repo, "worktree", "add", "-q", str(self.base / "linked"), "-b", "x")
+        code, out, _ = self.push("origin", "x", folder=self.base / "linked")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.base / "other/.git").is_dir())
+
+    def test_each_kind_of_command_for_all_checks(self):
+        full, commonjs = " --full", 'const fs = require("fs");\n'
+        shell, module = "scripts/check.sh", 'import fs from "node:fs";\n'
+        kinds = (
+            ("scripts/check", "#!/bin/sh\n" + SHELL_CHECK, "./scripts/check" + full),
+            (shell, "#!/usr/bin/env bash\n" + SHELL_CHECK, f"bash {shell}{full}"),
+            (shell, "#!/bin/bash -eu\n" + SHELL_CHECK, f"bash -eu {shell}{full}"),
+            (shell, "#!/bin/sh -e\n" + SHELL_CHECK, f"sh -e {shell}{full}"),
+            (shell, "#!/bin/dash -e\n" + SHELL_CHECK, f"dash -e {shell}{full}"),
+            (shell, "#!/usr/bin/env zsh\n" + SHELL_CHECK, f"zsh {shell}{full}"),
+            (shell, SHELL_CHECK, f"sh {shell}{full}"),
+            ("scripts/check.py", PYTHON_CHECK, f"python3 scripts/check.py{full}"),
+            (
+                "scripts/check.ps1",
+                POWERSHELL_CHECK,
+                "pwsh -NoProfile -File scripts/check.ps1 -Full",
+            ),
+            ("scripts/check.mjs", module + NODE_CHECK, f"node scripts/check.mjs{full}"),
+            ("scripts/check.js", commonjs + NODE_CHECK, f"node scripts/check.js{full}"),
+        )
+        self.set_up()
+        (self.repo / "scripts/check").unlink()
+        for number, (name, text, command) in enumerate(kinds):
+            with self.subTest(command=command):
+                self.hook.unlink()
+                self.check_file(name, text, 0o755 if name == "scripts/check" else 0o644)
+                out = self.run_check("setup", "--hook")[1]
+                self.assertIn("written: .githooks/pre-push", out)
+                line = f'\n    {command}\n) </dev/null || stop "{command} failed"\n'
+                self.assertIn(line, self.hook.read_text())
+                self.commit(f"work {number}")
+                # Not every computer has PowerShell and Node.
+                if shutil.which(command.split()[0]):
+                    code, out, ran = self.push("origin", "main")
+                    self.assertEqual((code, ran[1:]), (0, ["check --full"]), out)
+                    self.commit("broken")
+                    code, out, ran = self.push("origin", "main")
+                    self.assertEqual((code, ran[1:]), (1, ["check --full"]), out)
+                    self.assertIn(f"stopped the push: {command} failed", out)
+                    (self.repo / "broken").unlink()
+                (self.repo / name).unlink()
+
+    def test_without_one_clear_command_nothing_is_written(self):
+        again = "then repeat this"
+        none = (
+            "nothing written: there is no command for all checks. Write scripts/check"
+        )
+        self.write("scripts/check/one.sh")
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 1)
+        self.assertIn(none, out)
+        self.assertIn(again, out)
+        shutil.rmtree(self.repo / "scripts/check")
+        self.write("scripts/check")
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 1)
+        self.assertIn(f"Run `chmod +x scripts/check`, {again}", out)
+        self.write("scripts/check.py")
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 1)
+        self.assertIn(f": scripts/check, scripts/check.py. Keep one, {again}", out)
+        self.assertFalse((self.repo / ".githooks").exists())
+        self.assertFalse((self.repo / "scripts/supply_chain.py").exists())
+
+    def test_a_different_hook_stays(self):
+        self.check_file("scripts/check", "#!/bin/sh\n", 0o755)
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 0, out)
+        self.assertIn("written: .githooks/pre-push\n", out)
+        on = "git config --local core.hooksPath .githooks"
+        self.assertIn(f"turns the hook on with `{on}`", out)
+        self.assertIn(f"`Once after cloning: {on}`", out)
+        # Only the user turns it on.
+        self.assertNotIn("hookspath", git(self.repo, "config", "--list", "--local"))
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 0, out)
+        self.assertIn("unchanged: .githooks/pre-push\n", out)
+        self.assertNotIn("Next:", out)
+        # Git leaves out a hook that is not executable.
+        self.hook.chmod(0o644)
+        self.assertIn("written: .githooks", self.run_check("setup", "--hook")[1])
+        self.assertTrue(os.access(self.hook, os.X_OK))
+        # An old file can have another encoding.
+        self.hook.write_bytes(b"# pr\xfcfe\n")
+        for options in (("--hook",), ("--hook", "--update")):
+            code, out = self.run_check("setup", *options)
+            self.assertEqual((code, self.hook.read_bytes()), (1, b"# pr\xfcfe\n"))
+            self.assertIn("kept: .githooks/pre-push already exists and is differ", out)
+            self.assertIn("remove yours and repeat this", out)
+        self.assertNotIn("pre-push:", self.run_check("setup")[1])
+        self.hook.unlink()
+        (self.repo / "scripts/check").unlink()
+        check = self.repo / "scripts/check.sh"
+        check.write_bytes(b"#!/bin/sh -e\n# pr\xfcfe\n")
+        self.run_check("setup", "--hook")
+        self.assertIn("\n    sh -e scripts/check.sh --full\n", self.hook.read_text())
+
+    def test_the_hook_starts_in_a_clone_with_other_line_ends(self):
+        self.write(".gitattributes", "* text=auto eol=crlf\n")
+        self.write("scripts/.gitattributes", "*.bin -text\n")
+        # Another clone does not have the user's own rules.
+        own = self.base / "own"
+        own.write_text("*check eol=lf\npre-push eol=lf\n")
+        git(self.repo, "config", "core.attributesFile", str(own))
+        self.check_file("scripts/check", "#!/bin/sh\n" + SHELL_CHECK, 0o755)
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 1)
+        self.assertIn("written: .githooks/.gitattributes\n", out)
+        rule = "check text eol=lf"
+        kept = "kept: scripts/.gitattributes already exists and is different; add the"
+        self.assertIn(f"{kept} line `{rule}` to it\n", out)
+        self.write("scripts/.gitattributes", f"*.bin -text\n{rule}\n")
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual((code, out.count("unchanged: ")), (0, 2), out)
+        self.assertNotIn(".gitattributes", out)
+        self.write("scripts/supply_chain.py", FAKE_SCAN)
+        self.commit("one")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.base, "clone", "-q", "-b", "main", "shared.git", "clone")
+        clone = self.base / "clone"
+        self.assertIn(b"\r\n", (clone / "scripts/supply_chain.py").read_bytes())
+        git(clone, "config", "core.hooksPath", ".githooks")
+        code, out, ran = self.push("origin", "main:new", folder=clone)
+        self.assertEqual((code, ran[1:]), (0, ["check --full"]), out)
+        # Another program than a shell is only named.
+        (self.repo / "scripts/.gitattributes").unlink()
+        git(self.repo, "rm", "-q", "--cached", "scripts/.gitattributes")
+        (self.repo / "scripts/supply_chain.py").unlink()
+        self.hook.unlink()
+        self.check_file("scripts/check", "#!/usr/bin/env python3\n", 0o755)
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"does not start without the line `{rule}` in scripts/.gita", out)
+        self.assertFalse((self.repo / "scripts/.gitattributes").exists())
+
+    def test_the_hook_stays_executable_where_git_does_not_see_it(self):
+        self.check_file("scripts/check", "#!/bin/sh\n", 0o755)
+        self.assertNotIn("--chmod", self.run_check("setup", "--hook")[1])
+        self.hook.unlink()
+        git(self.repo, "config", "core.fileMode", "false")
+        out = self.run_check("setup", "--hook")[1]
+        command = "git add --chmod=+x .githooks/pre-push scripts/check"
+        self.assertIn(f"use `{command}`.", out)
+        git(self.repo, *command.split()[1:])
+        git(self.repo, "add", "-A")
+        listed = git(self.repo, "ls-files", "--stage").splitlines()
+        modes = {line.split("\t")[1]: line.split()[0] for line in listed}
+        self.assertEqual(modes[".githooks/pre-push"], "100755")
+        self.assertEqual(modes["scripts/check"], "100755")
 
 
 class ProjectFileTests(Base):

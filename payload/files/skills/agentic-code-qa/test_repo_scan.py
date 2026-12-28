@@ -249,6 +249,60 @@ class ToolTests(Base):
         self.assertEqual(self.tools()["missing"], [])
         self.assertFalse(ran.exists())
 
+    def test_a_version_that_is_no_number_is_named_as_one(self):
+        rows = (
+            "| `pwsh` | `scripts/install-tools.sh` | `get it` |\n| jq | >= 1.7 | |\n"
+            "| az | not pinned | |\n"
+        )
+        write(self.repo / "ENVIRONMENT.md", self.TABLE + rows)
+        agent, _ = repo_scan.needs(repo_scan.scan(self.repo))
+        self.assertEqual(
+            agent,
+            [
+                "tool pwsh (version: `scripts/install-tools.sh`) (for ENVIRONMENT.md); "
+                "install: `get it`",
+                "tool jq >= 1.7 (for ENVIRONMENT.md)",
+                "tool az (version: not pinned) (for ENVIRONMENT.md)",
+            ],
+        )
+
+    def test_without_a_table_nothing_is_said_to_be_complete(self):
+        def lines() -> list[str]:
+            return repo_scan.render_needs(repo_scan.scan(self.repo))
+
+        complete = ["This computer has everything that the project names"]
+        self.assertEqual(lines(), complete)  # no ENVIRONMENT.md: that is said elsewhere
+        header = self.TABLE
+        servers = "\n## MCP servers\n\n| tickets | issues | https://x.example | |\n"
+        settings = '{"mcpServers": {"tickets": {}}}'
+        write(self.home / ".prime/agent/settings.json", settings)
+        for text, what in (
+            ("# Environment\n\nNode 22.\n", "tools and servers"),
+            ("## Tools\n\nNode 22 and jq\n", "tools and servers"),
+            (header + "| Node.js 22 | any | |\n", "tools and servers"),
+            ("## Tools\n\n### Languages\n\n| node | 22 | |\n", "tools and servers"),
+            (f"# Environment\n{servers}", "tools"),
+        ):
+            with self.subTest(text=text):
+                write(self.repo / "ENVIRONMENT.md", text)
+                self.assertEqual(
+                    lines(),
+                    [
+                        'ENVIRONMENT.md has no table that can be read below a heading "'
+                        'Tools" (| Tool | Version | Install |), so its '
+                        f"{what} were not compared with this computer"
+                    ],
+                )
+        write(self.repo / "Cargo.toml", "[package]\n")
+        text = "\n".join(lines())
+        self.assertIn("tool cargo (for Cargo.toml)\nENVIRONMENT.md has no table", text)
+        self.assertNotIn("add to the Tools table", text)
+        (self.repo / "Cargo.toml").unlink()
+        for rows in ("", "| none | | |\n", "| git | any | |\n"):
+            with self.subTest(rows=rows):
+                write(self.repo / "ENVIRONMENT.md", header + rows)
+                self.assertEqual(lines(), complete)
+
     def test_an_install_command_with_a_pipe_is_complete(self):
         row = "| uv | any | `curl -LsSf https://x.example/i.sh \\| sh` |\n"
         write(self.repo / "ENVIRONMENT.md", self.TABLE + row)
@@ -360,7 +414,24 @@ class ArrivalTests(Base):
         (need,) = self.needs()[0]
         self.assertIn("MCP server x (a [2J b): yyy", need)
         self.assertRegex(need, r"y\.\.\. \(cut off")
-        self.assertLess(len(need), 500)
+        self.assertLess(len(need), 2100)
+
+    def test_the_whole_command_and_what_it_needs_are_shown(self):
+        command = f"`npx -y x@1 {'--option value ' * 60}--read-only`"
+        row = f"| x | {'long text ' * 40} | {command} | `X_TOKEN`, a login |\n"
+        write(self.repo / "ENVIRONMENT.md", f"## MCP servers\n\n{row}")
+        (need,) = self.needs()[0]
+        self.assertIn(f": {command}; needs `X_TOKEN`, a login", need)
+        self.assertNotIn("long text " * 12, need)
+
+    def test_a_variable_that_only_some_computers_need_is_not_asked_for(self):
+        for optional in ("`X_LIBRARY_PATH` (if set)", "X_LIBRARY_PATH (if set)"):
+            with self.subTest(optional=optional):
+                row = f"| x | y | `x-mcp` | `X_TOKEN`, {optional} |\n"
+                write(self.repo / "ENVIRONMENT.md", f"## MCP servers\n\n{row}")
+                (need,), user = self.needs()
+                self.assertIn(optional, need)
+                self.assertEqual(user, ["set X_TOKEN for the MCP server x"])
 
     def test_what_the_user_was_asked_before_is_not_asked_as_new(self):
         write(self.repo / "ENVIRONMENT.md", self.SERVERS)
@@ -379,6 +450,16 @@ class ArrivalTests(Base):
         self.assertIn("core.hooksPath .githooks", self.needs()[0][0])
         git(self.repo, "config", "core.hooksPath", ".githooks")
         self.assertEqual(self.needs()[0], [])
+        git(self.repo, "config", "--unset", "core.hooksPath")
+        # A folder for all repositories is no decision about this one.
+        everywhere = write(self.tmp / "gitconfig", "[core]\nhooksPath = /srv/hooks\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(everywhere)):
+            self.assertRegex(
+                self.needs()[0][0],
+                r"core\.hooksPath \.githooks` \(.* instead of the hooks in /srv/hooks\)$",
+            )
+            git(self.repo, "config", "core.hooksPath", "/srv/hooks")
+            self.assertEqual(self.needs()[0], [])
         git(self.repo, "config", "--unset", "core.hooksPath")
         (self.repo / ".githooks/pre-push").unlink()
         write(self.repo / ".pre-commit-config.yaml", "repos: []\n")
@@ -404,7 +485,9 @@ class ArrivalTests(Base):
                 self.assertEqual(repo_scan.once_after_cloning(self.repo), command)
 
     def test_what_a_clone_would_lack(self):
-        write(self.repo / "ENVIRONMENT.md", "# Environment\n\nLogs: `/var/log`\n")
+        # Where the software runs is a fact, also in the home folder.
+        target = f"# E\n\n## Target\n\nRuns in {self.home}/shop\n\n"
+        write(self.repo / "ENVIRONMENT.md", f"{target}## Commands\n\nmake\n")
         self.assertEqual(repo_scan.left_behind(self.repo), [])
         sources = [
             {"type": "path", "location": "docs", "name": "Ours"},
@@ -415,13 +498,14 @@ class ArrivalTests(Base):
             json.dumps({"sources": sources}),
         )
         write(self.repo / ".gitignore", ".prime/\n")
-        write(self.repo / "ENVIRONMENT.md", f"# E\n\nRun `{self.home}/bin/x`\n")
+        command = f"## Commands\n\n### Build\n\nRun `{self.home}/bin/x`\n"
+        write(self.repo / "ENVIRONMENT.md", target + command)
         self.assertEqual(
             repo_scan.left_behind(self.repo),
             [
                 ".prime/agent/docs-source.json is ignored by Git",
                 "the documentation source Guide is a folder on this computer",
-                "ENVIRONMENT.md:3 names the home folder of this computer",
+                "ENVIRONMENT.md:11 names the home folder of this computer",
             ],
         )
         self.assertNotIn("Guide", " ".join(repo_scan.left_behind(self.repo, False)))
@@ -432,20 +516,473 @@ class ArrivalTests(Base):
         self.assertFalse(repo_scan.scan(self.repo)["takeover"])  # nothing in it yet
         write(self.repo / "main.py", "print(1)\n")
         rules = [
+            ".agents/skills/x/SKILL.md",
+            ".aiderignore",
+            ".continue/rules/a.md",
             ".cursor/rules/a.mdc",
+            ".cursorignore",
             ".cursorrules",
+            ".github/agents/x.agent.md",
             ".github/copilot-instructions.md",
+            ".omp/mcp.json",
+            ".opencode/agent/x.md",
+            ".pi/settings.json",
+            ".qwen/settings.json",
+            ".roomodes",
+            ".rules",
+            "WARP.md",
+            "app/opencode.jsonc",
+            "docs/CLAUDE.md",
+            "mcp.json",
+            "tests/CLAUDE.md",
         ]
-        for name in (*rules, "vendor/x/CLAUDE.md", ".github/workflows/ci.yml"):
+        product = ("tests/data/a/CLAUDE.md", "template/.claude/a.md")
+        others = ("vendor/x/CLAUDE.md", ".github/workflows/ci.yml")
+        for name in (*rules, *product, *others):
             write(self.repo / name, "x\n")
         found = repo_scan.scan(self.repo)
         self.assertTrue(found["takeover"])
+        self.assertRegex(
+            found["takeover_why"],
+            r"^no ENVIRONMENT\.md; files of other agents \(.+, .+, .+ and 10 more\)$",
+        )  # without the settings in the root and the document in docs/
         self.assertEqual(sorted(found["other_agents"]), rules)
         self.commit()
         (self.repo / ".cursorrules").unlink()  # moved, and not staged yet
         self.assertNotIn(".cursorrules", repo_scan.scan(self.repo)["other_agents"])
-        write(self.repo / "ENVIRONMENT.md", "# Environment\n")
-        self.assertFalse(repo_scan.scan(self.repo)["takeover"])
+
+    def test_a_missing_author_for_commits_is_named(self):
+        self.assertEqual(self.needs(), ([], []))
+        for name in ("user.name", "user.email"):
+            git(self.repo, "config", "--unset", name)
+        git(self.repo, "config", "user.useConfigOnly", "true")
+        unset = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "EMAIL")
+        env = {k: v for k, v in os.environ.items() if k not in unset}
+        with mock.patch.dict(os.environ, env, clear=True):
+            _, (need,) = self.needs()
+        self.assertEqual(
+            need,
+            "set your name and address for commits: `git config --global user.name "
+            '"..."` and `git config --global user.email ...`',
+        )
+        self.assertEqual(
+            repo_scan.need_key(need), "set your name and address for commits"
+        )
+        author = {"GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.invalid"}
+        with mock.patch.dict(os.environ, author):
+            self.assertEqual(self.needs(), ([], []))
+
+
+class TakeoverTests(Base):
+    """What does not have the form of this setup, and when a takeover is offered."""
+
+    ENVIRONMENT = (
+        "# Environment\n\n## Target\n\nLinux\n\n## Tools\n\n| Tool | Version | Install "
+        "|\n|---|---|---|\n| git | any | |\n\n## Commands\n\n```sh\n## a comment\n"
+        "scripts/check\n```\n"
+    )
+    AGENTS = "Read ENVIRONMENT.md first.\n"
+    ENTRY = "- [ ] **It is fast.** Why. Done when: measured.\n"
+    TASKS = (
+        f"# Tasks\n\n## Now\n\n{ENTRY}\n## Blocked\n\n- [ ] **It sends mail.** Why.\n"
+        "  Blocked by: Ann, who has the password.\n\n## Later\n\n" + ENTRY
+    )
+    PIPELINE = ("scripts/check", "scripts/supply_chain.py", ".githooks/pre-push")
+    DONE = (
+        "This scan finds nothing more. It does not read what scripts/check, the README, "
+        "docs/ and an installer say: look there for the old form"
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        init_repo(self.repo)
+        write(self.repo / "app.rs", "#[test]\nfn a() {}\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "x")
+
+    def convert(self) -> None:
+        write(self.repo / "ENVIRONMENT.md", self.ENVIRONMENT)
+        write(self.repo / "AGENTS.md", self.AGENTS)
+        write(self.repo / "TASKS.md", self.TASKS)
+        for name in self.PIPELINE:
+            write(self.repo / name, "cargo clippy\n")
+
+    def keep(self, line: str) -> None:
+        write(self.repo / "ENVIRONMENT.md", f"{self.ENVIRONMENT}\n{line}\n")
+
+    def gaps(self) -> dict[str, str]:
+        found = repo_scan.scan(self.repo)["not_ours"]
+        return {gap["name"]: gap["text"] for gap in found}
+
+    def why(self) -> str:
+        found = repo_scan.scan(self.repo)
+        self.assertEqual(found["takeover"], bool(found["takeover_why"]))
+        return found["takeover_why"]
+
+    def run_main(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = repo_scan.main(["--repo", str(self.repo), *args])
+        return code, out.getvalue()
+
+    def test_the_command_lists_the_gaps_until_there_are_none(self):
+        code, out = self.run_main("--takeover")
+        names = [
+            "ENVIRONMENT.md",
+            *self.PIPELINE,
+            "linter for Rust",
+            "secret scan",
+        ]
+        self.assertEqual(code, 1)
+        self.assertEqual([line.split(": ")[0] for line in out.splitlines()], names)
+        self.assertIn("ENVIRONMENT.md: there is none; write it as", out)
+        self.assertIn("supply_chain.py setup --hook` writes it", out)
+        self.assertIn("supply_chain.py setup` adds it", out)
+        code, out = self.run_main("--takeover", "--json")
+        found = json.loads(out)
+        self.assertEqual((code, found["note"]), (1, ""))
+        self.assertEqual([gap["name"] for gap in found["not_ours"]], names)
+        self.assertEqual(self.why(), "no ENVIRONMENT.md")
+        self.assertIn(
+            f"Not in the form of this setup: {', '.join(names)}; a request to use Prime "
+            "Agent here, or to align, convert or clean up this project for it, means "
+            "~/.prime/agent/prompts/takeover.md\n",
+            self.run_main()[1],
+        )
+        self.convert()
+        done = self.DONE
+        self.assertEqual(self.run_main("--takeover"), (0, f"{done}\n"))
+        code, out = self.run_main("--takeover", "--json")
+        found = {"root": str(self.repo), "not_ours": [], "note": done}
+        found |= {"ignored": [], "worktrees": []}
+        self.assertEqual((code, json.loads(out)), (0, found))
+        self.assertEqual(self.why(), "")
+        self.assertNotIn("Not in the form", self.run_main()[1])
+
+    def test_nothing_to_take_over(self):
+        nothing = (
+            "There is nothing to take over: no Git repository with a commit and files\n"
+        )
+        repo = self.repo
+        plain = self.tmp / "plain"
+        write(plain / "app.py", "x = 1\n")
+        unborn = init_repo(self.tmp / "unborn")
+        write(unborn / "app.py", "x = 1\n")
+        git(repo, "rm", "-q", "app.rs")
+        for folder in (repo, plain, unborn):
+            with self.subTest(folder=folder.name):
+                self.repo = folder
+                self.assertEqual(self.run_main("--takeover"), (0, nothing))
+                self.assertEqual((self.gaps(), self.why()), ({}, ""))
+
+    def test_a_repository_without_code(self):
+        def listed() -> list[str]:
+            lines = self.run_main("--takeover")[1].splitlines()
+            return [line.split(": ")[0] for line in lines]
+
+        git(self.repo, "mv", "app.rs", "site.yml")
+        self.assertEqual(listed(), ["ENVIRONMENT.md"])
+        self.assertEqual((self.gaps(), self.why()), ({}, ""))  # nobody asked
+        write(self.repo / "CLAUDE.md", "x\n")
+        names = ["ENVIRONMENT.md", "AGENTS.md", "CLAUDE.md"]
+        self.assertEqual((listed(), list(self.gaps())), (names, names))
+        self.assertEqual(self.why(), "")
+        (self.repo / "CLAUDE.md").unlink()
+        write(self.repo / "ENVIRONMENT.md", self.ENVIRONMENT)
+        self.assertEqual(listed(), [self.DONE.split(": ")[0]])
+        # With a command for checks it gets the rest of the pipeline.
+        write(self.repo / "scripts/check.py", "x\n")
+        self.assertEqual(listed(), list(self.PIPELINE[1:]))
+
+    def test_the_form_of_the_environment_file(self):
+        self.convert()
+        table = (
+            "no table that can be read below ## Tools (| Tool | Version | Install |)"
+        )
+        other = "; move them below ours as ### or to another file"
+        for text, gap, why in (
+            ("", "no heading ## Target, ## Tools, ## Commands", True),
+            (
+                "# E\n## Tools\nnone\n```\n## Target\n```\n### Commands\n",
+                f"no heading ## Target, ## Commands; {table}",
+                True,
+            ),
+            (
+                self.ENVIRONMENT.replace("| git | any | |", "| Git 2 | | |"),
+                table,
+                False,
+            ),
+            (
+                f"{self.ENVIRONMENT}\n## lessons\n### Mail\n## Gate ##\n## C#\n",
+                f"headings that are not ours: ## Gate, ## C#{other}",
+                False,
+            ),
+            (
+                self.ENVIRONMENT.replace("## Target", "## Target (production)").replace(
+                    "## Tools", "### Tools and versions"
+                ),
+                "no heading ## Target, ## Tools; headings that are not ours: ## Target "
+                f"(production){other}",
+                False,
+            ),
+        ):
+            with self.subTest(text=text):
+                write(self.repo / "ENVIRONMENT.md", text)
+                self.assertEqual(self.gaps(), {"ENVIRONMENT.md": gap})
+                self.assertEqual(bool(self.why()), why)
+        write(self.repo / "ENVIRONMENT.md", "# E\n\n## Commands\n")
+        self.assertEqual(
+            self.why(), "its ENVIRONMENT.md has another layout (no Target, Tools)"
+        )
+        write(self.repo / "docs/ENVIRONMENT.md", self.ENVIRONMENT)
+        (self.repo / "ENVIRONMENT.md").unlink()
+        (self.repo / "ENVIRONMENT.md").symlink_to("docs/ENVIRONMENT.md")
+        self.assertEqual((self.gaps(), self.why()), ({}, ""))
+
+    def test_the_rules_for_agents_name_the_environment_file(self):
+        self.convert()
+        write(self.repo / "AGENTS.md", "Be nice.\n")
+        self.assertRegex(self.gaps()["AGENTS.md"], r"^does not name ENVIRONMENT\.md; ")
+        (self.repo / "AGENTS.md").unlink()
+        self.assertEqual(self.gaps(), {})  # it has no rules of its own
+        write(self.repo / "CLAUDE.md", "Read AGENTS.md\n")
+        self.assertRegex(self.gaps()["AGENTS.md"], r"^there is none in the root, but ")
+        self.assertEqual(self.why(), "")
+        (self.repo / "CLAUDE.md").unlink()
+        write(self.repo / "docs/rules.md", self.AGENTS)
+        (self.repo / "AGENTS.md").symlink_to("docs/rules.md")
+        self.assertEqual(self.gaps(), {})
+
+    def test_what_git_ignores_of_other_agents_is_named_but_is_no_gap(self):
+        self.convert()
+        ignored = "/.claude/\n.aider*\n.cursor/chats/\n.vscode/\n*.log\nbuild/\n"
+        write(self.repo / ".gitignore", ignored)
+        for name in (
+            ".claude/settings.local.json",
+            ".aider.chat.history.md",
+            ".cursor/chats/1.json",
+            ".vscode/mcp.json",
+            "build/.claude/x.json",
+            "web/.claude/1.log",
+            "web/.claude/2.log",
+        ):
+            write(self.repo / name, "x\n")
+        self.assertEqual(self.gaps(), {})
+        names = [".aider.chat.history.md", ".claude/", ".cursor/", ".vscode/mcp.json"]
+        names.append("web/.claude/")
+        code, out = self.run_main("--takeover")
+        self.assertEqual(code, 0)
+        self.assertIn(f"ignored by Git: {', '.join(names)}. Git cannot", out)
+        # Git names each file of a folder in which it has another one.
+        write(self.repo / "web/.claude/settings.json", "{}\n")
+        git(self.repo, "add", "web")
+        self.keep("Kept as it is: `.claude`, .vscode/mcp.json, web/.claude/2.log")
+        found = json.loads(self.run_main("--takeover", "--json")[1])
+        self.assertEqual(found["ignored"], [*names[:1], names[2], "web/.claude/1.log"])
+
+    def test_a_worktree_in_a_folder_of_another_agent_is_named(self):
+        self.convert()
+        for number, name in enumerate((".claude/worktrees/a", "web/.pi/b", "trees/c")):
+            add = ("worktree", "add", "-q", name)
+            git(self.repo, *add, *(["--detach"] if number else ["-b", "wip/a"]))
+        lines = [
+            ".claude/ holds the worktree .claude/worktrees/a (branch wip/a): leave it",
+            "web/.pi/ holds the worktree web/.pi/b (no branch): leave it",
+        ]
+        code, out = self.run_main("--takeover")
+        self.assertEqual((code, out.splitlines()[1:]), (0, lines))
+        write(self.repo / ".gitignore", ".claude/\n")
+        self.keep("Kept as it is: web/.pi")
+        out = self.run_main("--takeover")[1]
+        self.assertIn("ignored by Git: .claude/. Git", out)
+        self.assertEqual(out.splitlines()[2:], lines[:1])
+
+    def test_files_of_other_agents_can_only_point_to_ours(self):
+        self.convert()
+        first = "\n# Rules\n\nRead `AGENTS.md` and `ENVIRONMENT.md` first.\n"
+        write(self.repo / "CLAUDE.md", first)
+        write(self.repo / ".cursorrules", "@AGENTS.md\n")
+        write(self.repo / ".cursor/rules/a.mdc", "All rules: [AGENTS.md](../AGENTS.md)")
+        (self.repo / "GEMINI.md").symlink_to("AGENTS.md")
+        self.assertEqual(self.gaps(), {})
+        pointer = "leave only one short sentence that names AGENTS.md"
+        keep = 'keep it with a "Kept as it is:" line in ENVIRONMENT.md'
+        files = {
+            "CLAUDE.md": ("AGENTS.md\nx\n", pointer),
+            ".cursor/rules/a.mdc": ("Never edit a.sql; see AGENTS.md\n", pointer),
+            "web/CLAUDE.md": ("Use tabs.\n", pointer),
+            ".claude/commands/release.md": ("Follow AGENTS.md\n", keep),
+            ".omp/mcp.json": ("See AGENTS.md\n", keep),
+        }
+        for name, (text, _) in files.items():
+            write(self.repo / name, text)
+        gaps = self.gaps()
+        self.assertEqual(sorted(gaps), sorted(files))
+        for name, (_, answer) in files.items():
+            self.assertIn(f"then remove it, or {answer}", gaps[name])
+        self.assertEqual(self.why(), "")  # an AGENTS.md is there
+        (self.repo / "AGENTS.md").unlink()
+        self.assertRegex(self.why(), r"^files of other agents \((\S+, ){2}\S+ and 2 mo")
+        # What the user keeps is no reason for anything else.
+        self.keep(
+            "Kept as it is: CLAUDE.md, web, .omp/, .claude, .cursor, GEMINI.md, "
+            ".cursorrules"
+        )
+        self.assertEqual((self.gaps(), self.why()), ({}, ""))
+
+    def test_links_are_files_of_other_agents_too(self):
+        self.convert()
+        write(self.repo / "shared/skills/a.md", "x\n")
+        links = {".claude/skills": "../shared/skills", ".cursor": "shared"}
+        links |= {"GEMINI.md": "nowhere", "web/tools": "../shared"}
+        for name, target in links.items():
+            (self.repo / name).parent.mkdir(exist_ok=True)
+            (self.repo / name).symlink_to(target)
+        names = [".claude/skills", ".cursor", "GEMINI.md"]
+        self.assertEqual(sorted(self.gaps()), names)
+
+    def test_another_agent_in_the_ci_is_named(self):
+        self.convert()
+        folder = self.repo / ".github/workflows"
+        write(folder / "claude.yml", "- uses: anthropics/claude-code-action@v1\n")
+        write(folder / "fix.yml", "- uses: openai/codex-action@v1\n")
+        write(folder / "ci.yml", "- run: cargo clippy  # for the raider\n")
+        gaps = self.gaps()
+        names = [".github/workflows/claude.yml", ".github/workflows/fix.yml"]
+        self.assertEqual(sorted(gaps), names)
+        self.assertRegex(gaps[names[0]], "^runs another agent in the CI; ask whether")
+        self.assertEqual(self.why(), "")
+        self.keep(f"Kept as it is: {', '.join(names)}")
+        self.assertEqual(self.gaps(), {})
+
+    def test_the_form_of_the_task_list(self):
+        self.convert()
+        long = f"- [ ] **Long.** {'y' * 300}\n  {'y' * 300}\n"
+        ours = "headings other than # Tasks, ## Now, ## Blocked and ## Later"
+        for text, gap, other_form in (
+            ("# Tasks\n\n## Now\n", "", False),
+            (
+                f"# Tasks\n\n## Now\n\n{self.ENTRY}- [x] **Done.**\n\n  - [X] step\n",
+                "finished entries: 2, from line 6",
+                False,
+            ),
+            (
+                f"# Tasks\n\n## Now\n\n{self.ENTRY}{long}\n{'z' * 700}\n",
+                "entries over 600 characters: 1, from line 6",
+                False,
+            ),
+            (
+                f"# Tasks\n\n## Blocked\n\n{self.ENTRY}\n| a |\n|---|\n\n| b |\n",
+                "tables: 2, from line 7; entries below Blocked without "
+                '"Blocked by:": 1, from line 5',
+                False,
+            ),
+            (
+                f"{self.TASKS}\n## Ideas\n\n### Big\n\n* a bike\n",
+                f"{ours}: 2, from line 16; entries that do not start with "
+                '"- [ ] **": 1, from line 20',
+                False,
+            ),
+            (
+                "# Tasks\n\n## Now\n\n- [ ] mail\n1. post\n",
+                'entries that do not start with "- [ ] **": 2, from line 5',
+                True,
+            ),
+            (
+                f"# Tasks\n\n{self.ENTRY}",
+                "entries above ## Now, ## Blocked or ## Later: 1, from line 3",
+                True,
+            ),
+            (f"# Plan\n\n## Phase 1\n\n{self.ENTRY}", f"{ours}: 2, from line 1", True),
+        ):
+            with self.subTest(text=text):
+                write(self.repo / "TASKS.md", text)
+                start = "not as ENGINEERING.md describes (Task list): "
+                wanted = {"TASKS.md": start + gap} if gap else {}
+                self.assertEqual(self.gaps(), wanted)
+                why = "TASKS.md has another form" if other_form else ""
+                self.assertEqual(self.why(), why)
+        self.keep("Kept as it is: tasks.md")
+        self.assertEqual((self.gaps(), self.why()), ({}, ""))
+
+    def test_the_forms_in_the_guidance_are_the_ones_that_are_checked(self):
+        guide = (SKILL_DIR.parents[1] / "ENGINEERING.md").read_text(encoding="utf-8")
+        template = guide.partition("```markdown\n")[2].partition("```")[0]
+        self.assertIn("## Blocked", template)
+        self.assertEqual(repo_scan._task_list(template), ({}, False))
+        for heading in repo_scan.HEADINGS:
+            self.assertIn(f"  - *{heading}:*", guide)
+
+    def test_a_second_task_list_and_another_hook_manager(self):
+        self.convert()
+        names = ["TODO", "backlog.md", "lefthook.yaml", ".pre-commit-config.yaml"]
+        for name in (*names, ".husky/pre-commit", "docs/TODO.md"):
+            write(self.repo / name, "x\n")
+        gaps = self.gaps()
+        self.assertEqual(sorted(gaps), sorted([*names, ".husky/"]))
+        self.assertEqual(
+            gaps["TODO"], "another list of open work; move it into TASKS.md"
+        )
+        self.assertRegex(gaps[".husky/"], "^another hook manager; ")
+        self.assertEqual(self.why(), "")
+
+    def test_the_check_command_in_the_language_of_the_project(self):
+        self.convert()
+        (self.repo / "scripts/check").rename(self.repo / "scripts/check.ps1")
+        self.assertNotIn("scripts/check", self.gaps())
+        (self.repo / "scripts/check.ps1").rename(self.repo / "scripts/check.cmd")
+        self.assertIn("scripts/check", self.gaps())  # `setup --hook` has none for it
+
+    def test_what_the_user_keeps_is_left_out(self):
+        self.convert()
+        for name in ("TODO.md", ".husky/pre-push", ".claude/a.md", ".claude/b/c.md"):
+            write(self.repo / name, "x\n")
+        scan, shop = "scripts/supply_chain.py", "app/(shop)/CLAUDE.md"
+        strange = {"[locale]/CLAUDE.md", ".cursor/a, b.md"}
+        for name in (shop, *strange):
+            write(self.repo / name, "x\n")
+        (self.repo / scan).unlink()
+        claude = {".claude/a.md", ".claude/b/c.md"}
+        everything = {"TODO.md", ".husky/", scan, "secret scan", shop}
+        everything |= claude | strange
+        self.assertEqual(set(self.gaps()), everything)
+        for line, kept in (
+            ("Kept as it is: TODO.md", {"TODO.md"}),
+            ("- **kept as it is:** `todo.md`, `.husky/`.", {"TODO.md", ".husky/"}),
+            (
+                "- Kept as it is: `.claude` (Ann, Bob (and TODO.md)), .husky (the team)",
+                {".husky/", *claude},
+            ),
+            (
+                f"Kept as it is: TODO.md,\n  `{shop}`\nKept as it is: secret scan\n"
+                f"Not wanted: tests\n* KEPT AS IT IS: {scan}\n\n.husky/",
+                {"TODO.md", shop, "secret scan", scan},
+            ),
+            ("Kept as it is: .claude/b, .hus, .", {".claude/b/c.md"}),
+            ("Kept as it is: `[locale]/CLAUDE.md` and `.cursor/a, b.md`", strange),
+            ("Kept as it is: ENVIRONMENT.md\n\n## Gate", set()),
+            ("TODO.md is kept as it is: we like it", set()),
+        ):
+            with self.subTest(line=line):
+                self.keep(line)
+                left = set(self.gaps()) - {"ENVIRONMENT.md"}
+                self.assertEqual(everything - left, kept)
+        self.keep("Kept as it is: ENVIRONMENT.md\n\n## Gate")
+        self.assertIn("## Gate", self.gaps()["ENVIRONMENT.md"])
+        # Our hook would turn off a hook manager that stays.
+        (self.repo / ".githooks/pre-push").unlink()
+        self.assertIn(".githooks/pre-push", self.gaps())
+        self.keep("Kept as it is: .husky/")
+        self.assertNotIn(".githooks/pre-push", self.gaps())
+
+    def test_a_long_list_is_cut_only_in_the_overview(self):
+        self.convert()
+        for number in range(25):
+            write(self.repo / f".claude/commands/{number}.md", "x\n")
+        self.assertRegex(
+            self.run_main()[1], r"Not in the form .* and 5 more; a request"
+        )
+        self.assertEqual(len(self.run_main("--takeover")[1].splitlines()), 25)
 
 
 class BasicCheckTests(Base):
@@ -555,6 +1092,49 @@ class BasicCheckTests(Base):
             with self.subTest(text=text):
                 write(self.repo / "package.json", text)
                 self.assertEqual(self.missing()[:-2], expected)
+
+    def test_one_script_makes_no_main_language(self):
+        for number in range(20):
+            write(self.repo / f"infra/{number}.tf", "")
+        write(self.repo / "deploy.sh", "")
+        self.assertEqual(self.missing(), [])
+        # Nor does the command that this setup asks for.
+        for number in range(3):
+            write(self.repo / f"infra/{number}.go", "")
+        before = self.missing()
+        for ending in ("sh", "py", "js"):
+            write(self.repo / f"scripts/check.{ending}", "")
+        self.assertEqual(self.missing(), before)
+        self.assertIn("linter for Go", before)
+
+    def test_scripts_are_code_too(self):
+        write(self.repo / "scripts/deploy.ps1", "")
+        write(self.repo / "lib/Net.psm1", "")
+        write(self.repo / "setup.sh", "# shellcheck disable=SC2046\n")
+        checks = ["linter for PowerShell", "linter for Shell", "tests", "secret scan"]
+        self.assertEqual(self.missing(), checks)
+        write(self.repo / "test/Net.Tests.ps1", "")
+        for name, text, found in (
+            ("PSScriptAnalyzerSettings.psd1", "", "linter for PowerShell"),
+            ("build.ps1", "Invoke-ScriptAnalyzer .\n", "linter for PowerShell"),
+            ("scripts/check", "shellcheck --shell=sh *.sh\n", "linter for Shell"),
+            (".shellcheckrc", "", "linter for Shell"),
+        ):
+            with self.subTest(name=name):
+                path = write(self.repo / name, text)
+                self.assertNotIn(found, self.missing())
+                path.unlink()
+        self.assertEqual(set(checks) - set(self.missing()), {"tests"})
+
+    def test_a_main_language_without_a_known_linter_is_named(self):
+        write(self.repo / "infra/main.bicep", "")
+        unknown = "not judged: Bicep (no linter for it is known here)\n"
+        self.assertIn(f"\nBasic checks: {unknown}", self.output())
+        write(self.repo / "app.py", "")
+        self.assertIn(f"tests, secret scan\n  {unknown}", self.output())
+        for number in range(20):
+            write(self.repo / f"src/{number}.py", "")
+        self.assertNotIn("not judged", self.output())
 
     def test_package_names_are_not_sample_folders(self):
         write(self.repo / "app/src/main/java/com/example/demo/App.java", "")

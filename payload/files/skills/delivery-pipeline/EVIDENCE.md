@@ -3,7 +3,7 @@
 Use this form only when useful. It is not a gate, cache, automation, or proof.
 Follow `AGENTS.md` and the [delivery-pipeline skill](SKILL.md) for the policy;
 inspect evidence before relying on any entry. Do not include credentials,
-sensitive logs, or private configuration.
+other secrets, or raw logs.
 
 ## Scope and plan
 

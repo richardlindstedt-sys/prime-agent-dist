@@ -6,12 +6,13 @@ QA, `review` adds the reviewer's verdict on that tree, which a later record keep
 as long as all changed code is as it was approved, `verify` checks both
 immediately before a plain `git commit`, and `check-commit` compares the new
 commit afterwards. For work that stays uncommitted, `record --worktree` stores
-the tree id that staging every file would give, and `finish` is the final check.
-A verdict is what the caller reports: the script cannot prove who reviewed, only
-that a verdict exists for this exact tree. Records live in the Git directory
+the tree id that staging every file would give, `tree` prints that id again without
+a new record, and `finish` is the final check. A verdict is what the caller
+reports: the script cannot prove who reviewed, only that a verdict exists for this
+exact tree. Records live in the Git directory
 (`git rev-parse --git-path prime-agent-guard/<label>.json`), so they are local
 and untracked. This script never stages, commits, amends, pushes or edits hooks:
-`--worktree` and `finish` use a temporary index and object folder. The only
+`--worktree`, `tree` and `finish` use a temporary index and object folder. The only
 subprocesses are `git` and the sibling scripts contract.py and next_step.py.
 """
 
@@ -56,8 +57,14 @@ NEXT_STEP = (
     "For the next step, run this with the same options as the last time: "
     "python3 ~/.prime/agent/skills/agentic-code-qa/next_step.py"
 )
-LAST_TASK = "prime-agent-next/last.json"  # next_step.py writes it, in the Git directory
+TREE_CMD = (
+    "python3 ~/.prime/agent/skills/version-control-workflows/commit_guard.py tree"
+)
+NEXT_DIR = "prime-agent-next"  # in the Git directory: what next_step.py remembers
+LAST_TASK = f"{NEXT_DIR}/last.json"
+# With log.showSignature, `git log` prints more than the asked format.
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
+GIT += ("-c", "log.showSignature=false")
 # With a temporary index: run no index hook, write no shared index file into the
 # real Git directory, and do not spend time on compressing objects.
 TEMP_OPTIONS = (
@@ -78,7 +85,13 @@ LIST_MAX = 50
 TEXT_MAX = 300
 # "skipped" is the decision of the user, whose words are the summary.
 VERDICTS = ("approved", "changes-requested", "skipped")
-SKIPPED_FILE = "prime-agent-skipped.json"  # in the Git directory
+# In the Git directory, for all worktrees: commits that the user wanted without a review,
+# and commits that were checked, with the findings that came later.
+SKIPPED_FILE = "prime-agent-skipped.json"
+CHECKED_FILE = "prime-agent-checked.json"
+CHECKED_MAX = 500
+ALL_SUBMODULES = "--ignore-submodules=none"  # whatever .gitmodules says
+SINCE = "since"  # the key in it for the time when it began
 # After this many rounds of fixes, more patching rarely ends the review.
 MAX_FIX_ROUNDS = 2
 # Everything else counts as code. `.txt` does too: requirements.txt, CMakeLists.txt.
@@ -86,6 +99,8 @@ DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".
 DOC_NAMES = {"LICENSE", "COPYING", "NOTICE", "AUTHORS", "CHANGELOG"}
 # Text that steers agents is code, wherever it is.
 AGENT_NAMES = {"AGENTS.md", "CLAUDE.md", "SKILL.md"}
+# It only names documentation sources. Everything else beside it stays code.
+DOCS_SOURCE = ".prime/agent/docs-source.json"
 CONTRACTS_DIR = ".prime/agent/contracts/"
 CONTRACT_RE = re.compile(
     re.escape(CONTRACTS_DIR) + r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.json"
@@ -120,18 +135,22 @@ def _git(
     cwd: Path, *args: str, temp: Staged | None = None
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
+    command = [*GIT, *(temp.options if temp else ()), *args]
     try:
-        return subprocess.run(  # noqa: S603 - fixed git command, no shell
-            [*GIT, *(temp.options if temp else ()), *args],
+        proc = subprocess.run(  # noqa: S603 - fixed git command, no shell
+            command,
             cwd=cwd,
             env={**env, **(temp.env if temp else {})},
             capture_output=True,
-            encoding="utf-8",
-            errors="surrogateescape",
             check=False,
         )
     except OSError as exc:
         raise GuardError(f"cannot run git: {exc}") from exc
+    # Not in text mode, which would change a carriage return.
+    out, err = (
+        s.decode("utf-8", "surrogateescape") for s in (proc.stdout, proc.stderr)
+    )
+    return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
 def _out(root: Path, *args: str, temp: Staged | None = None) -> str:
@@ -408,7 +427,8 @@ def is_code(path: str) -> bool:
     if name.name in AGENT_NAMES or _in_skill(name):
         return True
     return not (
-        CONTRACT_RE.fullmatch(path)
+        path == DOCS_SOURCE
+        or CONTRACT_RE.fullmatch(path)
         or name.suffix.lower() in DOC_SUFFIXES
         or name.name in DOC_NAMES
     )
@@ -477,6 +497,8 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
         or not isinstance(data.get("rounds", 0), int)
         or not isinstance(data.get("follow_ups", []), list)
         or not all(isinstance(item, str) for item in data.get("follow_ups", []))
+        or not isinstance(data.get("task", []), list)
+        or not all(isinstance(item, str) for item in data.get("task", []))
         or not isinstance(data.get("snapshot", {}), dict)
         or not isinstance(data.get("approved", {}), dict)
         or not isinstance(data.get("files", {}), dict)
@@ -578,6 +600,25 @@ def _reviewed_before(
     return [f"{start}: `git diff {old} {new}`."]
 
 
+def _changed_paths(snapshot: dict[str, Any]) -> list[str]:
+    return [*snapshot["changed"], *snapshot["merge"][1:]]
+
+
+def _never_answered(previous: dict[str, Any], snapshot: dict[str, Any]) -> list[str]:
+    """Ask for a verdict on the earlier snapshot that was given but not stored."""
+    before = previous.get("snapshot")
+    if not before or not any(map(is_code, _changed_paths(before))):
+        return []
+    changed = {
+        path for path, _ in before["changed"].items() ^ snapshot["changed"].items()
+    }
+    return [
+        f"Tree {previous['index_tree']} had no stored verdict. Did a reviewer answer "
+        "about it already? Then the next review covers only the changes since: send it "
+        f"to the same reviewer. Changed since: {_names(sorted(changed))}."
+    ]
+
+
 def _contracts_in(
     root: Path, files: dict[str, str | None], temp: Staged | None
 ) -> dict[str, str]:
@@ -644,21 +685,50 @@ def _findings(record: dict[str, Any]) -> list[str]:
     ]
 
 
-def _skipped_file(root: Path) -> Path:
-    path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-    return Path(_out(root, *path)) / SKIPPED_FILE
+def _joined(*texts: str) -> str:
+    """These findings as one text, each of them once."""
+    found = [part for text in texts for part in text.split("; ") if part]
+    return "; ".join(dict.fromkeys(found))
 
 
-def skipped_commits(root: Path) -> dict[str, str]:
-    """The commits that the user wanted without a review, with their words.
+def _unsettled(record: dict[str, Any]) -> str:
+    """Findings that no reviewer has looked at again, also if the user skipped that."""
+    reviews = record.get("reviews", {}).values()
+    skipped = [said["findings"] for said in reviews if said.get("findings")]
+    return _joined(*(_findings(record) or skipped), record.get("findings", ""))
 
-    A record knows only the newest commit, but a merge or documentation can follow.
-    """
+
+def open_findings(record: dict[str, Any]) -> str:
+    """The same, without what the user decided to go on with."""
+    decided = record.get("decided") or _skipped(record)
+    return "" if decided else _unsettled(record)
+
+
+def asks_again(record: dict[str, Any]) -> bool:
+    """Whether findings of the task are open in a snapshot that needs no review for its
+    own files, such as a clean merge. A commit of documentation has no contract."""
+    contracts = record.get("snapshot", {}).get("contracts")
+    open_ones = record.get("findings") and not record.get("decided")
+    return bool(open_ones and contracts)
+
+
+def _commits_in(root: Path, file: str) -> dict[str, str]:
+    """What is remembered about commits. A record knows only the newest one."""
     try:
-        found = json.loads(_skipped_file(root).read_text(encoding="utf-8"))
+        found = json.loads(_shared_file(root, file).read_text(encoding="utf-8"))
         return {str(commit): str(words) for commit, words in found.items()}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def _shared_file(root: Path, name: str) -> Path:
+    path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(_out(root, *path)) / name
+
+
+def skipped_commits(root: Path) -> dict[str, str]:
+    """The commits that the user wanted without a review, with their words."""
+    return _commits_in(root, SKIPPED_FILE)
 
 
 def _remember_skipped(root: Path, commit: str, records: list[dict[str, Any]]) -> None:
@@ -669,7 +739,144 @@ def _remember_skipped(root: Path, commit: str, records: list[dict[str, Any]]) ->
         words = "; ".join(_skipped(*records))
         if words != known.pop(commit, ""):
             new = {**known, commit: words} if words else known
-            _write_json(_skipped_file(root), dict(list(new.items())[-LIST_MAX:]))
+            newest = dict(list(new.items())[-LIST_MAX:])
+            _write_json(_shared_file(root, SKIPPED_FILE), newest)
+
+
+def checked_commits(root: Path) -> dict[str, str]:
+    """The commits that were checked, each with the findings that are open or ""."""
+    known = _commits_in(root, CHECKED_FILE)
+    known.pop(SINCE, None)
+    return known
+
+
+def watch_commits(root: Path) -> None:
+    """Begin to remember checked commits. Nothing is known about those before."""
+    if _shared_file(root, CHECKED_FILE).exists():
+        return
+    with locked(root):
+        if not _shared_file(root, CHECKED_FILE).exists():
+            _write_json(_shared_file(root, CHECKED_FILE), {SINCE: str(time.time())})
+
+
+def unchecked_commit(root: Path, commit: str) -> bool:
+    """Whether nobody checked this commit, although such a check would be known."""
+    known = _commits_in(root, CHECKED_FILE)
+    # A rebase keeps this time, and it says the same on every branch.
+    written = _git(root, "log", "-1", "--format=%at", commit).stdout.strip()
+    try:
+        return commit not in known and int(written) >= float(known[SINCE])
+    except (KeyError, ValueError):
+        return False
+
+
+def _change_in(root: Path, commit: str) -> str:
+    """What a commit changes, without the line numbers and IDs that a rebase changes."""
+    options = ("--no-commit-id", "--root", "--no-renames", "--no-ext-diff")
+    options += ("--no-textconv", "--binary", "--full-index", ALL_SUBMODULES)
+    shown = _git(root, "diff-tree", "-p", *options, commit).stdout
+    return re.sub(r"(?m)^(@@|index) .*$", r"\1", shown)
+
+
+def _same_change(root: Path, old: str, new: str) -> bool:
+    if first_parent(root, old) == first_parent(root, new):  # no rebase, but an amend
+        trees = _git(root, "rev-parse", f"{old}^{{tree}}", f"{new}^{{tree}}").stdout
+        return len(set(trees.split())) == 1
+    change = _change_in(root, new)
+    return bool(change) and change == _change_in(root, old)
+
+
+def follow_rewritten(root: Path, commit: str) -> None:
+    """Remember for this commit and those after it what is known about the same change
+    in an earlier commit, which a rebase or a new message replaced."""
+    known = checked_commits(root)
+
+    def written(*which: str) -> dict[str, str]:
+        lines = _git(root, "log", "--format=%H %at", *which, "--").stdout.split("\n")
+        return dict(line.split() for line in lines if line)
+
+    now = {**written(f"{commit}..HEAD"), **written("-1", commit)}
+    new = {name: when for name, when in now.items() if name not in known}
+    if not new or not known:
+        return
+    before = written("--no-walk", "--ignore-missing", *known)
+    for name, when in new.items():
+        same = [old for old, then in before.items() if then == when and old in known]
+        for old in reversed(same):
+            if _same_change(root, old, name):
+                with locked(root):
+                    _note_checked(root, name, known[old])
+                break
+
+
+def _note_checked(
+    root: Path, commit: str, findings: str = "", solved: str = ""
+) -> None:
+    """Only while the records are locked. `solved` are findings about older commits that
+    a reviewer has looked at again."""
+    before = _commits_in(root, CHECKED_FILE)
+    since = before.get(SINCE, str(time.time()))
+    parts = set(solved.split("; "))
+    known = {
+        other: "" if parts.issuperset(words.split("; ")) else words
+        for other, words in before.items()
+        if other not in (SINCE, commit)
+    }
+    newest = [*known.items(), (commit, findings)][-CHECKED_MAX:]
+    after = {SINCE: since, **dict(newest)}
+    if after != before:
+        _write_json(_shared_file(root, CHECKED_FILE), after)
+
+
+def remember_checked(root: Path, commits: Iterable[str]) -> None:
+    with locked(root):
+        for commit in commits:
+            _note_checked(root, commit)
+
+
+def _solved(record: dict[str, Any]) -> str:
+    """The findings of earlier snapshots that the verdicts on this one settle."""
+    if not record.get("reviews") or _open_findings(record) or record.get("findings"):
+        return ""
+    return str(record.get("carried", ""))
+
+
+def _judge_commit(root: Path, record: dict[str, Any]) -> None:
+    """Remember a verdict on what is in a commit already."""
+    head, base = head_commit(root), record["head"]
+    if head is None:
+        return
+    which = ("-1", head) if base == head else (f"-{LIST_MAX}", f"{base or ''}..{head}")
+    if base is None:
+        which = (f"-{LIST_MAX}", head)
+    lines = _git(root, "log", "--format=%H %T", *which).stdout.split("\n")
+    found = [line.split()[0] for line in lines if line.endswith(record["index_tree"])]
+    if not found and base != head:  # rebased, amended or only a part of it
+        seen = record.get("snapshot", {}).get("changed", {})
+        commits = [line.split()[0] for line in lines if line]
+        found = [name for name in commits if _code_in(root, name, seen)]
+    findings = "; ".join(_findings(record)) if _open_findings(record) else ""
+    for commit in found[:1]:
+        if findings or base == commit or commit in checked_commits(root):
+            _note_checked(root, commit, findings, _solved(record))
+
+
+def _code_in(root: Path, commit: str, seen: dict[str, str]) -> bool | None:
+    """Whether all code of a commit is as in these files, or None without any."""
+    base = first_parent(root, commit) or _empty_tree(root)
+    options = ("--name-only", "-z", "--no-renames", ALL_SUBMODULES)
+    changed = _out(root, "diff", *options, base, commit)
+    code = [path for path in changed.split("\0") if path and is_code(path)]
+    if not code:
+        return None
+    files = _files_of(root, commit)
+    return all(path in seen and seen[path] == files.get(path) for path in code)
+
+
+def reviewed_commit(root: Path, record: dict[str, Any], commit: str) -> bool:
+    """Whether all code of this commit was approved as it is there."""
+    seen = (_last_approval(record) or {}).get("changed", {})
+    return _code_in(root, commit, seen) is not False
 
 
 def _open_findings(record: dict[str, Any]) -> bool:
@@ -763,17 +970,52 @@ def _approval_lines(
     return lines
 
 
-def _follow_ups(records: Iterable[dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """What reviewers noted without blocking, and the line that says so."""
-    found = list(
-        dict.fromkeys(text for r in records for text in r.get("follow_ups", []))
-    )
+def _follow_ups(records: Iterable[dict[str, Any]]) -> list[str]:
+    """What reviewers noted without blocking."""
+    noted = (text for record in records for text in record.get("follow_ups", []))
+    return list(dict.fromkeys(noted))
+
+
+def _follow_up_lines(found: list[str]) -> list[str]:
+    """For the end of a task, because only the final answer needs them."""
     if not found:
-        return [], []
-    return found, [
+        return []
+    return [
         "Follow-ups that did not block; list them in the final answer: "
         + "; ".join(found)
     ]
+
+
+def _task_of(record: dict[str, Any]) -> set[str]:
+    """The contracts that the task of a record had until then."""
+    contracts = record.get("snapshot", {}).get("contracts", {})
+    return set(record.get("task", contracts))
+
+
+def _goes_on(previous: dict[str, Any], snapshot: dict[str, Any], kept: bool) -> bool:
+    """Whether a snapshot belongs to the same task as the record before it.
+
+    `kept`: there was no commit in between, or the approval still applies. Then a
+    contract that the task did not have begins another one, but not while findings are
+    open: it would be a way around them. Without a contract nobody can tell, so it
+    counts as the same task. After a commit, a task goes on when its contract changes
+    again, or when the commit itself is recorded for a review.
+    """
+    known, now = _task_of(previous), set(snapshot["contracts"])
+    if not kept:
+        return bool(known & now) or not snapshot["changed"]
+    return not known or now <= known or bool(_unsettled(previous))
+
+
+def _unfinished(root: Path, contracts: Iterable[str]) -> bool:
+    """Whether next_step.py leads a task with one of these contracts and has not yet
+    given its last step, which names the follow-ups."""
+    for contract in contracts:
+        path = _git_path(root, f"{NEXT_DIR}/{Path(contract).name}")
+        with suppress(OSError, ValueError, LookupError, TypeError):
+            if json.loads(path.read_text(encoding="utf-8"))["step"][0] != "done":
+                return True
+    return False
 
 
 def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], list[str]]:
@@ -833,12 +1075,19 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
     with locked(root):
         reviewed = _take_over(root, record, snapshot, lines)
         # Without code, or for a merge as Git made it, nobody has to review this.
-        changed = [*snapshot["changed"], *snapshot["merge"][1:]]
-        if changed and not any(map(is_code, changed)):
+        changed = _changed_paths(snapshot)
+        if asks_again({**record, "snapshot": snapshot}):
+            reviewed = False
+        elif changed and not any(map(is_code, changed)):
             reviewed = True
         elif not worktree and clean_merge(root):
             reviewed = True
         _write_json(_record_path(root, label), {**record, "snapshot": snapshot})
+    if not reviewed and "findings" in record:
+        lines.append(
+            "Findings that are open until a reviewer has looked again; name them to the "
+            f"reviewer: {record['findings']}"
+        )
     if worktree:
         # `:/` lists the whole repository from any folder.
         how = "`git diff HEAD`, and new files from `git ls-files -o --exclude-standard :/`"
@@ -854,7 +1103,8 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
         if not reviewed:
             lines.append(
                 f"The reviewer must confirm reviewing tree {tree}: the files as they "
-                f"are ({how})."
+                f"are ({how}). `{TREE_CMD} {label}` shows whether they are "
+                "still that tree."
             )
         lines.append(
             f"Change nothing until `finish {label}`; after a change, record again."
@@ -867,9 +1117,39 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
     return Result(0, {**_shown(record), "warnings": warnings}, lines, warnings)
 
 
+def cmd_tree(root: Path, label: str) -> Result:
+    """Name the tree of the files as they are, and compare it with the record."""
+    validate_label(label)
+    _refuse_unmerged(root)
+    record, changed = None, []
+    with staged_copy(root) as temp:
+        tree = index_tree(root, temp)
+        warnings = _uncovered(root, temp)
+        with suppress(GuardError):
+            record = load_record(root, label)
+        same = record is not None and record["index_tree"] == tree
+        if record and not same:
+            changed = _differing(root, record, temp)
+    line = f"There is no valid {label!r} record to compare it with."
+    if same:
+        line = f"That is the tree of the {label!r} record."
+    elif record:
+        names = f" (different: {_names(changed)})" if changed else ""
+        line = f"The {label!r} record has another tree: {record['index_tree']}{names}."
+    data = {
+        "ok": True,
+        "index_tree": tree,
+        "recorded": {label: record["index_tree"]} if record else {},
+        "same": same,
+        "changed_since_record": changed,
+        "warnings": warnings,
+    }
+    return Result(0, data, [f"Files as they are: tree {tree}", line], warnings)
+
+
 def _shown(record: dict[str, Any]) -> dict[str, Any]:
     """A record as JSON output, without the lists for the next record."""
-    own = ("snapshot", "approved")
+    own = ("snapshot", "approved", "task", "carried", "decided")
     return {"ok": True, **{k: v for k, v in record.items() if k not in own}}
 
 
@@ -896,25 +1176,47 @@ def _take_over(
     elif approved and _approval_holds(root, label, approved, snapshot):
         record["reviews"] = approved["reviews"]
         lines += _approval_lines(root, approved, snapshot)
-    if same_head or "reviews" in record:
-        for key in ("rounds", "follow_ups"):
-            if key in previous:
-                record[key] = previous[key]
-    before = "; ".join(_findings(previous)) or previous.get("findings")
-    if same_head and before and "reviews" not in record:
+    kept = same_head or "reviews" in record
+    goes_on = _goes_on(previous, snapshot, kept)
+    if kept and goes_on and "rounds" in previous:
+        record["rounds"] = previous["rounds"]
+    noted, known = previous.get("follow_ups"), _task_of(previous)
+    if noted and goes_on:
+        record["follow_ups"] = noted
+    elif noted and _unfinished(root, known):
+        lines.append(
+            "Follow-ups of an earlier task that did not come to its last step; list "
+            f"them in the final answer too: {'; '.join(noted)}"
+        )
+    record["task"] = sorted({*snapshot["contracts"], *(known if goes_on else ())})
+    before = "" if "reviews" in record else _unsettled(previous)
+    if carried := _joined(previous.get("carried", ""), before) if goes_on else "":
+        record["carried"] = carried  # what the next approval settles
+    if before and goes_on:
         record["findings"] = before  # until a reviewer has looked at the fixes
+        if not open_findings(previous):
+            record["decided"] = True  # by the user: only named to the next reviewer
+    elif before and open_findings(previous):
+        lines.append(
+            "Findings of an earlier task, which nobody has looked at again; solve them "
+            f"or name them in the final answer: {before}"
+        )
     seen = previous.get("reviews") and not _skipped(previous)
     if same_head and seen and "reviews" not in record:
         lines += _reviewed_before(root, previous, record)
         if _open_findings(previous):
             record["rounds"] = record.get("rounds", 0) + 1
+    unanswered = previous["index_tree"] != tree and not previous.get("reviews")
+    if same_head and unanswered and "reviews" not in record:
+        lines += _never_answered(previous, snapshot)
     return "reviews" in record
 
 
 def _one_line(value: str, what: str) -> str:
     text = value.strip()
     if not text or len(text) > TEXT_MAX or not text.isprintable():
-        raise GuardError(f"{what} must be one line of 1 to {TEXT_MAX} characters")
+        long = f"; this one has {len(text)}" if len(text) > TEXT_MAX else ""
+        raise GuardError(f"{what} must be one line of 1 to {TEXT_MAX} characters{long}")
     return text
 
 
@@ -930,17 +1232,22 @@ def cmd_review(
     """Store a reviewer's verdict on the recorded tree.
 
     Each reviewer has one current verdict. It ends an earlier `verify`. Follow-ups
-    do not block; they stay with the record until HEAD moves.
+    do not block; they add up in the record for as long as its task goes on.
     """
     record = load_record(root, label)
-    if tree != record["index_tree"]:
+    approved = record.get("approved", {})
+    earlier = tree != record["index_tree"]
+    # An approval that still applies is one of an earlier tree. Then so is a finding.
+    if earlier and not (tree == approved.get("tree") and "reviews" in record):
         raise GuardError(
             f"the review covers tree {tree}, but {label!r} records "
-            f"{record['index_tree']}; review the recorded tree"
+            f"{record['index_tree']}; review the recorded tree. Is it a finding that "
+            "still applies there? Then store it for that tree"
         )
     reviewer = _one_line(reviewer, "--reviewer")
     record.pop("parent", None)
-    record.pop("approved", None)  # the reviewer saw this snapshot, not an earlier one
+    if not earlier or verdict == "changes-requested":
+        record.pop("approved", None)  # the reviewer saw this snapshot
     if verdict != "skipped" and _skipped(record):  # now somebody did look at it
         record["reviews"] = {
             name: said
@@ -950,17 +1257,22 @@ def cmd_review(
     said = {
         "verdict": verdict,
         "summary": _one_line(summary, "--summary"),
-        "time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
     }
-    before = record.pop("findings", None)
+    before, decided = record.pop("findings", None), record.pop("decided", False)
     if verdict == "skipped" and before:
         said["findings"] = before
+    elif verdict == "changes-requested" and before and not decided:
+        record["findings"] = before  # this one does not say that they are solved
     record.setdefault("reviews", {})[reviewer] = said
+    if "approved" in record:
+        record["approved"]["reviews"] = record["reviews"]
     noted = [_one_line(text, "--follow-up") for text in follow_ups]
     if noted:
         known = record.get("follow_ups", [])
         record["follow_ups"] = list(dict.fromkeys([*known, *noted]))
     _write_json(_record_path(root, label), record)
+    _judge_commit(root, record)
     lines = [f"Review of {label!r} tree {tree} by {reviewer}: {verdict}."]
     if verdict == "skipped":
         lines.append("Say in the final answer that this was not reviewed.")
@@ -1214,12 +1526,14 @@ def cmd_verify(
         same = records_of(root, current)
         others = {name: r for name, r in same.items() if r["head"] == head}
         reviews = _verdicts(records, others)
-    if current is not None and not reviews and (code or merged) and clean_merge(root):
+    again = any(map(asks_again, records.values()))
+    clean = not reviews and not again and (code or merged)
+    if current is not None and clean and clean_merge(root):
         lines.append(
             "A merge without conflicts, staged as Git makes it: it has no code of its "
             "own, so it needs no review."
         )
-    elif current is not None and (code or merged or reviews):
+    elif current is not None and (code or merged or reviews or again):
         review_lines, review_errors, review_warnings = _check_review(
             current, reviews, review_exception
         )
@@ -1272,8 +1586,6 @@ def cmd_verify(
         )
 
     ok = not errors
-    follow_ups, follow_up_lines = _follow_ups(records.values())
-    lines += follow_up_lines
     lines += [f"FAILED: {error}" for error in errors]
     if ok:
         for label, record in records.items():
@@ -1295,7 +1607,7 @@ def cmd_verify(
         "reviews": reviews,
         "contract": contract_data,
         "contracts": reports,
-        "follow_ups": follow_ups,
+        "follow_ups": _follow_ups(records.values()),
         "hooks": hooks,
         "errors": errors,
         "warnings": warnings,
@@ -1364,7 +1676,7 @@ def _finish(
     else:
         lines.append(f"Matches the {label!r} record.")
         reviews = _verdicts({label: record}, records_of(root, tree))
-        if code or reviews:
+        if code or reviews or asks_again(record):
             review_lines, review_errors, review_warnings = _check_review(
                 tree, reviews, subject="changed code"
             )
@@ -1409,8 +1721,9 @@ def _finish(
             warnings += report_warnings
         contract_data = contracts[0] if len(contracts) == 1 else None
 
-    follow_ups, follow_up_lines = _follow_ups([record])
-    lines += follow_up_lines
+    follow_ups = _follow_ups([record, *records_of(root, tree).values()])
+    if not errors:
+        lines += _follow_up_lines(follow_ups)
     missing, missing_lines = _missing_checks(root, None)
     lines += missing_lines
     lines += [f"FAILED: {error}" for error in errors]
@@ -1470,14 +1783,18 @@ def cmd_check_commit(root: Path, labels: list[str], rev: str) -> Result:
             )
         else:
             lines.append(f"Matches the {label!r} record.")
-    follow_ups, follow_up_lines = _follow_ups(records)
-    lines += follow_up_lines
-    missing, missing_lines = _missing_checks(root, commit)
-    lines += missing_lines
     if differing:
         errors.insert(0, f"{BREACH} ({'; '.join(differing)})")
     else:
         _remember_skipped(root, commit, records)
+    if not errors:
+        with locked(root):
+            _note_checked(root, commit, solved=_joined(*map(_solved, records)))
+    follow_ups = _follow_ups([*records, *records_of(root, tree).values()])
+    if not _unfinished(root, set().union(*map(_task_of, records))):
+        lines += _follow_up_lines(follow_ups)
+    missing, missing_lines = _missing_checks(root, commit)
+    lines += missing_lines
     lines += [f"FAILED: {error}" for error in errors]
     if not errors:
         lines.append("OK: the commit is the recorded snapshot.")
@@ -1517,6 +1834,13 @@ def _parser() -> argparse.ArgumentParser:
         help="Record the files as they are instead of the staged snapshot, for work "
         "that stays uncommitted",
     )
+    tree = sub.add_parser(
+        "tree",
+        parents=[common],
+        help="Print the tree id of the files as they are and compare it with the "
+        "record; changes nothing",
+    )
+    tree.add_argument("label", nargs="?", default="reviewed")
     review = sub.add_parser(
         "review", parents=[common], help="Store the reviewer's verdict on that tree"
     )
@@ -1605,6 +1929,8 @@ def run(args: argparse.Namespace) -> Result:
     root = repo_root(getattr(args, "repo", None))
     if args.command == "record":
         return cmd_record(root, args.label, args.worktree)
+    if args.command == "tree":
+        return cmd_tree(root, args.label)
     if args.command == "review":
         with locked(root):
             return cmd_review(
@@ -1668,8 +1994,9 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(result.lines))
         for warning in result.warnings:
             print(f"warning: {warning}", file=sys.stderr)
-        # After these two the next step is in their own last line.
-        if result.code or args.command not in ("verify", "finish"):
+        # After verify and finish the next step is in their own last line, and a
+        # reviewer who asks for the tree does not lead the task.
+        if result.code or args.command not in ("verify", "finish", "tree"):
             print(next_step(repo_root(getattr(args, "repo", None))))
     return result.code
 

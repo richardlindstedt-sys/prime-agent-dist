@@ -17,15 +17,17 @@ It installs rules, skills, scripts, roles for subagents and settings below
 - **Projects that travel:** a project's `ENVIRONMENT.md` names the tools, MCP servers
   and lessons that belong to it. In a new clone, the agent compares that with the
   computer and asks once what it may set up.
-- **Existing projects:** `/takeover` reworks the agent rules, environment file, checks
-  and hooks of a project into what this setup expects, after you saw the plan.
+- **Existing projects:** `/takeover`, or asking for it in your own words, converts a
+  project in full: agent rules, `ENVIRONMENT.md`, `TASKS.md`, checks, hook and CI get
+  the form of this setup, after you saw what happens to each file.
 
 ## Install or update
 
 You need Linux x86_64 or aarch64 with glibc 2.35 or later, Bash, CPython 3.11 or
 later, and a normal user account. Use a normal terminal, not a Prime Agent
-session. On WSL, work on the Linux filesystem. aarch64, WSL and
-systems with SELinux such as Fedora have not been tested.
+session. On WSL, work on the Linux filesystem. It is in use on WSL 2 with
+Ubuntu 26.04; WSL 1, aarch64 and systems with SELinux such as Fedora have not been
+tested.
 
 ```sh
 tar -xzf prime-agent-setup.tar.gz
@@ -211,4 +213,4 @@ its own licenses.
 
 One file is free for everyone, also at work: `supply_chain.py`, the security check that
 is copied into your repositories, is under the MIT License, together with the workflow
-that it writes.
+and the hook that it writes.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# MIT License, for this file and the workflow that it writes
+# MIT License, for this file, and the workflow and the hook that it writes
 #
 # Copyright (c) 2026 richardlindstedt-sys (https://github.com/richardlindstedt-sys)
 #
@@ -33,9 +33,10 @@ official release is downloaded once, checked against the SHA-256 below and kept 
 ~/.cache/supply-chain.
 
 What is checked is the commit, not the working files: its whole history for secrets,
-its lock files for packages. The list of vulnerabilities is downloaded and compared
-here, so nothing about the project leaves the computer; `--online` asks osv.dev
-instead, which is faster and sends the names and versions of all packages.
+also the commit messages and binary files, and its lock files for packages. The list
+of vulnerabilities is downloaded and compared here, so nothing about the project leaves
+the computer; `--online` asks osv.dev instead, which is faster and sends the names and
+versions of all packages.
 
 Every package that a project file asks for must have been found in a lock file, so
 that an unreadable or missing one is not taken for a clean result. Maven and many
@@ -51,8 +52,10 @@ ignoreUntil. An entry without a reason or after its date does not count.
 
 In a pre-push hook, `--commit SHA --outgoing REMOTE` looks only for secrets, and only
 in the commits that the remote does not have yet. A leaked secret has to be stopped
-there. A new vulnerability in an old package does not, so the full check belongs in
-the CI, and otherwise in the work on dependencies and releases.
+there. A new vulnerability in an old package does not, so the command that releases or
+deploys runs the full check first and stops when it fails. `setup --github` also writes
+a workflow for GitHub, for a user who wants it. `setup --hook` writes a hook that looks for secrets like this, then runs
+all checks of the project, `scripts/check --full`, and lets Git LFS upload its files.
 
 Exit code: 0 nothing found, 1 something to fix, 2 the check could not run.
 To update a scanner, change its version and take the new SHA-256 values from the
@@ -62,6 +65,7 @@ release page.
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import io
 import json
@@ -89,6 +93,11 @@ from urllib.parse import unquote
 GITHUB = "https://github.com"
 MAX_DOWNLOAD = 200 * 1024 * 1024
 TIMEOUT_SECONDS = 1800
+BINARY_MAX = 20_000_000  # bytes of a binary file that is searched for secrets
+BINARY_PORTION = 200_000_000  # bytes of such files that are on the disk at one time
+# Betterleaks leaves these out of every scan.
+PICTURES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
+PICTURES |= {".eot", ".otf", ".ttf", ".woff", ".woff2"}
 ASK_SECONDS = 60
 FETCH_SECONDS = 600
 LINES_MAX = 60
@@ -273,6 +282,96 @@ jobs:
           path: sbom.cdx.json
           if-no-files-found: ignore
 """
+# The options of the secret scanner for the files of a project with exceptions.
+EXCEPTIONS = {"--config": ".betterleaks.toml", "--ignore-file": ".betterleaksignore"}
+WORKFLOW_FILE = ".github/workflows/supply-chain.yml"
+HOOK_FILE = ".githooks/pre-push"
+HOOK_ON = "git config --local core.hooksPath .githooks"
+HOOK = """\
+#!/bin/sh
+# Before a push: look for secrets in the commits that the remote does not have yet, and
+# run all checks of the project. Each clone turns this on once with
+# git config --local core.hooksPath .githooks
+exec >&2
+
+stop() {
+    echo "pre-push: stopped the push: $1"
+    exit 1
+}
+
+# Git gives the list of pushed refs once. Another command that wants it gets it as Git
+# LFS does below: printf '%s\\n' "$refs" | command "$@"
+refs=$(cat)
+commits=
+while IFS= read -r line; do
+    # Name and commit here, name and commit there. Only the first can have spaces.
+    line=${line% * *}
+    sha=${line##* }
+    case $sha in
+    *[!0]*) ;;
+    *) continue ;; # It deletes a branch or tag.
+    esac
+    sha=$(git rev-parse --verify "$sha^{commit}") || stop "${line% *} is no commit"
+    commits="$commits $sha"
+done <<END
+$refs
+END
+[ -n "$commits" ] || exit 0
+
+# The scan of a commit covers all before it, with the exceptions in that commit.
+# shellcheck disable=SC2086
+tips=$(git --no-replace-objects merge-base --independent $commits) ||
+    stop "cannot compare the pushed commits"
+for sha in $tips; do
+    python3 scripts/supply_chain.py --commit "$sha" --outgoing "$1" </dev/null ||
+        stop "scripts/supply_chain.py failed for commit $sha"
+done
+
+# The checks run on the files as they are here. That proves nothing about a file that is
+# in the pushed commits and has changed since.
+theirs=--remotes
+[ -z "$(git for-each-ref --count=1 "refs/remotes/$1/")" ] || theirs="--remotes=$1"
+changed() {
+    git diff -z --no-renames --name-only --ignore-submodules=dirty HEAD
+}
+# shellcheck disable=SC2086
+if [ -n "$(changed | tr '\\0' ' ')" ] && [ -n "$(changed | xargs -0 \\
+    git --literal-pathspecs log -1 --format=%h $tips --not "$theirs" --)" ]; then
+    changed | tr '\\0' '\\n'
+    stop "commit or stash these first: the checks would see other files than you push"
+fi
+(
+    # In a linked worktree, Git commands of a test would work on this repository.
+    # shellcheck disable=SC2046
+    unset $(git rev-parse --local-env-vars)
+    CHECK
+) </dev/null || stop "CHECK failed"
+if [ "$tips" != "$(git rev-parse HEAD)" ] || [ -n "$(git status --porcelain)" ]; then
+    echo "pre-push: the checks passed with the files that are here now. The push does not" \\
+        "send all of them:"
+    [ "$tips" = "$(git rev-parse HEAD)" ] || echo "it sends another commit than HEAD"
+    git status --short
+fi
+
+# The rule for LFS can be in the files here, in a pushed commit or in one before that.
+# shellcheck disable=SC2086
+if git grep -qG '^[^#].*filter=lfs' $commits -- ':(glob)**/.gitattributes' ||
+    git grep -qG '^[^#].*filter=lfs' -- ':(glob)**/.gitattributes' ||
+    [ -n "$(git log -1 --format=%h -G'^[^#].*filter=lfs' $tips --not "$theirs" -- \\
+        ':(glob)**/.gitattributes')" ]; then
+    printf '%s\\n' "$refs" | git lfs pre-push "$@" ||
+        stop "Git LFS did not upload the files of this repository. Is git-lfs installed?"
+fi
+"""
+# The project's command for all checks, by the file that holds it.
+CHECKS = {
+    "scripts/check": "./scripts/check --full",
+    "scripts/check.sh": "sh scripts/check.sh --full",
+    "scripts/check.py": "python3 scripts/check.py --full",
+    "scripts/check.ps1": "pwsh -NoProfile -File scripts/check.ps1 -Full",
+    "scripts/check.mjs": "node scripts/check.mjs --full",
+    "scripts/check.js": "node scripts/check.js --full",
+}
 
 
 class CheckError(Exception):
@@ -344,6 +443,7 @@ def _git(
     timeout: int = TIMEOUT_SECONDS,
 ) -> str:
     safe = ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
+    safe += ("-c", "log.showSignature=false")
     result = _run(["git", *safe, *args], root, env, stdin, timeout)
     if result.returncode:
         raise CheckError(f"git {args[0]} failed: {result.stderr.strip()[-300:]}")
@@ -410,17 +510,32 @@ def find_tool(name: str, scratch: Path, env: dict[str, str]) -> str:
 
 # Secrets
 
+IF_NONE = (
+    "If it is none, add its fingerprint to .betterleaksignore, with the reason in a "
+    "comment above it."
+)
+
 
 def _leaks(
-    tool: str, repo: Path, revision: str, options: list[str], env: dict[str, str]
+    tool: str,
+    place: Path,
+    revision: str | None,
+    options: list[str],
+    env: dict[str, str],
 ) -> list[dict[str, Any]]:
+    """What the scanner finds in commits of a repository, or in a folder."""
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as folder:
         output = Path(folder) / "leaks.json"
-        command = [tool, "git", str(repo), "--revision", revision, *options]
-        # A linked worktree keeps its Git storage in the main one.
-        command += ["--include", "merges", "--allow-external-objects"]
+        # From inside a folder, no exception for a path can match the one above it.
+        command = [tool, "git", str(place)] if revision else [tool, "fs", "."]
+        command += options
+        if revision:
+            command += ["--revision", revision, "--include", "merges,commit-messages"]
+            # A linked worktree keeps its Git storage in the main one.
+            command += ["--allow-external-objects"]
         command += ["--redact", "--no-allow-signatures", "--no-banner", "--no-color"]
-        result = _run([*command, "--output", str(output)], Path(folder), env)
+        cwd = Path(folder) if revision else place
+        result = _run([*command, "--output", str(output)], cwd, env)
         try:
             data = json.loads(output.read_text(encoding="utf-8"))
             complete = data["scan"]["state"] == "complete"
@@ -525,6 +640,138 @@ def _only_merged(root: Path, env: dict[str, str], item: dict[str, Any]) -> bool:
     )
 
 
+def _fingerprint(item: dict[str, Any]) -> str:
+    """For a finding that is only about the kind of file, the Git ID of that file."""
+    own = item.get("match", {}).get("fingerprint")
+    return str(own or item.get("attributes", {}).get("git.blob_sha", ""))
+
+
+def _marked(root: Path, env: dict[str, str], item: dict[str, Any]) -> bool:
+    """Whether the line of a finding says that scanners should allow it."""
+    place, sha = item.get("location", {}), item.get("attributes", {}).get("git.sha")
+    start, end = place.get("start_line"), place.get("end_line")
+    if not (sha and place.get("path") and start and end):
+        return False
+    try:
+        lines = _git(root, env, "show", f"{sha}:{place['path']}").split("\n")
+    except CheckError:  # in an archive
+        return False
+    return any(
+        re.search(r"\b(?:better|git)leaks:allow\b", x) for x in lines[start - 1 : end]
+    )
+
+
+def _write_binary(
+    root: Path, env: dict[str, str], blobs: dict[str, tuple[str, int]], folder: Path
+) -> None:
+    """Write those of these files that Git takes for binary, each below its ID."""
+    with tempfile.TemporaryFile() as names:
+        names.write("".join(f"{sha}\n" for sha in blobs).encode())
+        names.seek(0)
+        with subprocess.Popen(  # noqa: S603 - fixed command, no shell
+            ["git", "cat-file", "--batch"],  # noqa: S607
+            cwd=root,
+            env=env,
+            stdin=names,
+            stdout=subprocess.PIPE,
+        ) as process:
+            assert process.stdout is not None  # noqa: S101 - for the type checker
+            for sha, (name, size) in blobs.items():
+                process.stdout.readline()
+                data = process.stdout.read(size + 1)[:size]
+                if len(data) != size:
+                    raise CheckError("git cat-file failed")
+                if b"\0" not in data[:8000]:
+                    continue
+                if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                    data = data.decode("utf-16", errors="replace").encode()
+                target = folder / sha / name
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                except OSError:  # a name that this file system does not take
+                    (folder / sha).mkdir(exist_ok=True)
+                    (folder / sha / "file").write_bytes(data)
+
+
+def _binary_leaks(
+    tool: str,
+    root: Path,
+    wanted: list[str],
+    options: list[str],
+    token: str,
+    env: dict[str, str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Secrets in the binary files of these commits, which the other scan leaves out,
+    and the number of files that are too large for this."""
+    env = env | {"GIT_NO_LAZY_FETCH": "1"}
+    which = "".join(f"{name}\n" for name in wanted)
+    objects = ("rev-list", "--objects", "--missing=allow-any", "--stdin")
+    listed = _git(root, env, *objects, stdin=which).split("\n")
+    names = dict(line.split(" ", 1) for line in listed if " " in line)
+    form = "--batch-check=%(objecttype) %(objectname) %(objectsize)"
+    ids = "".join(f"{sha}\n" for sha in names)
+    blobs: dict[str, tuple[str, int]] = {}
+    for line in _git(root, env, "cat-file", form, stdin=ids).splitlines():
+        kind, sha, size = (*line.split(), "")[:3]
+        if kind == "blob" and Path(names[sha]).suffix.lower() not in PICTURES:
+            blobs[sha] = (names[sha], int(size))
+    small = {sha: blob for sha, blob in blobs.items() if blob[1] <= BINARY_MAX}
+    portions: list[dict[str, tuple[str, int]]] = [{}]
+    used = 0
+    for sha, blob in small.items():
+        if used + blob[1] > BINARY_PORTION and portions[-1]:
+            portions.append({})
+            used = 0
+        portions[-1][sha] = blob
+        used += blob[1]
+    findings = []
+    for portion in portions:
+        for sha, item in _scan_portion(tool, root, portion, options, token, env):
+            find = ("log", "--format=%H", "-m", f"--find-object={sha}", "--stdin")
+            commits = _git(root, env, *find, stdin=which).split()
+            item["location"] = {"path": names[sha]}
+            sent = commits[-1] if commits else ""
+            item["attributes"] = {"git.sha": sent, "git.blob_sha": sha}
+            findings.append(item)
+    return findings, len(blobs) - len(small)
+
+
+def _scan_portion(
+    tool: str,
+    root: Path,
+    blobs: dict[str, tuple[str, int]],
+    options: list[str],
+    token: str,
+    env: dict[str, str],
+) -> list[tuple[str, dict[str, Any]]]:
+    """The findings in those of these files that are binary, each with the file's ID."""
+    with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as name:
+        folder = Path(name)
+        (folder / "planted").mkdir()
+        planted = f'\0\nTOKEN = "{token}"\n'.encode()
+        (folder / "planted/settings").write_bytes(planted)
+        _write_binary(root, env, blobs, folder)
+        found = [
+            (Path(item.get("location", {}).get("path", "?")).parts[0], item)
+            for item in _leaks(tool, folder, None, options, env)
+        ]
+    if not any(sha == "planted" for sha, _ in found):
+        raise CheckError(
+            "the secret scan did not find a token in a binary file; does an exception "
+            "in .betterleaks.toml cover too much?"
+        )
+    return [(sha, item) for sha, item in found if sha in blobs]
+
+
+def _accepted(path: Path) -> set[str]:
+    """The entries of .betterleaksignore."""
+    if not path.is_file():
+        return set()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return {line.split()[0] for line in lines if line.strip() and line[0] != "#"}
+
+
 def check_secrets(
     root: Path,
     tree: Path,
@@ -535,9 +782,10 @@ def check_secrets(
 ) -> Report:
     report = Report()
     revision = f"{options.since}..{commit}" if options.since else commit
-    new = None
+    new, wanted = None, [revision]
     if options.outgoing is not None:
         known, note = _known(root, env, options.outgoing)
+        wanted = [commit, *(f"^{name}" for name in known)]
         report.lines += [note] if note else []
         revision, new = _outgoing(root, env, commit, known)
     shallow = _git(root, env, "rev-parse", "--is-shallow-repository").strip()
@@ -548,10 +796,7 @@ def check_secrets(
         )
     tool = find_tool("betterleaks", scratch, env)
     exceptions = []
-    for option, name in (
-        ("--config", ".betterleaks.toml"),
-        ("--ignore-file", ".betterleaksignore"),
-    ):
+    for option, name in EXCEPTIONS.items():
         if (tree / name).is_file():
             exceptions += [option, str(tree / name)]
             report.lines.append(f"  with the exceptions in {name}")
@@ -580,27 +825,45 @@ def check_secrets(
             if item.get("attributes", {}).get("git.sha") in {None, *new}
             and not _only_merged(root, env, item)
         ]
+    if commits:
+        found = {_fingerprint(item) for item in findings}
+        binary, large = _binary_leaks(tool, root, wanted, exceptions, token, env)
+        findings += [item for item in binary if _fingerprint(item) not in found]
+        accepted = _accepted(tree / ".betterleaksignore")
+        findings = [item for item in findings if _fingerprint(item) not in accepted]
+        if large:
+            report.lines.append(
+                f"  {large} files over {BINARY_MAX // 1_000_000} MB were searched only "
+                "if they are text"
+            )
     for item in findings:
         place = item.get("location", {})
-        where = f"{place.get('path')}:{place.get('start_line')}"
+        where = "the commit message"
+        if place.get("path"):
+            line = place.get("start_line")
+            where = f"{place['path']}:{line}" if line else str(place["path"])
         sha = str(item.get("attributes", {}).get("git.sha", ""))[:12]
         report.failures.append(
             f"secret: {item.get('rule_id')} in {where}, commit {sha}, "
-            f"fingerprint {item.get('match', {}).get('fingerprint')}"
+            f"fingerprint {_fingerprint(item)}"
+        )
+    if marked := sum(_marked(root, env, item) for item in findings):
+        report.lines.append(
+            f"  {marked} of these have a comment such as `betterleaks:allow` in their "
+            "line. That does not count here."
         )
     report.lines.insert(0, f"Secrets: {len(findings)} found in {commits} commits")
     if findings and new is not None:
         report.lines.append(
             "  Do not push these commits. Removing a secret in one more commit is not "
             "enough: it has to leave the commits that have it, or be replaced where it "
-            "was issued. If it is none, add its fingerprint to .betterleaksignore, with "
-            "the reason in a comment above it."
+            f"was issued. {IF_NONE}"
         )
     elif findings:
         report.lines.append(
             "  A secret in the history is leaked, also when a later commit removes "
-            "it: replace it where it was issued. Then add its fingerprint to "
-            ".betterleaksignore, with the reason in a comment above it."
+            "it: replace it where it was issued, then add its fingerprint to "
+            f".betterleaksignore. {IF_NONE}"
         )
     return report
 
@@ -1030,7 +1293,13 @@ def check(options: argparse.Namespace) -> int:
         tree.mkdir()
         index = env | {"GIT_INDEX_FILE": str(scratch / "index")}
         _git(root, index, "read-tree", commit)
-        _git(root, index, "checkout-index", "--all", f"--prefix={tree}/")
+        files = ["--all"]
+        if options.outgoing is not None:  # it needs only the exceptions
+            listed = _git(root, index, "ls-files", "-sz", "--", *EXCEPTIONS.values())
+            if "120000 " not in listed:  # a link needs the file that it names
+                entries = filter(None, listed.split("\0"))
+                files = ["--", *(entry.partition("\t")[2] for entry in entries)]
+        _git(root, index, "checkout-index", f"--prefix={tree}/", *files)
         folders = [scratch / "secrets", scratch / "packages"]
         for path in folders:
             path.mkdir()
@@ -1079,45 +1348,123 @@ def _default_branch(root: Path, env: dict[str, str]) -> str:
     return name if re.fullmatch(r"[\w./-]+", name) else "main"
 
 
+def _shell(script: Path) -> str:
+    """The shell that the first line names, with its options, or nothing."""
+    text = script.read_text(encoding="utf-8", errors="replace")
+    match = re.match(r"#!.*\b(\w*sh\b[\w -]*)$", text.partition("\n")[0])
+    return match[1].rstrip() if match else ""
+
+
+def _check_command(root: Path) -> tuple[str, str]:
+    """The project's command for all checks, or else what is missing for it."""
+    found = [name for name in CHECKS if (root / name).is_file()]
+    if not found:
+        return "", (
+            "there is no command for all checks. Write scripts/check, or the same with "
+            "the ending .sh, .py, .ps1, .mjs or .js"
+        )
+    if len(found) > 1:
+        names = ", ".join(found)
+        return "", f"there is more than one command for all checks: {names}. Keep one"
+    command = CHECKS[found[0]]
+    if found[0] == "scripts/check" and not os.access(root / found[0], os.X_OK):
+        return "", "scripts/check is not executable. Run `chmod +x scripts/check`"
+    if found[0] == "scripts/check.sh":
+        # With its options: without `-e`, a script goes on after a failure.
+        command = command.replace("sh", _shell(root / found[0]) or "sh", 1)
+    return command, ""
+
+
+def _for_clones(root: Path, env: dict[str, str]) -> tuple[dict[str, str], str]:
+    """What the hook needs to start in every clone: files to write, and a hint."""
+    files, hint, checks = {}, "", ("scripts/check", "scripts/check.sh")
+    scripts = [HOOK_FILE, *(name for name in checks if (root / name).is_file())]
+    # Only what the repository says counts, not the user's own file.
+    asked = ("-c", f"core.attributesFile={os.devnull}", "check-attr", "eol", "--")
+    for name in scripts:
+        # With CRLF line ends, a script does not start, and `git push` can hang.
+        if _git(root, env, *asked, name).endswith(": lf\n"):
+            continue
+        folder, _, file = name.rpartition("/")
+        rule = f"{file} text eol=lf"
+        if name == "scripts/check" and not _shell(root / name):
+            hint += (
+                f" In a clone with CRLF line ends, {name} does not start without the "
+                f"line `{rule}` in {folder}/.gitattributes."
+            )
+        else:
+            files[f"{folder}/.gitattributes"] = f"{rule}\n"
+    mode = ("config", "--type=bool", "--default=true", "core.fileMode")
+    if _git(root, env, *mode).strip() == "false":
+        started = " ".join(name for name in scripts if name != "scripts/check.sh")
+        hint += (
+            " Git does not record here that a file is executable (core.fileMode), and "
+            "other clones would leave out the hook: use `git add --chmod=+x "
+            f"{started}`."
+        )
+    return files, hint
+
+
 def setup(options: argparse.Namespace) -> int:
     """Put this check into the repository. Never overwrites a different file."""
     env = _environment(Path(tempfile.gettempdir()))
     root = _root(env)
     files = {"scripts/supply_chain.py": Path(__file__).read_text(encoding="utf-8")}
-    try:
-        remotes = _git(root, env, "remote", "-v")
-    except CheckError:
-        remotes = ""
-    if options.github or (root / ".github").is_dir() or "github.com" in remotes:
+    if options.github or (root / WORKFLOW_FILE).exists():
         branch = _default_branch(root, env)
-        files[".github/workflows/supply-chain.yml"] = WORKFLOW.replace("BRANCH", branch)
+        files[WORKFLOW_FILE] = WORKFLOW.replace("BRANCH", branch)
+    if options.hook:
+        command, missing = _check_command(root)
+        if missing:
+            print(f"nothing written: {missing}, then repeat this")
+            return 1
+        files[HOOK_FILE] = HOOK.replace("CHECK", command)
+        rules, hint = _for_clones(root, env)
+        files |= rules
     code, written = 0, False
     for name, content in files.items():
         path = root / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise CheckError(f"{name} is not a normal file")
-        same = path.is_file() and path.read_text(encoding="utf-8") == content
-        if same:
+        same = (
+            path.is_file()
+            and path.read_text(encoding="utf-8", errors="replace") == content
+        )
+        # Git leaves out a hook that is not executable.
+        if same and (name != HOOK_FILE or os.access(path, os.X_OK)):
             print(f"unchanged: {name}")
-        elif path.is_file() and not (options.update and name.endswith(".py")):
+        elif path.is_file() and not (same or (options.update and name.endswith(".py"))):
             how = "compare it with this version yourself"
+            if name == HOOK_FILE:
+                how = "to get this version, remove yours and repeat this"
             if name.endswith(".py"):
                 how = "for an older copy of this check, run `setup --update`"
+            if name.endswith(".gitattributes"):
+                how = f"add the line `{content.strip()}` to it"
             print(f"kept: {name} already exists and is different; {how}")
             code = 1
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+            if name == HOOK_FILE:
+                path.chmod(0o755)
             print(f"written: {name}")
             written = True
     if not written:
         return code
+    hook = (
+        "In the pre-push hook of this repository, only look for secrets: `python3 "
+        "scripts/supply_chain.py --commit <pushed commit> --outgoing <remote>`."
+    )
+    if options.hook:
+        hook = (
+            f"Each clone, also this one, turns the hook on with `{HOOK_ON}`; write that "
+            f"into ENVIRONMENT.md as `Once after cloning: {HOOK_ON}`.{hint}"
+        )
     print(
-        "Next: commit these files and run `python3 scripts/supply_chain.py` once. In "
-        "the pre-push hook of this repository, only look for secrets: `python3 "
-        "scripts/supply_chain.py --commit <pushed commit> --outgoing <remote>`. The "
-        "full check belongs in the CI; without one, run it when dependencies change "
-        "and before a release."
+        "Next: commit these files and run `python3 scripts/supply_chain.py` once. "
+        f"{hook} Run the full check when dependencies change, and let the command that "
+        "releases or deploys run it first and stop when it fails."
     )
     return code
 
@@ -1130,10 +1477,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
     into = sub.add_parser("setup", help="Copy this check into the current repository")
     into.add_argument(
-        "--github", action="store_true", help="Also without a GitHub remote"
+        "--github",
+        action="store_true",
+        help="Also write a workflow that runs this check on GitHub, each week too",
     )
     into.add_argument(
         "--update", action="store_true", help="Replace an older copy of this script"
+    )
+    into.add_argument(
+        "--hook",
+        action="store_true",
+        help=f"Also write {HOOK_FILE}: a look for secrets and scripts/check --full",
     )
     parser.add_argument("--commit", default="HEAD", help="What to check (HEAD)")
     part = parser.add_mutually_exclusive_group()

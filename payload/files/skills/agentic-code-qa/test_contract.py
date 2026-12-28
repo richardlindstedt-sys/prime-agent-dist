@@ -208,16 +208,19 @@ class DocsSourceTests(Base):
         self.assertIn('"Own"', out)
         self.assertIn('"url source 2"', out)
 
-    def test_problems_warn_and_a_private_name_is_not_written(self):
+    def test_problems_warn_and_a_secret_in_a_name_is_not_written(self):
         self.configure(
             self.repo,
-            {"type": "path", "location": "gone", "name": "/home/someone/notes"},
+            {"type": "path", "location": "gone", "name": "ghp_" + "a1" * 18},
+            {"type": "path", "location": "gone", "name": "/home/site/docs"},
         )
         args = ("--repo", str(self.repo), "new")
         rest = ("--title", "T", "--criterion", "x")
         code, out, err = self.cli(*args, "demo", *rest)
         self.assertEqual(code, 0)
         self.assertIn('"path source 1"', out)
+        self.assertNotIn("ghp_", out)
+        self.assertIn('"/home/site/docs"', out)
         self.assertIn("folder or file not found", err)
         self.configure(self.repo, {"type": "wiki"})
         code, out, err = self.cli(*args, "other", *rest)
@@ -244,6 +247,20 @@ class DocsSourceTests(Base):
         criteria = self.report()["criteria"]
         self.assertEqual(criteria[2]["for"], "docs")
         self.assertIn('"Own"', criteria[2]["text"])
+
+    def test_evidence_about_a_source_does_not_age_with_the_code(self):
+        self.write("app.py", "x = 1\n")
+        self.configure(self.repo, {"type": "path", "location": ".", "name": "Own"})
+        rule = {"for": "docs", "text": "errors say why", "check": "read the guide"}
+        self.plan("new", "demo", {**PLAN, "criteria": [*PLAN["criteria"], rule]})
+        self.set("demo", "c3,c4", "passed", "errors.md of 2026-12-25")
+        self.write("app.py", "x = 2\n")
+        # That the code follows a planned rule is a different thing.
+        (warning,) = self.report()["warnings"]
+        self.assertIn("c3 was stated before these files changed: app.py;", warning)
+        out = self.here("report", "demo", "--short")[1]
+        self.assertIn("- c3 stated on an earlier version, not run: errors say", out)
+        self.assertIn('- c4 stated, not run: follows documentation source "Own"', out)
 
     def test_hint_of_a_source_is_a_warning(self):
         script = self.tmp / "docs_sources.py"
@@ -349,21 +366,11 @@ class ValidationTests(unittest.TestCase):
     def test_text_rules(self):
         self.assertEqual(contract.validate_text("  ok  ", "evidence"), "ok")
         self.assertEqual(len(contract.validate_text("x" * 300, "e")), 300)
-        with mock.patch.dict(os.environ, {"HOME": "/home/someone"}):
-            for value in (
-                "",
-                "x" * 301,
-                "two\nlines",
-                "tab\there",
-                "see /home/someone/x",
-            ):
-                with (
-                    self.subTest(value=value),
-                    self.assertRaises(contract.ContractError),
-                ):
-                    contract.validate_text(value, "evidence")
+        for value in ("", "x" * 301, "two\nlines", "tab\there"):
+            with self.subTest(value=value), self.assertRaises(contract.ContractError):
+                contract.validate_text(value, "evidence")
 
-    def test_private_paths_and_secrets_are_refused(self):
+    def test_only_secrets_are_refused(self):
         secrets = (
             "ghp_" + "a1" * 18,
             "sk-" + "a1" * 12,
@@ -381,17 +388,31 @@ class ValidationTests(unittest.TestCase):
             "Authorization: Basic " + "YWRtaW46" * 2 + "eA==",
             "curl -su admin:" + "abc123" * 3,
             "curl --user=admin:" + "abc123" * 3,
+            "AccountName=shop;AccountKey=" + "abcABC123/" * 8 + "==;x",
+            "Ocp-Apim-Subscription-Key: " + "abc123" * 5,
+            "https://a.invalid/x?sp=r&sig=" + "abC1%2F" * 5,
+            "PGPASSWORD=S3cr!t#Pa" + "ss psql",
+            "MYSQL_PWD='P@ssw0rd" + "2024'",
+            '{"pass' + 'word": "S3cr$t' + 'Pass"}',
+            "Server=a;Pass" + "word=P@ssw0rd!" + "20;Encrypt=yes",
+            "AZURE_CLIENT_SECRET=a1b8Q~" + "abcDEF.gh-12",
+            "redis://:S3cret@" + "host.invalid",
         )
-        paths = (
-            "log in /home/other/x",
-            "/Users/other/a.txt",
-            r"C:\Users\other\a",
-            "cc -I/home/other/include",
-        )
-        for value in (*secrets, *paths, "wrote /root/out.txt"):
-            with self.subTest(value=value), self.assertRaises(contract.ContractError):
+        for value in secrets:
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(contract.ContractError, "contains a secret"),
+            ):
                 contract.validate_text(f"passed: {value}", "evidence")
         for value in (
+            "subscription 3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "tenant_id=3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "deployed as jane.doe@example.com",
+            "ssh deploy@10.20.30.40 answers on port 22",
+            "/home/site/wwwroot/index.html is served",
+            "log in /home/other/x",
+            r"C:\Users\other\a",
+            "wrote /root/out.txt",
             "invalid token: rejected with 401",
             "src/home/page/index.ts renders",
             "GET /home/dashboard returns 200",
@@ -403,11 +424,23 @@ class ValidationTests(unittest.TestCase):
             "SECRET_KEY=test make check",
             "tests/test_a.py::TestToken::test_refresh_2fa_login",
             "secret: tests/unit/test_scan_of_everything_2024.py passes",
+            "az login --password-file x1#y",
+            'PGPASSWORD="$PGPASSWORD1" psql "postgres://app:$PGPASSWORD@db1/shop"',
+            "git clone https://x:${TOKEN}@host.invalid/a.git",
+            'f"postgres://{user}:{password}@{host}"',
+            "PASSWORD=$(cat /run/secrets/db1) make check",
+            "PASSWORD=/run/secrets/db1#x",
+            "POSTGRES_PASSWORD=postgres docker compose up",
+            "secret: jane2@example.com can read it",
+            "curl --data password=@file1.txt",
+            "docker run -v $PWD:/app1 -p 80:80 nginx",
+            "account key: rotated on 2026-12-01",
+            "https://a.invalid/x?design=" + "abc123" * 5,
         ):
             with self.subTest(value=value):
                 self.assertEqual(contract.validate_text(value, "evidence"), value)
 
-    def test_web_routes_are_not_private_paths(self):
+    def test_a_home_folder_is_told_from_a_web_route(self):
         for value in (
             "GET /users/42/orders",
             "/users/me/orders returns 200",
@@ -416,12 +449,14 @@ class ValidationTests(unittest.TestCase):
             "/users/:id/sessions",
             "`POST /home/feed/` returns 201",
             "https://example.com/home/feed/",
+            "src/home/page/index.ts",
         ):
             with self.subTest(value=value):
-                self.assertEqual(contract.validate_text(value, "text"), value)
+                self.assertFalse(contract.names_home_folder(value))
         with mock.patch.dict(os.environ, {"HOME": "/srv/people/anna"}):
             for value in (
                 "/home/anna/x.txt",
+                "cc -I/home/anna/include",
                 "/Users/anna/app",
                 "/root/x",
                 r"C:\Users\anna",
@@ -429,11 +464,53 @@ class ValidationTests(unittest.TestCase):
                 "file:///home/anna/x.txt",
                 "GET /srv/people/anna/x",
             ):
-                with (
-                    self.subTest(value=value),
-                    self.assertRaisesRegex(contract.ContractError, "private home path"),
-                ):
-                    contract.validate_text(value, "text")
+                with self.subTest(value=value):
+                    self.assertTrue(contract.names_home_folder(value))
+
+    def test_paths_of_this_computer_are_written_so_that_they_work_elsewhere(self):
+        repo = contract.Repo(Path("/srv/people/anna/app"), True)
+        with mock.patch.dict(os.environ, {"HOME": "/srv/people/anna"}):
+            for value, expected in (
+                ("see /srv/people/anna/app/a.py", "see ./a.py"),
+                ("/srv/people/anna/app/", "./"),
+                ("in /srv/people/anna and /srv/people/anna/x", "in ~ and ~/x"),
+                ("cc -I/srv/people/anna/include", "cc -I~/include"),
+                ("file:///srv/people/anna/x", "file://~/x"),
+                ("PATH=/usr/bin:/srv/people/anna/bin", "PATH=/usr/bin:~/bin"),
+            ):
+                with self.subTest(value=value):
+                    self.assertEqual(contract.portable(repo, value), expected)
+            for value in (
+                "/srv/people/anna-2/x",
+                "/srv/people/annabel",
+                "/backup/srv/people/anna/x",
+                "GET /srv/people/anna/x returns 200",
+                "ssh u@h:/srv/people/anna/app",
+                "scp h-1.example:/srv/people/anna/app/x .",
+                "/home/site/wwwroot",
+            ):
+                with self.subTest(value=value):
+                    self.assertEqual(contract.portable(repo, value), value)
+        with mock.patch.dict(os.environ, {"HOME": "/"}):
+            repo = contract.Repo(Path("/"), False)
+            self.assertEqual(contract.portable(repo, "/a / b"), "/a / b")
+
+    def test_text_given_by_hand_changes_only_where_it_surely_is_a_path(self):
+        # A repository at /app, as in a container, has the name of a web route.
+        repo = contract.Repo(Path("/usr"), True)
+        with mock.patch.dict(os.environ, {"HOME": "/etc"}):
+            for value, expected in (
+                ("open /usr/login in the browser", None),
+                ("the page /usr shows the title", None),
+                ("`/usr/users/` returns 200", None),
+                ("the /etc element", None),
+                ("scp x u@h:/usr/bin", None),
+                ("reads /usr/bin, /usr/lib.", "reads ./bin, ./lib."),
+                ("(/etc/passwd:3)", "(~/passwd:3)"),
+            ):
+                with self.subTest(value=value):
+                    given = contract.given_text(repo, value, "evidence")
+                    self.assertEqual(given, expected or value)
 
     def test_version_2_contracts(self):
         def with_(**changes):
@@ -676,6 +753,51 @@ class NewAddSetTests(Base):
         )
         self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name])
 
+    def test_text_given_by_hand_names_no_folder_of_this_computer(self):
+        self.write("a.py", "")
+        (self.home / "x").write_text("")
+        path = self.new("demo", f"{self.repo}/a.py works", f"reads {self.home}/x")
+        self.here("add", "demo", "--criterion", f"{self.home} is untouched")
+        self.set("demo", "c1", "passed", f"{self.home}/x, /home/site/wwwroot")
+        data = self.read(path)
+        self.assertEqual(
+            [c["text"] for c in data["criteria"]],
+            ["./a.py works", "reads ~/x", "~ is untouched"],
+        )
+        self.assertEqual(data["criteria"][0]["evidence"], "~/x, /home/site/wwwroot")
+
+    def test_a_check_that_is_only_the_review_warns(self):
+        message = (
+            "warning: c1, c2: the review comes after all criteria and is no check; "
+            "name a command or what you will look at yourself\n"
+        )
+        args = ("--title", "T", "--criterion", "Code review", "--criterion")
+        code, _, err = self.here("new", "demo", *args, "Reviewer read.")
+        self.assertEqual(code, 0)
+        self.assertIn(message, err)
+        code, _, err = self.here("add", "demo", "--criterion", "works")
+        self.assertEqual((code, err), (0, ""))
+        code, _, err = self.here("add", "demo", "--criterion", "independent review")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: c4: the review comes", err)
+
+    def test_checks_that_are_not_only_the_review_do_not_warn(self):
+        for check, warns in (
+            ("the reviewer reads ENVIRONMENT.md and docs/setup.md", True),
+            ("review of the diff by another agent", True),
+            ("submit a review and see it below the product", False),
+            ("reviewers can approve a draft", False),
+            ("the review page loads", False),
+            ("python3 -m unittest test_review.py", False),
+            ("scripts/check, then code review", False),
+            ("test_review.py", False),
+            ("read the diff", False),
+        ):
+            with self.subTest(check=check):
+                item = {"id": "c1", "text": "works", "check": check}
+                found = contract._review_warnings([item])
+                self.assertEqual(bool(found), warns)
+
     def test_add_continues_after_highest_id(self):
         path = self.new("demo", "a", "b")
         data = self.read(path)
@@ -772,15 +894,81 @@ class ReportListTests(Base):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("(staged)", out)
 
-    def test_report_refuses_private_text_in_a_hand_edited_contract(self):
+    def test_report_refuses_only_secrets_in_a_hand_edited_contract(self):
         path = self.new("task", "works")
         repo = ("--repo", str(self.repo))
         self.ok(*repo, "set", "task", "c1", "passed", "--evidence", "ok")
         text = path.read_text(encoding="utf-8")
-        path.write_text(text.replace('"ok"', '"see /home/other/x"'), encoding="utf-8")
+        for home in ("/home/other", self.home):
+            path.write_text(text.replace('"ok"', f'"see {home}/x"'), encoding="utf-8")
+            self.assertIn(f"| see {home}/x |", self.ok(*repo, "report", "task"))
+        secret = "ghp_" + "a1" * 18
+        path.write_text(text.replace('"ok"', f'"with {secret}"'), encoding="utf-8")
         code, out, err = self.cli(*repo, "report", "task")
         self.assertEqual(code, 1)
-        self.assertIn("c1 evidence contains a private home path", out + err)
+        self.assertIn("c1 evidence looks like it contains a secret", err)
+        self.assertNotIn(secret, out + err)
+
+    def test_short_report_names_what_is_not_met_or_not_run(self):
+        self.new("demo", "runs", "looks good", "deploys", "is fast", "old", "later")
+        path = ".prime/agent/contracts/2026-12-25-demo.json"
+        self.here("run", "demo", "c1", "--", "true")
+        self.set("demo", "c2", "passed", "opened the page at 400 px")
+        self.set("demo", "c3", "blocked", "needs an account")
+        self.set("demo", "c4", "failed", "takes 9 s")
+        self.set("demo", "c5", "n/a", "replaced by c4")
+        code, out, err = self.here("report", "demo", "--short")
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(
+            out.splitlines(),
+            [
+                f"Demo: 2 of 6 criteria are met ({path})",
+                "- c2 stated, not run: looks good (opened the page at 400 px)",
+                "- c3 blocked: deploys (needs an account)",
+                "- c4 failed: is fast (takes 9 s)",
+                "- c5 n/a: old (replaced by c4)",
+                "- c6 open: later",
+            ],
+        )
+        self.here("run", "demo", "c2,c3,c4,c5,c6", "--", "true")
+        done = f"Demo: 6 of 6 criteria are met ({path})\n"
+        self.assertEqual(self.here("report", "demo", "--short"), (0, done, ""))
+        # Another clone has no record of what ran, but the evidence shows it.
+        shutil.rmtree(self.repo / ".git" / contract.RUNS_DIR)
+        self.assertEqual(self.here("report", "demo", "--short"), (0, done, ""))
+        self.set("demo", "c6", "passed", "looked at it")
+        self.assertIn(
+            "- c6 stated, not run: later (looked at it)",
+            self.ok("--repo", str(self.repo), "report", "demo", "--short"),
+        )
+        # That does not change when the first check runs here.
+        self.here("run", "demo", "c2", "--", "true")
+        out = self.here("report", "demo", "--short")[1]
+        self.assertEqual(out.count("\n- "), 1)
+        self.assertIn("- c6 stated, not run: later (looked at it)", out)
+        # Evidence with that form that was entered here is no run.
+        evidence = self.report()["criteria"][0]["evidence"].replace("true", "make")
+        self.set("demo", "c1", "passed", evidence)
+        out = self.here("report", "demo", "--short")[1]
+        self.assertIn("- c1 stated, not run: runs (`make`: exit 0", out)
+        # For other scripts nothing changes.
+        self.assertEqual(self.report("demo", "--short"), self.report("demo"))
+
+    def test_short_report_has_gaps_warnings_and_the_staged_copy(self):
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+        self.plan("new", "demo", {**PLAN, "criteria": PLAN["criteria"][:1]})
+        self.set("demo", "c2", "n/a", "small project")
+        self.here("run", "demo", "c1", "--", "true")
+        self.write("app.py", "x = 2\n")
+        code, out, err = self.here("report", "demo", "--short")
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[-1], "- r2 has no criterion")
+        self.assertIn("c1 was proven before these files changed: app.py", err)
+        self.assertEqual(err, self.here("report", "demo")[2])
+        git(self.repo, "add", "-A")
+        out = self.here("report", "demo", "--staged", "--short")[1]
+        self.assertIn("-demo.json, staged)\n", out)
 
     def test_report_staged_does_not_write_the_index(self):
         path = self.new("demo", "a")
@@ -1156,9 +1344,9 @@ class PlanTests(Base):
                 **PLAN,
                 "criteria": [{**first, "check": f"curl -H {secret}"}],
             },
-            "request part 1 contains a private home path": {
+            "request part 1 looks like it contains a secret": {
                 **PLAN,
-                "request": ["read /home/anna/x.txt", "b"],
+                "request": [f"log in with {secret}", "b"],
             },
             "out of scope item 1 must be a single line": {
                 **PLAN,
@@ -1173,6 +1361,36 @@ class PlanTests(Base):
                 self.assertIn(message, err)
                 self.assertNotIn(secret, err)
         self.assertFalse((self.repo / ".prime").exists())
+
+    def test_plan_text_names_no_folder_of_this_computer(self):
+        self.write("a", "")
+        (self.home / "b").write_text("")
+        place = f"{self.repo}/a and {self.home}/b"
+        plan = {
+            "title": f"T {place}",
+            "request": [place],
+            "out_of_scope": [place],
+            "decisions": [place, "serve /home/site/wwwroot"],
+            "criteria": [{"for": "r1", "text": place, "check": f"cat {place}"}],
+        }
+        code, _, err = self.plan("new", "demo", plan)
+        self.assertEqual(code, 0, err)
+        data = self.read(self.only())
+        self.assertEqual(data["title"], "T ./a and ~/b")
+        self.assertEqual(data["request"], ["./a and ~/b"])
+        self.assertEqual(data["out_of_scope"], ["./a and ~/b"])
+        self.assertEqual(data["decisions"], ["./a and ~/b", "serve /home/site/wwwroot"])
+        self.assertEqual(data["criteria"][0]["text"], "./a and ~/b")
+        self.assertEqual(data["criteria"][0]["check"], "cat ./a and ~/b")
+
+    def test_the_check_of_a_plan_is_not_only_the_review(self):
+        first, second = PLAN["criteria"]
+        plan = {**PLAN, "criteria": [first, {**second, "check": "reviewer read"}]}
+        code, _, err = self.plan("new", "demo", plan)
+        self.assertEqual(code, 0)
+        self.assertIn("warning: c2: the review comes after all criteria", err)
+        more = {"criteria": [{**first, "text": "code review page", "check": "try"}]}
+        self.assertEqual(self.plan("add", "demo", more)[2], "")
 
     def test_usage_errors(self):
         for args in (
@@ -1291,12 +1509,12 @@ class PlanTests(Base):
         path = self.only()
         good = self.read(path)
         for key in ("request", "decisions", "out_of_scope"):
-            data = {**good, key: [*good[key][:-1], "see /home/anna/x.txt"]}
+            data = {**good, key: [*good[key][:-1], "sk-" + "a1" * 12]}
             path.write_text(json.dumps(data), encoding="utf-8")
             code, out, err = self.here("report", "demo")
             with self.subTest(key=key):
                 self.assertEqual((code, out), (1, ""))
-                self.assertIn("contains a private home path", err)
+                self.assertIn("looks like it contains a secret", err)
         good["criteria"][1]["check"] = "x" * 301
         path.write_text(json.dumps(good), encoding="utf-8")
         self.assertIn("c2 check is 301 characters", self.here("report", "demo")[2])
@@ -1568,6 +1786,26 @@ class EnvironmentFileTests(Base):
         git(self.repo, "add", "ENVIRONMENT.md")
         self.assertTrue(self.report("demo", "--staged")["ok"])
 
+    def test_the_criterion_ages_only_with_files_that_say_where_it_runs(self):
+        self.write("Dockerfile", "FROM a\n")
+        commit_all(self.repo)
+        self.plan("new", "demo", PLAN)
+        self.write("ENVIRONMENT.md", "Runs in a container.\n")
+        self.set("demo", "c1,c3", "passed", "looked at it")
+        self.write("app.py", "x = 1\n")
+        (warning,) = self.report()["warnings"]
+        self.assertIn("warning: c1 was stated before these files changed: app", warning)
+        out = self.here("report", "demo", "--short")[1]
+        self.assertIn("- c3 stated, not run: ENVIRONMENT.md describes", out)
+        self.write("Dockerfile", "FROM b\n")
+        self.assertIn(
+            "warning: c3 was stated before these files changed: Dockerfile;",
+            self.report()["warnings"][1],
+        )
+        with mock.patch.object(contract, "SCAN_SCRIPT", self.tmp / "missing.py"):
+            (warning,) = self.report()["warnings"]
+        self.assertIn("cannot tell whether files changed: FileNotFound", warning)
+
     def test_removing_the_file_keeps_the_contract_open(self):
         self.start()
         self.write("Dockerfile", "FROM b\n")
@@ -1738,47 +1976,111 @@ class RunTests(Base):
         self.assertEqual(code, 0)
         self.assertTrue(out.startswith("ready\n"))
 
-    def test_evidence_hides_private_folders_and_stays_short(self):
+    def test_evidence_names_no_folder_of_this_computer_and_stays_short(self):
         self.run_check(
             "c1",
             "echo",
             f"{self.repo}/app.py",
             f"--root={self.repo}",
             f"{self.home}/x",
-            "/home/anna/y",
+            f"-I{self.home}/include",
+            "/home/site/wwwroot",
             r"C:\Users\anna\z",
             "two\nlines",
         )
         self.assertEqual(
             self.criterion(1)["evidence"],
-            r"`echo ./app.py --root=. ~/x <home>/y '<home>\z' 'two lines'`"
-            ": exit 0, 2026-12-25 10:00:00",
+            r"`echo ./app.py --root=. ~/x -I~/include /home/site/wwwroot "
+            r"'C:\Users\anna\z' 'two lines'`: exit 0, 2026-12-25 10:00:00",
         )
-        self.run_check(
-            "c1",
-            "echo",
-            "-I/home/anna/include",
-            "/home/anna",
-            "/home/anna/home/bob/x",
-            "/root/root/x",
-            "cd '/Users/anna' && ls",
-            'cat /home/"anna"/x',
-            "src/home/page/a.ts",
-            "/rootfs",
-        )
-        shown = self.criterion(1)["evidence"].partition("`: exit 0")[0]
-        self.assertNotIn("anna", shown)
-        self.assertNotIn("bob", shown)
-        self.assertTrue(
-            shown.startswith("`echo -I<home>/include <home> <home>/x <home>/x "), shown
-        )
-        self.assertTrue(shown.endswith(" src/home/page/a.ts /rootfs"), shown)
-        self.assertNotIn("anna", self.path.read_text(encoding="utf-8"))
         self.assertNotIn(str(self.tmp), self.path.read_text(encoding="utf-8"))
         self.run_check("c1", "echo", "x" * 5000)
         evidence = self.criterion(1)["evidence"]
         self.assertLessEqual(len(evidence), contract.TEXT_MAX)
         self.assertIn("...`: exit 0", evidence)
+
+    def test_the_report_has_the_whole_command_that_the_evidence_cuts(self):
+        script = f"cd {self.home}\n# {'x' * 200}\necho '```' \x1b[0m; exit 0"
+        self.run_check("c1,c3", "sh", "-c", script)
+        self.run_check("c2", "echo", "short")
+        self.assertNotIn("exit 0'", self.path.read_text(encoding="utf-8"))
+        report = self.report()
+        quoted = shlex.quote(script.replace(str(self.home), "~").replace("\x1b", " "))
+        whole = f"The whole command of c1, c3:\n\n````\nsh -c {quoted}\n````\n"
+        self.assertIn(f"\n\n{whole}\n**Done:** all 3", report["markdown"])
+        self.assertEqual(report["markdown"].count("whole command"), 1)
+        self.assertNotIn("whole command", self.here("report", "demo", "--short")[1])
+        # From a folder below the root, and also when the check failed.
+        folder = str(self.write("sub/x.py", "").parent)
+        long = ("sh", "-c", f"exit 3 # {'y' * 200}")
+        self.cli("--repo", folder, "run", "demo", "c2", "--", *long)
+        self.assertIn(
+            f"The whole command of c2 in sub:\n\n```\n{shlex.join(long)}\n```\n",
+            self.report()["markdown"],
+        )
+        # The committed file has only the short line, so another clone cannot show it.
+        shutil.rmtree(self.records().parent)
+        self.assertNotIn("whole command", self.report()["markdown"])
+
+    def test_the_whole_command_works_when_it_is_copied(self):
+        self.write("a/b/x.py", "")
+        script = f"cat {self.repo}/app.py | cut -d'\t' -f1 # {'y' * 200}"
+        folder = str(self.repo / "a/b")
+        self.cli("--repo", folder, "run", "demo", "c1", "--", "sh", "-c", script)
+        evidence = self.criterion(1)["evidence"]
+        self.assertIn("`sh -c 'cat ../../app.py | cut -d", evidence)
+        whole = shlex.quote(script.replace(str(self.repo), "../.."))
+        self.assertIn(f"\n```\nsh -c {whole}\n```\n", self.report()["markdown"])
+
+    def test_a_password_behind_the_cut_is_not_shown(self):
+        for command, shown in (
+            ("mysql -u root -pabc -e x", False),
+            ("sqlcmd -S h -P 'P@ss'", False),
+            ("sshpass -p abc ssh h", False),
+            ("az login --service-principal -u x -p abc", False),
+            ("PGPASSWORD=abc psql", False),
+            ("tool --password abc", False),
+            ('mysql -p"$PW" -P 3306 -e x', True),
+            ("PGPASSWORD=$PW psql --password-file x", True),
+            ("mkdir -p x; tar -pxf y; git log -p; docker run -p 80:80 mysql:8", True),
+            ("docker run --name mysql -p 127.0.0.1:3306:3306 x", True),
+        ):
+            with self.subTest(command=command):
+                script = f": {'x' * 200}; exit 0; {command}"
+                self.assertEqual(self.run_check("c1", "sh", "-c", script)[0], 0)
+                self.assertIn("xxx...`: exit 0", self.criterion(1)["evidence"])
+                markdown = self.report()["markdown"]
+                self.assertEqual("whole command" in markdown, shown)
+        # An earlier version accepted this one.
+        record = json.loads(self.records().read_text())
+        secret = "AccountKey=" + "abc123" * 8
+        record["c1"]["argv"][-1] += f"; : '{secret}'"
+        self.records().write_text(json.dumps(record))
+        self.assertEqual(self.report()["proofs"], {"c1": "ran"})
+        self.assertNotIn(secret, self.report()["markdown"])
+
+    def test_a_long_path_does_not_hide_the_check(self):
+        path = f"{self.home}/bin:/mnt/c/Program Files/x{':/a/b' * 60}:/usr/bin:/bin"
+        self.run_check("c1", "env", f"PATH={path}", "true", "check")
+        start = "~/bin:/mnt/c/Program Files/x:"
+        self.assertRegex(
+            self.criterion(1)["evidence"],
+            rf"^`env 'PATH={start}[/ab:]*\.\.\.' true check`: exit 0",
+        )
+        self.assertIn(
+            f"env 'PATH={path}' true".replace(str(self.home), "~"),
+            self.report()["markdown"],
+        )
+        path = path.replace(" ", "")
+        script = f"export PATH=/usr/bin:/bin:{path}; true check"
+        self.run_check("c1", "sh", "-c", script)
+        self.assertRegex(
+            self.criterion(1)["evidence"],
+            r"^`sh -c 'export PATH=/usr/bin:/bin:\S+\.\.\.; true check'`: exit 0",
+        )
+        self.run_check("c1", "env", "PATH=/usr/bin:/bin", "true")
+        self.assertIn("`env PATH=/usr/bin:/bin true`", self.criterion(1)["evidence"])
+        self.assertNotIn("whole command", self.report()["markdown"])
 
     def test_refused_commands_do_not_run(self):
         before = self.path.read_bytes()
@@ -2009,6 +2311,81 @@ class RunTests(Base):
                 report = self.report()
                 self.assertEqual((report["proofs"], report["warnings"]), ({}, []))
 
+    def again(self, path: str, exit_code: int = 0) -> str:
+        """Repeat outdated checks with this PATH; returns what is said before them."""
+        seen = []
+
+        def execute(argv, folder):
+            seen.append(sys.stderr.getvalue())
+            return exit_code, ""
+
+        self.write("app.py", f"x = {time.monotonic_ns()}\n")
+        with mock.patch.object(contract, "execute", execute):
+            with mock.patch.dict(os.environ, PATH=path):
+                _, out, err = self.here("run", "demo", "--again", "--json")
+        stored = [w for w in json.loads(out)["warnings"] if "PATH" in w]
+        self.assertEqual("".join(stored), seen[0].strip())
+        self.assertEqual(err, seen[0])
+        return seen[0]
+
+    def test_again_warns_before_it_runs_with_another_path(self):
+        path = os.environ["PATH"]
+        (self.tmp / "bin").mkdir()
+        other = f"{self.tmp}/bin:{path}"
+        self.run_check("c1,c3", "true")
+        self.run_check("c2", "true", "too")
+        self.assertEqual(self.again(path), "")
+        expected = (
+            "warning: c1, c3, c2: PATH has changed since the check was given or last "
+            "passed, so other programs can answer; does it depend on that? Then put "
+            "the right one into the command: `contract.py run demo IDS -- env "
+            "PATH=... COMMAND`\n"
+        )
+        # Only a check that passes makes this PATH the right one.
+        self.assertEqual(self.again(other, 1), expected)
+        self.assertEqual(self.again(other), expected)
+        self.assertEqual(self.again(other), "")
+        with mock.patch.dict(os.environ, PATH=path):
+            self.run_check("c1,c2,c3", "true")
+        self.assertEqual(self.again(path), "")
+        # Without --json it is not repeated at the end.
+        self.write("app.py", "x = 2\n")
+        with mock.patch.dict(os.environ, PATH=other):
+            _, _, err = self.here("run", "demo", "--again")
+        self.assertEqual(err, expected.replace("c1, c3, c2", "c1, c2, c3"))
+        self.assertEqual(self.again(path).count("PATH has changed"), 1)
+        # Only commands that run are named.
+        with mock.patch.dict(os.environ, PATH=path):
+            self.assertEqual(self.here("run", "demo", "--again")[2], "")
+
+    def test_a_path_that_finds_the_same_programs_does_not_warn(self):
+        path = os.environ["PATH"]
+        self.run_check("c1", "true")
+        first = path.partition(":")[0]
+        self.assertEqual(self.again(f"{self.tmp}/missing:{path}:{first}"), "")
+        # A command that sets it does not depend on the one of the session.
+        for command in (
+            ("env", f"PATH={path}"),
+            ("/usr/bin/env", "-i", f"PATH={path}"),
+            ("sh", "-c", f"export PATH={path}; true"),
+            ("timeout", "9", "/bin/bash", "-ec", f"PATH={path} true"),
+        ):
+            self.run_check("c1", *command, "true")
+            self.assertEqual(self.again(f"{path}:{self.tmp}"), "")
+        # Another program that is given such a word does, and so does another variable.
+        for command in (("echo", "PATH=x"), ("sh", "-c", "PYTHONPATH=x true")):
+            with mock.patch.dict(os.environ, PATH=path):
+                self.run_check("c1", *command)
+            self.assertIn("c1: PATH has changed", self.again(f"{path}:{self.tmp}"))
+
+    def test_records_of_an_older_version_count_without_the_path(self):
+        self.run_check("c1", "true")
+        data = json.loads(self.records().read_text())
+        self.assertRegex(data["c1"].pop("path_hash"), r"^[0-9a-f]{16}$")
+        self.records().write_text(json.dumps(data))
+        self.assertEqual(self.report()["proofs"], {"c1": "ran"})
+        self.assertEqual(self.again(f"{os.environ['PATH']}:{self.tmp}"), "")
+
     def test_linked_worktree_has_its_own_records(self):
         commit_all(self.repo)
         linked = self.tmp / "linked"
@@ -2023,14 +2400,17 @@ class RunTests(Base):
         remote = self.tmp / "remote.git"
         git(self.tmp, "init", "-q", "--bare", str(remote))
         git(self.repo, "remote", "add", "origin", str(remote))
-        self.run_check("c1,c2,c3", "true")
+        self.run_check("c1,c2", "true")
+        self.set("demo", "c3", "passed", "looked at it")
         commit_all(self.repo)
         git(self.repo, "push", "-q", "-u", "origin", "main")
-        self.assertTrue(self.records().exists())
+        stated = self.repo / ".git" / contract.STATED_DIR / self.path.name
+        self.assertTrue(self.records().exists() and stated.exists())
         self.assertEqual(self.here("prune", "--dry-run")[0], 0)
-        self.assertTrue(self.records().exists())
+        self.assertTrue(self.records().exists() and stated.exists())
         self.here("prune")
         self.assertFalse(self.path.exists() or self.records().exists())
+        self.assertFalse(stated.exists())
 
 
 class ProofTests(Base):
@@ -2091,6 +2471,22 @@ class ProofTests(Base):
         self.write("app.py", "x = 3\n")
         self.write("app.py", "x = 2\n")
         self.assertEqual(self.warnings(), [])
+
+    def test_the_plan_file_is_no_changed_file(self):
+        plan = self.write("plan.json", json.dumps(PLAN))
+        self.assertEqual(self.here("new", "planned", "--from", str(plan))[0], 0)
+        self.here("run", "planned", "c1", "--", "true")
+        self.set("planned", "c2,c3", "passed", "looked at it")
+        git(self.repo, "add", contract.CONTRACTS_DIR)
+        self.assertEqual(self.report("planned", "--staged")["warnings"], [])
+        for change in (lambda: plan.write_text("{}"), plan.unlink):
+            change()
+            self.assertEqual(self.report("planned")["warnings"], [])
+            self.assertEqual(self.report("planned", "--staged")["warnings"], [])
+            out = self.here("run", "planned", "--again")[1]
+            self.assertEqual(out, "Nothing to repeat.\n")
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py;", self.report("planned")["warnings"][0])
 
     def test_documentation_repeats_only_the_checks_that_read_it(self):
         self.write("README.md", "a\n")
@@ -2416,6 +2812,142 @@ class ProofTests(Base):
             (self.repo / f"more/link{number}").symlink_to(f"{number}.py")
         self.prove("c2", "c3")
         self.assertEqual(calls(), few)
+
+
+class StatedTests(Base):
+    """Evidence that `set` takes, when files change afterwards."""
+
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        self.write("lib.py", "y = 1\n")
+        commit_all(self.repo, "init")
+        self.path = self.new("demo", "works", "tested", "third")
+
+    def warnings(self, *extra: str) -> list[str]:
+        return self.report("demo", *extra)["warnings"]
+
+    def test_changed_code_warns_without_changing_the_result(self):
+        self.set("demo", "c1,c2", "passed", "looked at it")
+        self.set("demo", "c3", "n/a", "no user interface")
+        before = self.report()
+        self.assertEqual((before["ok"], before["warnings"]), (True, []))
+        # The rule is that of `run`: documentation and contracts do not count.
+        self.write("README.md", "new\n")
+        self.new("other", "x")
+        self.assertEqual(self.warnings(), [])
+        self.write("app.py", "x = 2\n")
+        self.write("lib.py", "y = 2\n")
+        report = self.report()
+        self.assertEqual(
+            report.pop("warnings"),
+            [
+                "warning: c1, c2 were stated before these files changed: app.py, "
+                "lib.py; does it still hold? Then repeat `set`, or say in the final "
+                "answer that it was seen on an earlier version"
+            ],
+        )
+        before.pop("warnings")
+        self.assertEqual(report, before)
+        code, out, err = self.here("report", "demo", "--short")
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "- c1 stated on an earlier version, not run: works (looked at it)\n", out
+        )
+        self.assertIn("c1, c2 were stated before", err)
+        # next_step.py finds what `--again` repeats by these words.
+        self.assertNotIn("proven before", err)
+        self.write("app.py", "x = 1\n")
+        self.write("lib.py", "y = 1\n")
+        self.assertEqual(self.warnings(), [])
+
+    def test_new_evidence_replaces_it(self):
+        def outdated() -> None:
+            self.set("demo", "c1", "passed", "looked at it")
+            self.write("app.py", f"x = {time.monotonic_ns()}\n")
+            self.assertIn("c1 was stated before", "".join(self.warnings()))
+
+        outdated()
+        self.set("demo", "c1", "passed", "looked at it")
+        self.assertEqual(self.warnings(), [])
+        outdated()
+        self.assertEqual(self.here("run", "demo", "c1", "--", "true")[0], 0)
+        self.assertEqual(self.warnings(), [])
+        outdated()
+        self.set("demo", "c1", "failed", "looked at it")
+        self.assertEqual(self.warnings(), [])
+        outdated()
+        text = self.path.read_text().replace("looked at it", "edited by hand")
+        self.path.write_text(text)
+        self.assertEqual(self.warnings(), [])
+
+    def test_it_is_no_run(self):
+        self.set("demo", "c1", "passed", "looked at it")
+        self.write("app.py", "x = 2\n")
+        self.assertEqual(self.report()["proofs"], {})
+        repo = contract.find_repo(self.repo)
+        self.assertEqual(contract.load_runs(repo, self.path.name), {})
+        self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
+        # What a check writes is no change of the code either.
+        self.set("demo", "c1", "passed", "looked at it")
+        self.here("run", "demo", "c2", "--", "sh", "-c", "date > results.xml")
+        report = self.report()
+        self.assertEqual(report["proofs"], {"c1": "stated", "c2": "ran"})
+        self.assertEqual(report["warnings"], [])
+        # The evidence of a run, entered again by hand, is still that of the run.
+        self.set("demo", "c2", "passed", report["criteria"][1]["evidence"])
+        self.write("app.py", "x = 3\n")
+        proven, stated = self.warnings()
+        self.assertIn("c2 was proven before these files changed: app.py;", proven)
+        self.assertIn("c1 was stated before these files changed: app.py;", stated)
+
+    def test_staged_looks_only_at_the_staged_files(self):
+        self.write("app.py", "x = 2\n")
+        self.set("demo", "c1", "passed", "looked at it")
+        git(self.repo, "add", "-A")
+        self.write("lib.py", "y = 2\n")
+        self.assertEqual(self.warnings("--staged"), [])
+        self.assertIn("files changed: lib.py;", self.warnings()[0])
+        git(self.repo, "add", "lib.py")
+        (warning,) = self.warnings("--staged")
+        self.assertIn("c1 was stated before these files changed: lib.py;", warning)
+        out = self.here("report", "demo", "--staged", "--short")[1]
+        self.assertIn("- c1 stated on an earlier version, not run: works", out)
+
+    def test_set_works_when_the_files_cannot_be_read(self):
+        self.write("app.py", "x = 2\n")
+        index = self.repo / ".git" / "index"
+        content = index.read_bytes()
+        index.write_bytes(b"damaged")
+        code, _, err = self.here("set", "demo", "c1", "passed", "--evidence", "ok")
+        self.assertEqual(code, 0)
+        self.assertIn("later changes to the tested files will not be noticed", err)
+        index.write_bytes(content)
+        self.assertEqual(self.read(self.path)["criteria"][0]["status"], "passed")
+        self.assertEqual(self.warnings(), [])
+        (self.repo / ".git" / contract.STATED_DIR).write_text("in the way")
+        code, _, err = self.here("set", "demo", "c1", "passed", "--evidence", "ok")
+        self.assertEqual(code, 0)
+        self.assertIn("will not be noticed", err)
+
+    def test_without_a_commit_or_without_git(self):
+        self.repo = init_repo(self.tmp / "fresh")
+        self.write("a.py", "")
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        self.assertEqual(self.warnings(), [])
+        self.write("a.py", "1")
+        self.assertIn(
+            "c1 was stated before these files changed: a.py;", *self.warnings()
+        )
+        self.repo = self.tmp / "plain"
+        self.repo.mkdir()
+        self.new("demo", "works")
+        code, _, err = self.here("set", "demo", "c1", "passed", "--evidence", "ok")
+        self.assertEqual((code, err), (0, ""))
+        self.write("a.py", "")
+        self.assertEqual(self.warnings(), [])
 
 
 class LockTests(Base):

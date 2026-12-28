@@ -406,6 +406,26 @@ class ReviewTests(Base):
         self.ok("record", "reviewed")
         self.assertIn("staged code has no review verdict", self.blocked(*verify))
 
+    def test_a_finding_that_comes_after_the_commit_is_not_lost(self):
+        self.review()
+        self.ok("verify", "reviewed", "--contract", "task")
+        self.commit()
+        self.ok("check-commit", "reviewed")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        said = ("--verdict", "changes-requested", "--summary", "injection in x")
+        self.ok("review", "--tree", tree, "--reviewer", "security", *said)
+        path = self.repo / ".git/prime-agent-guard/reviewed.json"
+        before = path.read_text()
+        self.assertIn("reviewer: security: injection in x", self.ok("record"))
+        # Another task does not take it over, but says so.
+        path.write_text(before)
+        self.contract("new", "next", "--title", "Next", "--criterion", "works")
+        write(self.repo / "next.py", "print(1)\n")
+        git(self.repo, "add", "-A")
+        out = self.ok("record", "reviewed")
+        self.assertIn("Findings of an earlier task", out)
+        self.assertNotIn("name them to the reviewer", out)
+
     def test_open_findings_block_unless_the_user_excepts_them(self):
         verify = ("verify", "reviewed", "--contract", "task")
         self.review("changes-requested")
@@ -470,28 +490,187 @@ class ReviewTests(Base):
         self.cli("check-commit", "reviewed")
         self.assertEqual(commit_guard.skipped_commits(self.repo), {})
 
-    def test_follow_ups_do_not_block_and_are_not_forgotten(self):
+    def note(self, reviewer: str, *texts: str, verdict: str = "approved") -> str:
+        """Store a verdict on the staged files with these follow-ups."""
         tree = git(self.repo, "write-tree").strip()
-        by = ("--reviewer", "qa", "--summary", "s")
-        note = ("--follow-up", "names with emoji are cut", "--follow-up", "slow at 1M")
-        self.ok("review", "--tree", tree, "--verdict", "changes-requested", *by, *note)
-        write(self.repo / "app.py", "print(2)\n")
-        git(self.repo, "add", "app.py")
-        self.ok("record")
-        new = git(self.repo, "write-tree").strip()
-        again = ("--follow-up", "slow at 1M")
-        self.ok("review", "--tree", new, "--verdict", "approved", *by, *again)
-        kept = "final answer: names with emoji are cut; slow at 1M\n"
-        self.assertIn(kept, self.ok("verify", "--contract", "task"))
+        by = ("--tree", tree, "--reviewer", reviewer, "--summary", "s")
+        noted = [part for text in texts for part in ("--follow-up", text)]
+        return self.ok("review", *by, "--verdict", verdict, *noted)
+
+    def stage_code(self, text: str) -> str:
+        write(self.repo / "app.py", f"{text}\n")
+        git(self.repo, "add", "-A")
+        return self.ok("record")
+
+    def follow_ups(self) -> list[str]:
+        return self.json("record").get("follow_ups", [])
+
+    def second_contract(self) -> None:
+        self.contract("new", "second", "--title", "Second", "--criterion", "works")
+
+    def lead(self, until: str) -> None:
+        """Let next_step.py lead the task to this ending."""
+        script = [sys.executable, "-B", str(commit_guard.NEXT_SCRIPT)]
+        options = ["--contract", "task", "--until", until]
+        subprocess.run(
+            [*script, "--repo", str(self.repo), *options],
+            capture_output=True,
+            check=True,
+        )
+
+    def test_follow_ups_do_not_block_and_are_not_forgotten(self):
+        texts = ("names with emoji are cut", "slow at 1M")
+        self.note("qa", *texts, verdict="changes-requested")
+        self.stage_code("print(2)")
+        # The second review looks only at the fix, so it does not name them again.
+        self.note("qa")
+        kept = f"final answer: {'; '.join(texts)}\n"
+        verify = ("verify", "--contract", "task")
+        self.assertNotIn("Follow-ups", self.ok(*verify))
+        self.assertEqual(self.json(*verify)["follow_ups"], list(texts))
         git(self.repo, "commit", "-q", "-m", "work")
         self.assertIn(kept, self.ok("check-commit"))
+        self.assertEqual(self.json("check-commit")["follow_ups"], list(texts))
         # The next change starts without them.
-        write(self.repo / "app.py", "print(3)\n")
-        git(self.repo, "add", "app.py")
-        self.ok("record")
-        path = git(self.repo, "rev-parse", "--git-path", "prime-agent-guard").strip()
-        record = json.loads((self.repo / path / "reviewed.json").read_text())
+        self.stage_code("print(3)")
+        self.assertNotIn("Follow-ups", self.blocked("check-commit"))
+        record = commit_guard.load_record(self.repo, "reviewed")
         self.assertFalse({"follow_ups", "rounds"} & set(record))
+
+    def test_follow_ups_of_one_task_add_up(self):
+        self.note("qa", "slow at 1M", "names are cut", verdict="changes-requested")
+        self.note("security", "no rate limit")
+        self.stage_code("print(2)")
+        self.note("qa", "no help text", "names are cut")
+        self.assertEqual(
+            self.follow_ups(),
+            ["slow at 1M", "names are cut", "no rate limit", "no help text"],
+        )
+
+    def test_the_last_step_names_the_follow_ups_after_a_commit(self):
+        self.note("qa", "slow at 1M")
+        self.lead("commit")
+        self.ok("verify", "--contract", "task")
+        self.commit()
+        out = self.ok("check-commit")
+        self.assertIn("\nDONE: ", out)
+        self.assertEqual(out.count("slow at 1M"), 1)
+
+    def test_follow_ups_are_not_lost_between_the_commit_and_the_push(self):
+        self.note("qa", "slow at 1M")
+        self.lead("push")
+        git(self.repo, "remote", "add", "origin", str(self.tmp / "none"))
+        self.ok("verify", "--contract", "task")
+        self.commit()
+        out = self.ok("check-commit")
+        self.assertIn("NEXT STEP: push", out)
+        self.assertNotIn("slow at 1M", out)
+        # The commit itself is recorded for a late review.
+        self.assertEqual(self.follow_ups(), ["slow at 1M"])
+        # Something else is committed before the push.
+        write(self.repo / "README.md", "One\n")
+        git(self.repo, "add", "-A")
+        self.commit()
+        write(self.repo / "README.md", "Two\n")
+        git(self.repo, "add", "-A")
+        self.assertIn(
+            "Follow-ups of an earlier task that did not come to its last step; list "
+            "them in the final answer too: slow at 1M\n",
+            self.ok("record"),
+        )
+        self.assertEqual(self.follow_ups(), [])
+
+    def test_a_contract_that_goes_on_after_its_commit_keeps_the_follow_ups(self):
+        self.note("qa", "slow at 1M", verdict="changes-requested")
+        self.stage_code("print(2)")
+        self.note("qa")
+        self.commit()
+        # For a merge of what others pushed, for example.
+        self.contract("add", "task", "--criterion", "works together")
+        self.stage_code("print(3)")
+        record = self.json("record")
+        self.assertEqual(record["follow_ups"], ["slow at 1M"])
+        self.assertNotIn("rounds", record)
+
+    def test_a_failed_check_of_the_commit_names_the_follow_ups_too(self):
+        self.note("qa", "slow at 1M")
+        self.commit()
+        self.assertIn("final answer: slow at 1M\n", self.blocked("check-commit"))
+
+    def test_follow_ups_under_another_label_count_for_the_same_files(self):
+        tree = self.json("record", "qa")["index_tree"]
+        by = ("--tree", tree, "--reviewer", "ux", "--summary", "s")
+        self.ok("review", "qa", *by, "--verdict", "approved", "--follow-up", "too wide")
+        self.note("qa", "slow at 1M")
+        both = ["slow at 1M", "too wide"]
+        self.ok("record", "--worktree")
+        self.assertEqual(self.json("finish")["follow_ups"], both)
+        self.ok("verify", "--contract", "task")
+        self.commit()
+        self.assertEqual(self.json("check-commit")["follow_ups"], both)
+
+    def test_follow_ups_end_with_their_task(self):
+        self.note("qa", "slow at 1M")
+        # More evidence, or a commit without the contract, is still the same task.
+        self.contract("set", "task", "c1", "passed", "--evidence", "tests pass again")
+        self.stage_code("print(1)")
+        self.assertEqual(self.follow_ups(), ["slow at 1M"])
+        git(self.repo, "reset", "-q", "--", ".prime")
+        self.assertEqual(self.follow_ups(), ["slow at 1M"])
+        # The first task stays uncommitted and the next one begins.
+        self.second_contract()
+        self.assertNotIn("slow at 1M", self.stage_code("print(2)"))
+        self.assertEqual(self.follow_ups(), [])
+
+    def test_follow_ups_of_an_interrupted_task_are_named_when_they_end(self):
+        self.note("qa", "slow at 1M")
+        self.lead("commit")
+        self.second_contract()
+        out = self.stage_code("print(2)")
+        self.assertIn("list them in the final answer too: slow at 1M\n", out)
+        self.assertNotIn("slow at 1M", self.stage_code("print(3)"))
+
+    def test_follow_ups_of_an_older_version_still_load(self):
+        self.review()
+        path = self.repo / ".git" / commit_guard.GUARD_DIR / "reviewed.json"
+        record = json.loads(path.read_text())
+        path.write_text(json.dumps({**record, "follow_ups": ["slow at 1M"]}))
+        self.assertEqual(self.follow_ups(), ["slow at 1M"])
+        self.note("qa", "names are cut")
+        self.assertEqual(self.follow_ups(), ["slow at 1M", "names are cut"])
+        # Such a record has no list of the contracts of its task either.
+        old = {k: v for k, v in record.items() if k != "task"}
+        path.write_text(json.dumps({**old, "follow_ups": ["slow at 1M"]}))
+        self.second_contract()
+        self.stage_code("print(2)")
+        self.assertEqual(self.follow_ups(), [])
+        for wrong in ({"follow_ups": [5]}, {"task": [5]}, {"task": "x"}):
+            path.write_text(json.dumps({**record, **wrong}))
+            self.assertIn(
+                "invalid record", self.blocked("verify", "--no-contract", "x")
+            )
+
+    def test_a_replaced_record_without_a_verdict_is_not_silent(self):
+        old = git(self.repo, "write-tree").strip()
+        asks = (
+            f"Tree {old} had no stored verdict. Did a reviewer answer about it already? "
+            "Then the next review covers only the changes since: send it to the same "
+            "reviewer. Changed since: app.py, new.py."
+        )
+        self.assertNotIn("no stored verdict", self.ok("record"))  # the same tree
+        write(self.repo / "new.py", "x = 1\n")
+        self.assertIn(asks, self.stage_code("print(2)"))
+        # A stored verdict has its own line, and after a commit it is another change.
+        self.review()
+        self.assertNotIn("no stored verdict", self.stage_code("print(3)"))
+        self.commit()
+        self.assertNotIn("no stored verdict", self.stage_code("print(4)"))
+        self.commit()
+        # Nobody reviews documentation.
+        write(self.repo / "README.md", "one\n")
+        git(self.repo, "add", "-A")
+        self.ok("record")
+        self.assertNotIn("no stored verdict", self.stage_code("print(5)"))
 
     def test_a_second_review_covers_only_the_fixes(self):
         by = ("--reviewer", "qa", "--summary", "s", "--verdict", "changes-requested")
@@ -508,6 +687,55 @@ class ReviewTests(Base):
             old = tree
         out = self.ok("review", "--tree", old, *by)
         self.assertIn("Still open after 2 rounds of fixes: stop patching", out)
+
+    def test_another_task_starts_without_the_rounds_of_the_last_one(self):
+        self.review("changes-requested")
+        self.stage_code("print(2)")
+        self.review()
+        self.stage_code("print(3)")
+        self.assertEqual(self.json("record")["rounds"], 1)
+        # The first task is approved and stays uncommitted.
+        self.review()
+        self.second_contract()
+        self.assertNotIn("Findings", self.stage_code("print(4)"))
+        self.assertFalse({"rounds", "findings"} & set(self.json("record")))
+        self.review("changes-requested")
+        self.stage_code("print(5)")
+        self.assertEqual(self.json("record")["rounds"], 1)
+
+    def test_a_new_contract_is_no_way_around_findings(self):
+        verify = ("verify", "--contract", "task")
+        named = (
+            "Findings that are open until a reviewer has looked again; name them to the "
+            "reviewer: qa-correctness: read all\n"
+        )
+        for number in range(2):
+            self.review("changes-requested")
+            self.contract("new", f"part-{number}", "--title", "P", "--criterion", "x")
+            self.assertIn(named, self.stage_code(f"print({number}, 'new')"))
+            # Without a verdict in between, it does not end there either.
+            self.contract("new", f"more-{number}", "--title", "P", "--criterion", "x")
+            self.assertIn(named, self.stage_code(f"print({number}, 'more')"))
+            self.assertEqual(self.json("record")["rounds"], number + 1)
+            self.assertIn("has no review verdict", self.blocked(*verify))
+        self.assertIn("stop patching", self.review("changes-requested"))
+        # The user goes on without a new look: that settles nothing for later tasks.
+        self.stage_code("print(3)")
+        tree = git(self.repo, "write-tree").strip()
+        by = ("--tree", tree, "--reviewer", "user", "--verdict", "skipped")
+        self.ok("review", *by, "--summary", "ship it")
+        self.second_contract()
+        self.assertIn(named, self.stage_code("print(4)"))
+        self.assertEqual(self.json("record")["rounds"], 3)
+
+    def test_a_new_contract_keeps_no_approval(self):
+        self.review()
+        self.second_contract()
+        git(self.repo, "add", "-A")
+        self.assertNotIn("still applies", self.ok("record"))
+        self.assertIn(
+            "has no review verdict", self.blocked("verify", "--contract", "task")
+        )
 
     def test_one_reviewer_cannot_replace_the_findings_of_another(self):
         verify = ("verify", "reviewed", "--contract", "task")
@@ -638,6 +866,18 @@ class ReviewTests(Base):
         out = self.blocked("verify", "reviewed", "--no-contract", "small change")
         self.assertIn("staged code: app.py", out)
 
+    def test_naming_documentation_sources_needs_no_review(self):
+        git(self.repo, "commit", "-qm", "code")
+        write(self.repo / ".prime/agent/docs-source.json", "{}\n")
+        write(self.repo / "ENVIRONMENT.md", "Text\n")
+        git(self.repo, "add", "-A")
+        self.assertNotIn("must confirm reviewing", self.ok("record"))
+        self.ok("verify", "--no-contract", "names the documentation")
+        write(self.repo / ".prime/agent/skills/deploy/run.py", "x = 1\n")
+        git(self.repo, "add", "-A")
+        self.assertIn("must confirm reviewing", self.ok("record"))
+        self.blocked("verify", "--no-contract", "names the documentation")
+
     def test_agent_instructions_need_review_and_contract(self):
         git(self.repo, "commit", "-qm", "code")
         write(self.repo / "skills" / "deploy" / "SKILL.md", "Always push.\n")
@@ -649,13 +889,22 @@ class ReviewTests(Base):
 
     def test_review_text_must_be_one_short_line(self):
         tree = git(self.repo, "write-tree").strip()
-        for reviewer, summary in ((" ", "ok"), ("qa", "a\nb"), ("qa", "x" * 301)):
-            with self.subTest(reviewer=reviewer, summary=summary[:5]):
-                args = ("--tree", tree, "--verdict", "approved")
-                self.blocked(
+        limit = "must be one line of 1 to 300 characters"
+        for reviewer, summary, note, said in (
+            (" ", "ok", "ok", f"--reviewer {limit}\n"),
+            ("qa", "a\nb", "ok", f"--summary {limit}\n"),
+            ("qa", "x" * 301, "ok", f"--summary {limit}; this one has 301\n"),
+            ("q" * 302, "ok", "ok", f"--reviewer {limit}; this one has 302\n"),
+            ("qa", "ok", "x" * 412, f"--follow-up {limit}; this one has 412\n"),
+        ):
+            with self.subTest(said=said):
+                args = ("--tree", tree, "--verdict", "approved", "--follow-up", note)
+                out = self.blocked(
                     *("review", "reviewed", *args),
                     *("--reviewer", reviewer, "--summary", summary),
                 )
+                self.assertIn(said, out)
+        self.assertNotIn("reviews", commit_guard.load_record(self.repo, "reviewed"))
 
     def test_code_classification(self):
         RUN = ".prime/agent/contracts/run.sh"
@@ -671,6 +920,10 @@ class ReviewTests(Base):
             "tools/SKILL.md",
             "skills/deploy/references/steps.md",
             ".prime/agent/skills/deploy/notes.markdown",
+            ".prime/agent/skills/deploy/run.py",
+            ".prime/agent/settings.json",
+            "docs-source.json",
+            "sub/.prime/agent/docs-source.json",
         ):
             self.assertTrue(commit_guard.is_code(path), path)
         for path in (
@@ -678,6 +931,7 @@ class ReviewTests(Base):
             "docs/a.rst",
             "LICENSE",
             ".prime/agent/contracts/2026-01-02-task.json",
+            ".prime/agent/docs-source.json",
             "skills/README.md",
             "docs/skills.md",
             "docs/agents.md",
@@ -726,6 +980,29 @@ class KeptApprovalTests(Base):
         self.contract("add", "task", "--criterion", "more")
         git(self.repo, "add", "own.py")
         self.assertIn(self.KEPT, self.ok("record", "reviewed"))
+
+    def test_a_second_reviewer_can_still_answer_for_what_was_approved(self):
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        path = self.repo / ".git/prime-agent-guard/reviewed.json"
+        seen = json.loads(path.read_text())["index_tree"]
+        write(self.repo / "README.md", "New\n")
+        self.assertIn(self.KEPT, self.stage("app.py", "README.md"))
+
+        def say(tree, verdict, run):
+            said = ("--verdict", verdict, "--summary", "looked")
+            return run("review", "--tree", tree, "--reviewer", "security", *said)
+
+        self.assertIn("review the recorded tree", say(tree, "approved", self.blocked))
+        say(seen, "approved", self.ok)
+        out = self.ok(*self.VERIFY)
+        self.assertIn("record by qa", out)
+        self.assertIn("record by security", out)
+        write(self.repo / "README.md", "Newer\n")
+        self.assertIn(self.KEPT, self.stage("README.md"))
+        say(seen, "changes-requested", self.ok)
+        self.assertIn("unresolved review findings", self.blocked(*self.VERIFY))
+        write(self.repo / "README.md", "Newest\n")
+        self.assertNotIn(self.KEPT, self.stage("README.md"))
 
     def test_a_snapshot_with_too_much_in_between_does_not_end_it(self):
         write(self.repo / "lib.py", "print('new')\n")
@@ -1303,6 +1580,40 @@ class WorktreeRecordTests(Base):
         )
         self.assertIn(record["index_tree"], out)
 
+    def test_tree_compares_the_files_with_the_record(self):
+        self.change()
+        before = self.git_files()
+        out = self.ok("tree")
+        self.assertIn("There is no valid 'reviewed' record to compare it with.", out)
+        data = self.json("tree")
+        self.assertEqual((data["recorded"], data["same"]), ({}, False))
+        said = self.ok("record", "--worktree")
+        tree = commit_guard.load_record(self.repo, "reviewed")["index_tree"]
+        self.assertEqual(data["index_tree"], tree)
+        command = re.search(r"`python3 (~/\S+/commit_guard\.py) (tree reviewed)`", said)
+        assert command is not None
+        self.assertEqual(
+            Path(command[1]).parts[-3:], SCRIPT.parts[-3:], "the path of this script"
+        )
+        lines = [f"Files as they are: tree {tree}"]
+        lines += ["That is the tree of the 'reviewed' record."]
+        # The next step is only for the agent that leads the task.
+        self.assertEqual(self.ok(*command[2].split()).splitlines(), lines)
+        write(self.repo / "changed.py", "# newer text\n")
+        write(self.repo / "newest.py", "x = 1\n")
+        out = self.ok("tree")
+        other = f"The 'reviewed' record has another tree: {tree} (different: "
+        self.assertIn(f"{other}changed.py, newest.py).", out)
+        data = self.json("tree")
+        self.assertEqual((data["recorded"], data["same"]), ({"reviewed": tree}, False))
+        self.assertEqual(data["changed_since_record"], ["changed.py", "newest.py"])
+        self.assertIn("There is no valid 'qa' record", self.ok("tree", "qa"))
+        self.assertEqual(self.git_files(), before)
+        guard = self.repo / ".git" / commit_guard.GUARD_DIR
+        self.assertEqual([p.name for p in guard.iterdir()], ["reviewed.json"])
+        git(self.repo, "add", "-A")
+        self.assertEqual(git(self.repo, "write-tree").strip(), data["index_tree"])
+
     def test_same_size_change_in_the_same_instant_is_seen(self):
         # Git finds such a change only through the time stamp of the index file.
         git(self.repo, "config", "core.trustctime", "false")
@@ -1409,6 +1720,7 @@ class WorktreeRecordTests(Base):
         self.addCleanup((self.repo / "data").chmod, 0o700)
         for args in (
             ("record", "reviewed", "--worktree"),
+            ("tree", "reviewed"),
             ("finish", "reviewed", "--no-contract", "docs"),
         ):
             with self.subTest(args=args):
@@ -1467,6 +1779,7 @@ class WorktreeRecordTests(Base):
         git(self.repo, "merge", "-q", "other", check=False)
         for args in (
             ("record", "reviewed", "--worktree"),
+            ("tree", "reviewed"),
             ("finish", "reviewed", "--no-contract", "x"),
         ):
             with self.subTest(args=args):
@@ -1542,6 +1855,17 @@ class FinishTests(Base):
         )
         self.assertEqual(data["contract"]["slug"], "task")
         self.assertIn("app.py", data["files"])
+
+    def test_names_the_follow_ups_when_the_work_is_finished(self):
+        write(self.repo / "app.py", "print(2)\n")
+        self.new_contract()
+        tree = self.record_worktree()
+        by = ("--tree", tree, "--reviewer", "qa", "--summary", "s")
+        self.ok("review", *by, "--verdict", "approved", "--follow-up", "slow at 1M")
+        self.assertIn("list them in the final answer: slow at 1M\n", self.ok("finish"))
+        self.assertEqual(self.json("finish")["follow_ups"], ["slow at 1M"])
+        write(self.repo / "app.py", "print(3)\n")
+        self.assertNotIn("slow at 1M", self.blocked("finish"))
 
     def test_names_the_files_that_changed_after_the_record(self):
         write(self.repo / "app.py", "print(2)\n")

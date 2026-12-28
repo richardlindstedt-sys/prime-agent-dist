@@ -153,10 +153,14 @@ class Script:
         """The day of the check that these files passed, "" when they changed since."""
         try:
             stamp = json.loads((self.folder / STAMP).read_text(encoding="utf-8"))
+            # One for all projects may contain less. An older stamp does not say it.
+            for_all = self.scope == "all projects"
+            if for_all and stamp.get("for", self.scope) != self.scope:
+                return ""
             return stamp["on"] if stamp["files"] == self.fingerprint() else ""
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return ""
 
     def state(self) -> str:
@@ -251,11 +255,13 @@ def show(script: Script) -> str:
 
 
 def _text_problems(script: Script) -> list[str]:
-    """What must not be in a file that every project reads."""
+    """Secrets and, in a script for all projects, home folders. In a project's own
+    repository only secrets are forbidden."""
     contract = runpy.run_path(
         str(Path(__file__).resolve().parents[1] / "agentic-code-qa" / "contract.py")
     )
     problems = []
+    for_all = script.scope == "all projects"
     for path in script.files():
         try:
             lines = path.read_text(encoding="utf-8").split("\n")
@@ -265,7 +271,9 @@ def _text_problems(script: Script) -> list[str]:
             place = f"{path.relative_to(script.folder)}:{number}"
             if contract["SECRET_RE"].search(line):
                 problems.append(f"{place} looks like a secret; take it out")
-            elif contract["_is_private"](CONTAINER_HOME_RE.sub("", line)):
+            elif for_all and contract["names_home_folder"](
+                CONTAINER_HOME_RE.sub("", line)
+            ):
                 problems.append(
                     f"{place} names a home folder; make it a parameter, and use a "
                     "temporary folder in a test"
@@ -350,7 +358,8 @@ def check(script: Script) -> str:
     if problems:
         listed = "\n".join(f"- {problem}" for problem in problems)
         raise LibraryError(f"{script.name} is not ready:\n{listed}")
-    stamp = {"files": before, "tests": count, "on": f"{datetime.now():%Y-%m-%d}"}
+    day = f"{datetime.now():%Y-%m-%d}"
+    stamp = {"files": before, "tests": count, "on": day, "for": script.scope}
     (script.folder / STAMP).write_text(json.dumps(stamp) + "\n", encoding="utf-8")
     ran = f"{count} test{'s' * (count != 1)} passed" if count else "no code to test"
     if script.scope == "this project":

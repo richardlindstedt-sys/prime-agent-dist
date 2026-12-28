@@ -3,9 +3,10 @@
 
 Stdlib only. Reports Git state, hooks, stacks (manifests and lockfiles), CI,
 tests, scripts, agent context, documentation sources, docs, what the project needs
-and this computer lacks (tools, MCP servers, its Git hook), and which of the usual
-checks (linter, type checker, tests, security scans) the project does not have. It
-never writes and never runs project code; of installed tools it runs a few language
+and this computer lacks (tools, MCP servers, its Git hook), which of the usual
+checks (linter, type checker, tests, security scans) the project does not have, and
+what does not have the form of this setup (--takeover prints only that). It never
+writes and never runs project code; of installed tools it runs a few language
 runtimes, only to ask their version. It only reads paths inside the scanned
 repository, its Git directory, the documentation source configuration (which may be
 in the home folder or the main checkout; --no-docs-sources skips it) and, when the
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -114,10 +116,12 @@ ENVIRONMENT_FILE = "ENVIRONMENT.md"
 ARRIVAL_FILE = (
     "prime-agent-next/arrival.json"  # next_step.py writes it, in the Git directory
 )
-LONG_NEED = 400
+SHORT_ABOUT = 100  # what a server is for; its command and needs matter more
+LONG_NEED = 2000  # the user must see the whole command that they agree to
 USER_SETTINGS = Path(".prime/agent/settings.json")  # in the home folder
 SERVER_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 VARIABLE_RE = re.compile(r"(?<=`)[A-Z][A-Z0-9_]+(?=`)|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b")
+OPTIONAL_RE = re.compile(r"(`?)\b[A-Z][A-Z0-9_]+\1 *\(if set\)", re.I)
 ONCE_RE = re.compile(
     r"^[^\w\n]*once after cloning\b[\s*_:,]*(?:```\w*\s*)?(\S.*)", re.M | re.I
 )
@@ -133,13 +137,47 @@ HOOK_FILES = {
 }
 # Rules, commands and settings for other coding agents. Prime Agent reads CLAUDE.md
 # where no AGENTS.md is, and none of the others.
-OTHER_AGENTS_RE = re.compile(
-    r"(?:.*/)?(?:CLAUDE|CLAUDE\.local|GEMINI|AGENT|QWEN)\.md"
-    r"|(?:.*/)?\.(?:cursorrules|windsurfrules|clinerules|roorules|goosehints)"
-    r"|(?:.*/)?\.(?:claude|cursor|windsurf|clinerules|roo|gemini|codex|junie|kiro|amazonq)/.+"
-    r"|\.github/(?:copilot-instructions\.md|(?:instructions|prompts|chatmodes)/.+)"
-    r"|\.mcp\.json|\.vscode/mcp\.json|\.aider\.conf\.ya?ml|opencode\.jsonc?"
+AGENT_RULES = (
+    r"(?:(?:CLAUDE|CLAUDE\.local|GEMINI|AGENT|AGENTS\.override|QWEN|CRUSH|WARP)\.md"
+    r"|\.(?:(?:cursor|windsurf|cline|roo)?rules|goosehints))"
 )
+# The group is the file, or the outermost folder that is only for such an agent.
+OTHER_AGENTS_RE = re.compile(
+    rf"((?:.*?/)?(?:{AGENT_RULES}|\.mcp\.json|\.?opencode\.jsonc?|\.roomodes"
+    r"|\.(?:claude|cursor|windsurf|roo|gemini|codex|junie|kiro|amazonq|qwen)"
+    r"|\.(?:omp|pi|opencode|agents?|continue|trae|augment|kilocode|factory|crush)"
+    r"|\.(?:cursor|cursorindexing|claude|gemini|codeium|cline|roo|kilocode|augment)ignore)"
+    r"|\.github/(?:copilot-instructions\.md|instructions|prompts|chatmodes|agents|skills"
+    r"|hooks/.+\.json)"
+    r"|\.vscode/mcp\.json|mcp\.json|\.?lsp\.(?:json|ya?ml)|\.aider[^/]*)(?:/.*)?"
+)
+# Those with rules, which a line about AGENTS.md can replace; the rest are settings,
+# commands and skills.
+RULES_RE = re.compile(
+    rf"(?:.*/)?(?:{AGENT_RULES}|(?:copilot-instructions|guidelines)\.md"
+    r"|(?:\.clinerules|rules|steering|instructions)/.+\.mdc?)"
+)
+CI_AGENTS_RE = re.compile(
+    r"\b(?:claude-code|codex-action|openai/codex|gemini-cli|qwen-code|opencode|aider"
+    r"|cursor-agent|copilot-setup-steps)\b"
+)
+# The form that ENGINEERING.md and the delivery-pipeline skill give to a project.
+AGENTS_FILE = "AGENTS.md"
+TASKS_FILE = "TASKS.md"
+NEEDED_HEADINGS = ("Target", "Tools", "Commands")  # of level 2 in ENVIRONMENT.md
+HEADINGS = (*NEEDED_HEADINGS, "Services", "Configuration", "MCP servers")
+HEADINGS += ("Differences and limits", "Lessons")
+# Below these stand commands that everybody runs.
+COMMAND_HEADINGS = ("tools", "commands", "mcp servers", "once after cloning")
+TASK_SECTIONS = {(2, "now"), (2, "blocked"), (2, "later")}  # below "# Tasks"
+TASK_START = "- [ ] **"
+TASK_MAX = 600
+OTHER_LIST_RE = re.compile(r"(?:todo|backlog|tasks)\.md|todo(?:\.txt)?", re.I)
+# The names for which `supply_chain.py setup --hook` knows a command.
+CHECK_COMMAND_RE = re.compile(r"scripts/check(?:\.(?:sh|py|ps1|mjs|js))?")
+HOOK_MANAGER_RE = re.compile(r"\.pre-commit-config\.ya?ml|\.?lefthook\.ya?ml")
+SECURITY_SETUP = "python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup"
+TAKEOVER = "~/.prime/agent/prompts/takeover.md"
 # What this setup keeps in a project for everybody who works on it.
 SHARED = (".prime/agent/docs-source.json", ".prime/agent/skills", ENVIRONMENT_FILE)
 # Files that say what the software runs on. When one changes, ENVIRONMENT.md may
@@ -160,6 +198,7 @@ DEPLOY_RE = re.compile(r"(?:\.github/workflows|scripts?)/[^/]*deploy[^/]*", re.I
 DEPLOY_DIRS = {"deploy", "deployment", "deployments", "infra", "terraform"}
 DEPLOY_DIRS |= {"k8s", "kubernetes", "helm", "charts", "manifests"}
 SAMPLE_DIRS = {"fixtures", "testdata", "example", "examples", "sample", "samples"}
+TEMPLATE_DIRS = {"template", "templates"}
 # Other people's files, and translations, which can be called global.json.
 FOREIGN_DIRS = {"vendor", "node_modules", "third_party", "i18n", "locales", "locale"}
 INVOKE_RE = re.compile(
@@ -210,6 +249,7 @@ PIN_FILES |= {".java-version": "java", ".go-version": "go"}
 PROJECT_BINS = ("node_modules/.bin", ".venv/bin", "venv/bin", "vendor/bin", "bin")
 TOOL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
 NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
+PLAIN_VERSION_RE = re.compile(r"[<>=~^ ]*v?\d+(?:\.(?:\d+|x|\*))*\+?")
 # For each language: its files, and what shows that the project has a linter for it.
 LINTERS = {
     "JavaScript/TypeScript": (
@@ -233,6 +273,28 @@ LINTERS = {
     ".NET": ("cs fs vb", r"csproj|fsproj|vbproj"),
     "Dart": ("dart", r"(?:dart|flutter) analyze|analysis_options|flutter_lints"),
     "Elixir": ("ex exs", r"credo"),
+    "PowerShell": ("ps1 psm1", r"(?:ps|invoke-)scriptanalyzer(?:settings)?"),
+    # Not the comments for it in a script, such as the hook of this setup.
+    "Shell": ("sh bash", r"shellcheck(?:rc)?(?!\s+\w[\w-]*=)"),
+}
+# Source files too, but no linter for them is known here.
+OTHER_LANGUAGES = {
+    "Bicep": "bicep",
+    "Haskell": "hs",
+    "Lua": "lua",
+    "Perl": "pl pm",
+    "R": "r R",
+    "Scala": "scala",
+    "Terraform": "tf",
+    "Zig": "zig",
+}
+LANGUAGE_OF = {
+    f".{suffix}": language
+    for language, suffixes in (
+        *((language, suffixes) for language, (suffixes, _) in LINTERS.items()),
+        *OTHER_LANGUAGES.items(),
+    )
+    for suffix in suffixes.split()
 }
 ANY_LINTER = r"super-linter|mega-?linter|trunk-io|qlty|codacy|codeclimate|deepsource"
 ANY_LINTER += r"|sonar(?:qube|cloud|-project|source)?"
@@ -243,6 +305,10 @@ TYPE_CHECKERS = {
 }
 RUST_TEST_RE = re.compile(r"#\[(?:\w+::)*test\b")
 HOOK_OFF = "the project's Git hook is off"
+SET_AUTHOR = (
+    'set your name and address for commits: `git config --global user.name "..."` and '
+    "`git config --global user.email ...`"
+)
 TEST_FILE_RE = re.compile(
     r"tests?\.\w+|test_.+|.+_test\.\w+|.+[.-](?:test|spec|cy)\.\w+|.+_spec\.\w+|.+Tests?\.\w+|.+\.bats"
 )
@@ -259,7 +325,7 @@ CHECK_FILE_RE = re.compile(
     r"\.pre-commit-config\.ya?ml|\.?lefthook(?:-local)?\..+|\.lintstagedrc.*"
     r"|tox\.ini|noxfile\.py|tasks\.py|setup\.cfg|Taskfile.*\.ya?ml|\.?mise\.toml"
     r"|Rakefile|Dangerfile|mix\.exs|pubspec\.yaml|libs\.versions\.toml|.+\.gradle.*"
-    r"|.+\.sh|.*requirements.*|Pipfile|CMakeLists\.txt|deno\.jsonc?|Earthfile"
+    r"|.+\.(?:sh|psm?1)|.*requirements.*|Pipfile|CMakeLists\.txt|deno\.jsonc?|Earthfile"
 )
 CHECK_DIRS = {".github", ".gitlab", ".husky", ".circleci", "ci", "script", "scripts"}
 CHECK_DIRS |= {"bin", "tools", "hack", "buildSrc", "requirements"}
@@ -452,10 +518,12 @@ def list_files(root: Path, is_git: bool) -> tuple[list[PurePosixPath], list[str]
             hidden = [i for i, part in enumerate(parts[:-1]) if part in SKIP_DIRS]
             if hidden:
                 skipped.add("/".join(parts[: hidden[0] + 1]) + "/")
-            elif name.endswith("/") or (root / name).is_dir():
-                # A submodule or another repository inside this one.
+                continue
+            # A submodule, another repository inside this one or a link to a folder.
+            folder = name.endswith("/") or (root / name).is_dir()
+            if folder:
                 skipped.add(name.rstrip("/") + "/")
-            else:
+            if not folder or (root / name).is_symlink():  # a link is a file of Git
                 found.add(name)
     else:
         for directory, children, names in os.walk(root, followlinks=False):
@@ -662,6 +730,11 @@ def docs_sources(base: Path) -> dict[str, Any]:
     }
 
 
+def _environment_text(root: Path) -> str:
+    """Text of ENVIRONMENT.md, which can be a link to a file in docs/."""
+    return _read_linked(root, ENVIRONMENT_FILE)
+
+
 def is_environment_file(path: str) -> bool:
     """Tell whether a file, given relative to the root, describes the environment."""
     name = PurePosixPath(path)
@@ -708,15 +781,10 @@ def _plain(text: str) -> str:
     return " ".join(shown.split())
 
 
-def _table(root: Path, title: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
-    """The rows of the table below a heading in ENVIRONMENT.md; None without one."""
-    text = _read(root / ENVIRONMENT_FILE) or ""
-    head = rf"^#+ +{title}\b.*\n((?:(?!#+ ).*\n?)*)"
-    section = re.search(head, text, re.M | re.I)
-    if section is None:
-        return None
-    rows = []
-    for line in section.group(1).splitlines():
+def _rows(section: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
+    """The rows of a table; None when there is no table or none of it can be read."""
+    rows, empty, strange = [], False, False
+    for line in section.splitlines():
         if not line.lstrip().startswith("|"):
             continue
         # `\|` is a pipe inside a cell, as in `curl ... \| sh`.
@@ -724,10 +792,21 @@ def _table(root: Path, title: str, name_re: re.Pattern[str]) -> list[list[str]] 
         cells = [_plain(cell).replace("\\|", "|") for cell in cells]
         link = re.fullmatch(r"\[(.+)\]\(.*\)", cells[0].strip("*"))
         name = (link[1] if link else cells[0]).strip("`*")
-        no_row = name.lower() in ("tool", "command", "server", "name", "none")
-        if name_re.fullmatch(name) and not no_row and name.strip("-"):
+        if name.lower() in ("tool", "command", "server", "name", "none"):
+            empty = True
+        elif name_re.fullmatch(name) and name.strip("-"):
             rows.append([name, *cells[1:], "", "", ""])
-    return rows
+        elif name.strip("-: "):
+            strange = True
+    return rows if rows or (empty and not strange) else None
+
+
+def _table(root: Path, title: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
+    """The rows of the table below a heading in ENVIRONMENT.md; None without one."""
+    text = _environment_text(root)
+    head = rf"^#+ +{title}\b.*\n((?:(?!#+ ).*\n?)*)"
+    tables = (_rows(m[1], name_re) for m in re.finditer(head, text, re.M | re.I))
+    return next((rows for rows in tables if rows is not None), None)
 
 
 def listed_tools(root: Path) -> list[dict[str, str]] | None:
@@ -736,6 +815,12 @@ def listed_tools(root: Path) -> list[dict[str, str]] | None:
     if rows is None:
         return None
     return [{"tool": r[0], "version": r[1], "install": r[2]} for r in rows]
+
+
+def _unset(needs: str) -> list[str]:
+    """The variables that a server needs everywhere and that are not set here."""
+    names = VARIABLE_RE.findall(OPTIONAL_RE.sub("", needs))
+    return [name for name in names if not os.environ.get(name)]
 
 
 def mcp_servers(root: Path) -> list[dict[str, Any]]:
@@ -759,7 +844,7 @@ def mcp_servers(root: Path) -> list[dict[str, Any]]:
             "start": start,
             "needs": needs,
             "here": name in have,
-            "unset": [n for n in VARIABLE_RE.findall(needs) if not os.environ.get(n)],
+            "unset": _unset(needs),
         }
         for name, about, start, needs, *_ in rows
     ]
@@ -767,8 +852,11 @@ def mcp_servers(root: Path) -> list[dict[str, Any]]:
 
 def hook_off(root: Path, files: list[PurePosixPath], found: dict[str, Any]) -> str:
     """A hook in the repository that this clone does not run, with how to turn it on."""
-    if found.get("core_hooks_path"):  # somebody decided in this clone
-        return ""
+    if _git_out(root, "config", "--local", "--get", "core.hooksPath"):
+        return ""  # somebody decided in this clone
+    # A folder in the settings for all repositories says nothing about this project.
+    general = found.get("core_hooks_path")
+    instead = f" (in this clone instead of the hooks in {general})" if general else ""
     names = {name.as_posix() for name in files if (root / name).is_file()}
     copied = {hook["name"] for hook in found["enabled"]}
     # Without it in the manifest, nothing turns such a hook on.
@@ -780,11 +868,28 @@ def hook_off(root: Path, files: list[PurePosixPath], found: dict[str, Any]) -> s
             continue
         if folder in HOOK_FOLDERS and name.name in HOOK_NAMES and len(name.parts) == 2:
             if folder not in enabled and name.name not in copied:
-                return f"{name}: {HOOK_FOLDERS[folder]}"
+                return f"{name}: {HOOK_FOLDERS[folder]}{instead}"
     for file, (word, command) in HOOK_FILES.items():
         if file in names and word not in enabled:
-            return f"{file}: {command}"
+            return f"{file}: {command}{instead}"
     return ""
+
+
+def _agent_path(name: str) -> str:
+    """The file, or the outermost folder, of another agent in this path, or ""."""
+    match = OTHER_AGENTS_RE.fullmatch(name)
+    return match[1] if match else ""
+
+
+def _is_product(own: PurePosixPath) -> bool:
+    """Data of the tests, a template or another project, not for work on this one."""
+    folders = own.parts[:-1]
+    return (
+        _is_sample(own)
+        or not TEMPLATE_DIRS.isdisjoint(folders)
+        # Rules directly in a folder with tests are about writing tests.
+        or not TEST_DIRS.isdisjoint(folders[:-1])
+    )
 
 
 def other_agents(root: Path, files: list[PurePosixPath]) -> list[str]:
@@ -792,20 +897,51 @@ def other_agents(root: Path, files: list[PurePosixPath]) -> list[str]:
     return [
         name.as_posix()
         for name in files
-        if OTHER_AGENTS_RE.fullmatch(name.as_posix())
-        and not _is_sample(name)
-        and (root / name).is_file()  # Git also lists what was just deleted
+        if (own := _agent_path(name.as_posix()))
+        and not _is_product(PurePosixPath(own))
+        # Git also lists what was just deleted.
+        and ((root / name).is_file() or (root / name).is_symlink())
     ]
 
 
+def _steers(name: str) -> bool:
+    """Whether a file shows that another agent works here: its rules or its folder.
+
+    A product can have its own mcp.json or a document that is called CLAUDE.md.
+    """
+    own = _agent_path(name)
+    if not own or name.startswith("docs/"):
+        return False
+    return own != name or RULES_RE.fullmatch(name) is not None
+
+
+def _languages(files: list[PurePosixPath]) -> Counter[str]:
+    """How many source files each language has."""
+    # This setup puts supply_chain.py and scripts/check into projects of any language.
+    return Counter(
+        LANGUAGE_OF[name.suffix]
+        for name in files
+        if name.suffix in LANGUAGE_OF
+        and ".config." not in name.name
+        and name.name != "supply_chain.py"
+        and not CHECK_COMMAND_RE.fullmatch(name.as_posix())
+    )
+
+
+def _main_languages(files: list[PurePosixPath], known: Iterable[str]) -> list[str]:
+    """Those of the known languages that have a real share of the source files."""
+    sources = _languages([name for name in files if not _is_sample(name)])
+    least = max(1, sources.total() * MAIN_SHARE)
+    return [name for name in known if sources[name] >= least]
+
+
 def has_code(result: dict[str, Any], files: list[PurePosixPath]) -> bool:
-    code = {f".{s}" for suffixes, _ in LINTERS.values() for s in suffixes.split()}
-    return bool(result["manifests"]) or any(name.suffix in code for name in files)
+    return bool(result["manifests"] or _languages(files))
 
 
 def once_after_cloning(root: Path) -> str:
     """The command that ENVIRONMENT.md names for a new clone, or ""."""
-    match = ONCE_RE.search(_read(root / ENVIRONMENT_FILE) or "")
+    match = ONCE_RE.search(_environment_text(root))
     return _plain(match[1]) if match else ""
 
 
@@ -846,13 +982,25 @@ def left_behind(root: Path, with_docs_sources: bool = True) -> list[str]:
         and "path" in source
         and not _is_inside(Path(source["path"]), root)
     ]
+    return lines + _home_in_commands(_environment_text(root))
+
+
+def _home_in_commands(text: str) -> list[str]:
+    """Where a command for everybody has the home folder of this computer.
+
+    Elsewhere such a path is a fact, for example about where the software runs.
+    """
     home = re.compile(rf"{re.escape(str(Path.home()))}(?![\w.-])")
-    text = (_read(root / ENVIRONMENT_FILE) or "").splitlines()
-    lines += [
-        f"{ENVIRONMENT_FILE}:{number} names the home folder of this computer"
-        for number, line in enumerate(text, 1)
-        if home.search(line)
-    ]
+    found = _headings(_without_code(text))
+    titles = {number: title for number, level, title in found if level <= 2}
+    lines, commands = [], False
+    for number, line in enumerate(text.split("\n"), 1):
+        if number in titles:
+            commands = titles[number].lower().startswith(COMMAND_HEADINGS)
+        if home.search(line) and (commands or ONCE_RE.search(line)):
+            lines.append(
+                f"{ENVIRONMENT_FILE}:{number} names the home folder of this computer"
+            )
     return lines
 
 
@@ -989,20 +1137,46 @@ def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _decisions(root: Path, words: str) -> list[str]:
+    """What stands after these words where a line of ENVIRONMENT.md starts with them.
+
+    It can go on below, up to an empty line, a heading, the next list item or the next
+    decision. What is in parentheses is a reason and left out.
+    """
+    text = _environment_text(root)
+    stop = r"[ \t]*$|[-*+#|]|[^\w\n]*(?:not wanted|kept as it is)\b"
+    more = rf"(?:\n(?!{stop}).+)*"
+    found = re.findall(rf"^[^\w\n]*{words}\b(.*{more})", text, re.M | re.I)
+    # A name in backticks can have parentheses of its own, such as `app/(shop)/x`.
+    reason = re.compile(r"(`[^`\n]*`)|\([^()]*\)")
+    for number, part in enumerate(found):
+        while (shorter := reason.sub(lambda m: m[1] or "", part)) != part:
+            part = shorter
+        found[number] = part
+    return found
+
+
 def is_declined(root: Path, name: str) -> bool:
     """Whether a "Not wanted:" line of ENVIRONMENT.md has this check.
 
     "linter" without a language stands for the linters of all languages.
     """
-    text = _read(root / ENVIRONMENT_FILE) or ""
-    # The line can go on below, up to an empty line, a heading or the next list item.
-    more = r"(?:\n(?![ \t]*$|[-*+#|]).+)*"
-    lines = re.findall(rf"^[^\w\n]*not wanted\b(.*{more})", text, re.M | re.I)
-    # What is in parentheses is a reason.
-    declined = " ".join(re.sub(r"\([^)]*\)", "", "\n".join(lines)).split())
+    declined = " ".join("\n".join(_decisions(root, "not wanted")).split())
     kind = re.escape(name.partition(" for ")[0])
     pattern = rf"(?<!\w)(?:{re.escape(name)}(?!\w)|{kind}(?!\w| for ))"
     return re.search(pattern, declined, re.I) is not None
+
+
+def kept_as_it_is(root: Path) -> list[str]:
+    """The names behind "Kept as it is:" in ENVIRONMENT.md: files, folders and checks
+    that the user did not want in the form of this setup."""
+    text = "\n".join(_decisions(root, "kept as it is"))
+    # A name in backticks can have a comma or brackets.
+    quoted = re.compile(r"`([^`\n]+)`")
+    parts = re.split(r"[,\n]", quoted.sub(",", text))
+    names = [part.strip(" \t:*[]`").rstrip(" .;*]`") for part in parts]
+    names = [name.strip().rstrip("/") for name in (*quoted.findall(text), *names)]
+    return [name.removeprefix("./").casefold() for name in names if name]
 
 
 def _is_sample(name: PurePosixPath) -> bool:
@@ -1022,34 +1196,23 @@ def missing_checks(
     as the secret scanning of a hosting provider, cannot be seen here.
 
     The second value says whether there is no secret scan and nobody declined one. It
-    also counts for a project of only scripts, settings or documents, which is not
-    asked to have one: a secret can be in any file that is pushed.
+    also counts for a project of only settings or documents, which is not asked to have
+    one: a secret can be in any file that is pushed.
     """
     own = [name for name in files if not _is_sample(name)]
     names = {name.as_posix() for name in own}
     basenames = {name.name for name in own}
-    # The delivery-pipeline skill puts supply_chain.py into projects of any language.
-    sources = Counter(
-        name.suffix
-        for name in own
-        if ".config." not in name.name and name.name != "supply_chain.py"
-    )
-    counts = {
-        language: sum(sources[f".{suffix}"] for suffix in suffixes.split())
-        for language, (suffixes, _) in LINTERS.items()
-    }
-    total = sum(counts.values())
+    main = _main_languages(own, LINTERS)
     manifests = [item for item in found if item["path"] in names]
     packages = any(item["kind"] in PACKAGE_KINDS for item in manifests)
     wanted = {
         f"linter for {language}": f"{LINTERS[language][1]}|{ANY_LINTER}"
-        for language, count in counts.items()
-        if count and count >= total * MAIN_SHARE
+        for language in main
     }
     for language, pattern in TYPE_CHECKERS.items():
-        if f"linter for {language}" in wanted:
+        if language in main:
             wanted[f"type checker for {language}"] = pattern
-    if total and not test_dirs(own) and not any(map(TEST_FILE_RE.fullmatch, basenames)):
+    if main and not test_dirs(own) and not any(map(TEST_FILE_RE.fullmatch, basenames)):
         # Rust has its unit tests in the source files.
         rust = [name for name in own if name.suffix == ".rs"][:MAX_CHECK_FILES]
         if not any(RUST_TEST_RE.search(_read(root / name) or "") for name in rust):
@@ -1076,7 +1239,7 @@ def missing_checks(
             break
         text = _read(root / place) or ""
     no_secret_scan = "secret scan" in missing
-    if not total and not packages:
+    if not main and not packages:
         missing.pop("secret scan", None)
     return list(missing), no_secret_scan
 
@@ -1116,9 +1279,326 @@ def pdf_documents(root: Path, files: list[PurePosixPath]) -> list[str]:
     ]
 
 
+def _some(names: list[str], limit: int = MAX_ITEMS) -> str:
+    more = f" and {len(names) - limit} more" if len(names) > limit else ""
+    return _plain(", ".join(names[:limit])) + more
+
+
+def _read_linked(root: Path, name: str) -> str:
+    """Text of a file, also behind a symbolic link that stays in the repository."""
+    path = (root / name).resolve()
+    return (_read(path) or "") if _is_inside(path, root) else ""
+
+
+def _without_code(text: str) -> list[str]:
+    """The lines, with those of code blocks emptied, so that their numbers stay."""
+    lines, fence = [], ""
+    for line in text.split("\n"):
+        opens = re.match(
+            r"[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}(?=[^`]*$)|~{3,})", line
+        )
+        if fence:
+            end = line.strip(" \t>")
+            if end.startswith(fence) and not end.strip(fence[0]):
+                fence = ""
+            line = ""
+        elif opens:
+            fence, line = opens[1], ""
+        lines.append(line)
+    return lines
+
+
+def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    """Line number, level and text of each heading."""
+    found = (
+        re.match(r" {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", line)
+        for line in lines
+    )
+    return [
+        (number, len(match[1]), _plain(match[2]).strip("*:` "))
+        for number, match in enumerate(found, 1)
+        if match
+    ]
+
+
+def _environment_headings(root: Path) -> list[tuple[int, str]]:
+    """Level and text of the headings in ENVIRONMENT.md."""
+    found = _headings(_without_code(_environment_text(root)))
+    return [(level, title) for _, level, title in found]
+
+
+def _environment_gap(root: Path) -> str:
+    if not (root / ENVIRONMENT_FILE).is_file():
+        return (
+            "there is none; write it as ENGINEERING.md describes (Project environment "
+            "file)"
+        )
+    sections = [title for level, title in _environment_headings(root) if level == 2]
+    have = {title.casefold() for title in sections}
+    lacking = [title for title in NEEDED_HEADINGS if title.casefold() not in have]
+    ours = {title.casefold() for title in HEADINGS}
+    others = [f"## {title}" for title in sections if title.casefold() not in ours]
+    reasons = []
+    if lacking:
+        reasons.append(f"no heading {', '.join(f'## {title}' for title in lacking)}")
+    if "Tools" not in lacking and listed_tools(root) is None:
+        reasons.append(
+            "no table that can be read below ## Tools (| Tool | Version | Install |)"
+        )
+    if others:
+        reasons.append(
+            f"headings that are not ours: {_some(others)}; move them below ours as ### "
+            "or to another file"
+        )
+    return "; ".join(reasons)
+
+
+def _agents_gap(root: Path, others: bool) -> str:
+    """Without rules of its own a project needs no such file."""
+    if not (root / AGENTS_FILE).is_file():
+        if not others:
+            return ""
+        return (
+            "there is none in the root, but files for other agents; write one with the "
+            "rules only for this project, which starts with a line that sends agents "
+            f"to {ENVIRONMENT_FILE}"
+        )
+    if ENVIRONMENT_FILE not in _read_linked(root, AGENTS_FILE):
+        return (
+            f"does not name {ENVIRONMENT_FILE}; start it with a line that sends agents "
+            "there"
+        )
+    return ""
+
+
+def ignored_of_agents(root: Path) -> list[str]:
+    """What other agents left here and Git ignores, so that Git cannot restore it."""
+    output = _git_out(
+        root, "ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"
+    )
+    kept = kept_as_it_is(root)
+    found: list[str] = []
+    folder = "/"  # the last one that was found; its files come directly after it
+    for name in sorted((output or "").split("\0")):
+        if name == ".vscode/" and (root / name / "mcp.json").is_file():
+            name += "mcp.json"
+        if name.startswith(folder) or not _agent_path(name) or _covers(kept, name):
+            continue
+        if SKIP_DIRS.isdisjoint(PurePosixPath(name).parts):
+            found.append(name)
+            folder = name if name.endswith("/") else folder
+    return found
+
+
+def worktrees_of_agents(root: Path) -> list[str]:
+    """The linked worktrees in folders of other agents: they can hold unfinished work."""
+    output = _git_out(root, "worktree", "list", "--porcelain") or ""
+    kept = kept_as_it_is(root)
+    lines = []
+    for entry in output.split("\n\n"):
+        about = dict(line.partition(" ")[::2] for line in entry.splitlines())
+        path = Path(about.get("worktree", ""))
+        if not path.is_relative_to(root) or not path.is_dir():
+            continue
+        name = path.relative_to(root).as_posix()
+        if (own := _agent_path(name)) and not _covers(kept, name):
+            branch = about.get("branch", "").removeprefix("refs/heads/")
+            on = f"branch {branch}" if branch else "no branch"
+            lines.append(f"{own}/ holds the worktree {name} ({on}): leave it")
+    return lines
+
+
+def _is_pointer(root: Path, name: str) -> bool:
+    """Rules of another agent that only send it to AGENTS.md, in one sentence."""
+    path = root / name
+    if path.is_symlink():
+        return path.resolve().name == AGENTS_FILE and _is_inside(path, root)
+    lines = (_read(path) or "").strip().split("\n")
+    text = [line.strip() for line in lines if line.strip() and not _headings([line])]
+    return (
+        RULES_RE.fullmatch(name) is not None
+        and len(text) == 1
+        and AGENTS_FILE in text[0]
+        and len(text[0]) <= LINE_MAX
+        and not re.search(r"[.;!?]\s", text[0])
+    )
+
+
+def _entries(lines: list[str]) -> list[tuple[int, str, str]]:
+    """The top-level entries of a task list: line number, heading above and text."""
+    above = {number: title.casefold() for number, _, title in _headings(lines)}
+    entries: list[tuple[int, str, str]] = []
+    section, inside = "", False
+    for number, line in enumerate(lines, 1):
+        if number in above:
+            section, inside = above[number], False
+        elif re.match(r"(?:[-*+]|\d+[.)])[ \t]", line):
+            entries.append((number, section, line))
+            inside = True
+        elif line.strip():
+            # An entry goes on without a space only when no empty line is between.
+            inside = inside and (line[0].isspace() or bool(lines[number - 2].strip()))
+            if inside:
+                first, section, text = entries[-1]
+                entries[-1] = (first, section, f"{text} {line.strip()}")
+    return entries
+
+
+def _task_list(text: str) -> tuple[dict[str, list[int]], bool]:
+    """Where TASKS.md leaves the form of ENGINEERING.md, as line numbers for each
+    problem, and whether it has another form altogether."""
+    lines = _without_code(text)
+    done = re.compile(r"\s*[-*+] \[[xX]\]")
+    tables = [line.lstrip().startswith("|") for line in lines]
+    headings = {n: (level, title.casefold()) for n, level, title in _headings(lines)}
+    allowed = {(1, "tasks"), *TASK_SECTIONS}
+    entries = _entries(lines)
+    still_open = [entry for entry in entries if not done.match(entry[2])]
+    found = {
+        "headings other than # Tasks, ## Now, ## Blocked and ## Later": [
+            number for number, heading in headings.items() if heading not in allowed
+        ],
+        "entries above ## Now, ## Blocked or ## Later": [
+            n for n, section, _ in still_open if section in ("", "tasks")
+        ],
+        "finished entries": [n for n, line in enumerate(lines, 1) if done.match(line)],
+        f'entries that do not start with "{TASK_START}"': [
+            n for n, _, entry in still_open if not entry.startswith(TASK_START)
+        ],
+        "tables": [
+            number
+            for number, table in enumerate(tables, 1)
+            if table and not (number > 1 and tables[number - 2])
+        ],
+        f"entries over {TASK_MAX} characters": [
+            n
+            for n, _, entry in still_open
+            if len(" ".join(entry.split()).removeprefix("- [ ] ")) > TASK_MAX
+        ],
+        'entries below Blocked without "Blocked by:"': [
+            n
+            for n, section, entry in still_open
+            if section == "blocked"
+            and not re.search(r"\bblocked by[*_]*:", entry, re.I)
+        ],
+    }
+    ours = any(entry.startswith(TASK_START) for _, _, entry in entries)
+    other_form = TASK_SECTIONS.isdisjoint(headings.values()) or bool(
+        entries and not ours
+    )
+    return {problem: at for problem, at in found.items() if at}, other_form
+
+
+def takeover_gaps(
+    root: Path, files: list[PurePosixPath], missing: list[str], code: bool
+) -> list[dict[str, str]]:
+    """What in a project with a commit does not have the form of this setup.
+
+    Left out is what a "Kept as it is:" line of ENVIRONMENT.md names, except that file.
+    `missing` are its missing basic checks.
+    """
+    here = [
+        name.as_posix()
+        for name in files
+        if len(name.parts) <= 2 and (root / name).is_file()
+    ]
+    kept = kept_as_it_is(root)
+    others = [name for name in other_agents(root, files) if not _covers(kept, name)]
+    found = {ENVIRONMENT_FILE: _environment_gap(root)}
+    found[AGENTS_FILE] = _agents_gap(root, any(map(_steers, others)))
+    if TASKS_FILE in here:
+        problems, _ = _task_list(_read_linked(root, TASKS_FILE))
+        listed = (f"{p}: {len(at)}, from line {at[0]}" for p, at in problems.items())
+        if text := "; ".join(listed):
+            found[TASKS_FILE] = f"not as ENGINEERING.md describes (Task list): {text}"
+    for name in here:
+        if OTHER_LIST_RE.fullmatch(name) and name != TASKS_FILE:
+            found[name] = f"another list of open work; move it into {TASKS_FILE}"
+    pipeline = {
+        "scripts/check": "there is none (.sh, .py, .ps1, .mjs and .js count too); one "
+        "command for all checks, --full adds the slow ones (delivery-pipeline skill, "
+        "The pipeline of a project)",
+        "scripts/supply_chain.py": f"there is none; `{SECURITY_SETUP}` adds it",
+        ".githooks/pre-push": f"there is none; `{SECURITY_SETUP} --hook` writes it",
+    }
+    if any(map(CHECK_COMMAND_RE.fullmatch, here)):
+        del pipeline["scripts/check"]
+    elif not code:  # only documents or settings: there is nothing to check yet
+        pipeline = {}
+    found |= {name: text for name, text in pipeline.items() if name not in here}
+    managers = [name for name in here if HOOK_MANAGER_RE.fullmatch(name)]
+    managers += [".husky/"] if any(n.startswith(".husky/") for n in here) else []
+    if any(_covers(kept, name) for name in managers):  # only one of them can run
+        found.pop(".githooks/pre-push", None)
+    for name in managers:
+        found[name] = (
+            "another hook manager; move its checks into scripts/check, "
+            ".githooks/pre-push replaces it"
+        )
+    for name in missing:
+        found[name] = (
+            "no file here names one (ENGINEERING.md, Basic checks of a repository); "
+            f"after a no, add to {ENVIRONMENT_FILE}: Not wanted: {name}"
+        )
+    keep = f'keep it with a "Kept as it is:" line in {ENVIRONMENT_FILE}'
+    for name in ci_files(root):
+        if CI_AGENTS_RE.search(_read(root / name) or ""):
+            found[name] = (
+                f"runs another agent in the CI; ask whether it stays: remove it, or {keep}"
+            )
+    for name in others:
+        if not _is_pointer(root, name):
+            rest = f"leave only one short sentence that names {AGENTS_FILE}"
+            found[name] = (
+                "for another agent; move what still holds to where takeover.md says, "
+                f"then remove it, or {rest if RULES_RE.fullmatch(name) else keep}"
+            )
+    return [
+        {"name": name, "text": text}
+        for name, text in found.items()
+        if text and (name == ENVIRONMENT_FILE or not _covers(kept, name))
+    ]
+
+
+def _covers(kept: list[str], name: str) -> bool:
+    """Whether these names have this one or a folder that it is in."""
+    path = name.casefold().rstrip("/")
+    return any(path == other or path.startswith(f"{other}/") for other in kept)
+
+
+def takeover_reasons(root: Path, gaps: list[dict[str, str]]) -> list[str]:
+    """Why to offer a takeover when the user did not ask for one.
+
+    Small gaps in a project that has our form are no reason.
+    """
+    names = [gap["name"] for gap in gaps]
+    # Here "Tools and versions" or another level is good enough.
+    headings = [title for _, title in _environment_headings(root)]
+    reasons = []
+    if ENVIRONMENT_FILE in names:
+        if not (root / ENVIRONMENT_FILE).is_file():
+            reasons.append(f"no {ENVIRONMENT_FILE}")
+        elif lacking := [
+            title
+            for title in NEEDED_HEADINGS
+            if not any(re.match(rf"{title}\b", have, re.I) for have in headings)
+        ]:
+            layout = f"has another layout (no {', '.join(lacking)})"
+            reasons.append(f"its {ENVIRONMENT_FILE} {layout}")
+    if TASKS_FILE in names and _task_list(_read_linked(root, TASKS_FILE))[1]:
+        reasons.append(f"{TASKS_FILE} has another form")
+    others = [name for name in names if _steers(name)]
+    if others and not (root / AGENTS_FILE).is_file():
+        reasons.append(f"files of other agents ({_some(others, 3)})")
+    return reasons
+
+
 def scan(
-    start: str | Path | None = None, with_docs_sources: bool = True
+    start: str | Path | None = None,
+    with_docs_sources: bool = True,
+    takeover: bool = False,
 ) -> dict[str, Any]:
+    """Everything about the repository; `takeover` says that the user asked for one."""
     base = Path.cwd() if start is None else Path(start)
     if not base.is_dir():
         raise ValueError(f"not a directory: {base}")
@@ -1150,14 +1630,25 @@ def scan(
         "asked": asked_before(root) if is_git else None,
         "other_agents": _cap(other_agents(root, files), "other_agents", omitted),
         "missing_checks": missing_checks(root, files, found, [*ci, *hooks])[0],
+        "not_judged": _main_languages(files, OTHER_LANGUAGES),
+        "no_author": is_git and _git_out(root, "var", "GIT_AUTHOR_IDENT") is None,
         "docs": docs(root),
         "pdf_documents": _cap(pdf_documents(root, files), "pdf_documents", omitted),
         "skipped": _cap(skipped, "skipped", omitted),
     }
     code = has_code(result, files)
     head = result["git"] and result["git"]["head"]
-    # Code with commits that nobody set up yet, or a repository that starts just now.
-    result["takeover"] = bool(head and code and not result["environment"]["file"])
+    result["started"] = bool(head and files)
+    gaps = []
+    if result["started"]:
+        gaps = takeover_gaps(root, files, result["missing_checks"], code)
+    # Nobody has to hear about the form of a few documents without asking.
+    told = takeover or code or any(_steers(gap["name"]) for gap in gaps)
+    result["not_ours"] = gaps if told else []
+    reasons = takeover_reasons(root, gaps) if code else []
+    result["takeover"] = bool(reasons)
+    result["takeover_why"] = "; ".join(reasons)
+    # A repository that starts just now.
     result["new_project"] = bool(result["git"] and not head and not code)
     result["omitted"] = omitted
     return result
@@ -1215,6 +1706,8 @@ def needs(result: dict[str, Any]) -> tuple[list[str], list[str]]:
     agent, user = [], []
     for item in found["missing"]:
         version = f" {item['version']}" if item["version"] else ""
+        if version and not PLAIN_VERSION_RE.fullmatch(item["version"]):
+            version = f" (version: {item['version']})"
         install = f"; install: {item['install']}" if item["install"] else ""
         agent.append(f"tool {item['tool']}{version} (for {item['needed_by']}){install}")
     agent += [
@@ -1225,20 +1718,23 @@ def needs(result: dict[str, Any]) -> tuple[list[str], list[str]]:
     for item in result["mcp_servers"]:
         name = f"MCP server {item['server']}"
         if not item["here"]:
-            about = f" ({item['for']})" if item["for"] else ""
+            about = f" ({shorten(item['for'], SHORT_ABOUT)})" if item["for"] else ""
             needed = f"; needs {item['needs']}" if item["needs"] else ""
             agent.append(f"{name}{about}: {item['start']}{needed}")
         user += [f"set {variable} for the {name}" for variable in item["unset"]]
+    if result["no_author"]:
+        user.append(SET_AUTHOR)
     if result["hook_off"]:
         agent.append(f"{HOOK_OFF}, {result['hook_off']}")
     return [shorten(need) for need in agent], [shorten(need) for need in user]
 
 
-def shorten(need: str) -> str:
-    need = _plain(need)
-    if len(need) <= LONG_NEED:
-        return need
-    return f"{need[:LONG_NEED]}... (cut off; read the rest in the file)"
+def shorten(text: str, limit: int = LONG_NEED) -> str:
+    text = _plain(text)
+    if len(text) <= limit:
+        return text
+    rest = " (cut off; read the rest in the file)" if limit == LONG_NEED else ""
+    return f"{text[:limit]}...{rest}"
 
 
 def render_needs(result: dict[str, Any]) -> list[str]:
@@ -1261,22 +1757,31 @@ def render_needs(result: dict[str, Any]) -> list[str]:
             "what this task cannot do without):"
         )
         lines += [f"  {need}" for need in before]
+    found = result["tools"]
+    if result["environment"]["file"] and not found["listed"]:
+        what = "tools" if result["mcp_servers"] else "tools and servers"
+        lines.append(
+            f'{ENVIRONMENT_FILE} has no table that can be read below a heading "Tools" '
+            f"(| Tool | Version | Install |), so its {what} were not compared with this "
+            "computer"
+        )
+        return lines
     if not lines:
         lines.append("This computer has everything that the project names")
-    unlisted = result["tools"]["unlisted"]
-    if result["environment"]["file"] and unlisted:
-        lines.append(
-            f"  add to the Tools table of {ENVIRONMENT_FILE}: {', '.join(unlisted)}"
-        )
+    if result["environment"]["file"] and found["unlisted"]:
+        unlisted = ", ".join(found["unlisted"])
+        lines.append(f"  add to the Tools table of {ENVIRONMENT_FILE}: {unlisted}")
     return lines
 
 
-def render_missing_checks(names: list[str]) -> list[str]:
+def render_missing_checks(names: list[str], unknown: list[str]) -> list[str]:
+    judged = f"not judged: {', '.join(unknown)} (no linter for it is known here)"
     if not names:
-        return ["Basic checks: nothing missing"]
+        return [f"Basic checks: {judged if unknown else 'nothing missing'}"]
     text = ", ".join(names)
     return [
         f"Basic checks that no file here names: {text}",
+        *([f"  {judged}"] if unknown else []),
         "  if this is a code change of several steps or a push follows, ask once "
         "whether to add them (ENGINEERING.md, Basic checks of a repository)",
         f"  after a no, add this line to {ENVIRONMENT_FILE}: Not wanted: {text}",
@@ -1336,7 +1841,14 @@ def render(result: dict[str, Any]) -> str:
         )
     lines += render_environment(result["environment"])
     lines += render_needs(result)
-    lines += render_missing_checks(result["missing_checks"])
+    lines += render_missing_checks(result["missing_checks"], result["not_judged"])
+    if result["not_ours"]:
+        names = _some([gap["name"] for gap in result["not_ours"]])
+        lines.append(
+            f"Not in the form of this setup: {names}; a request to use Prime Agent "
+            "here, or to align, convert or clean up this project for it, means "
+            f"{TAKEOVER}"
+        )
     lines += render_docs_sources(result["docs_sources"])
     contract_info = context["contracts"]
     if contract_info is None:
@@ -1373,6 +1885,43 @@ def render(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def print_gaps(result: dict[str, Any], as_json: bool) -> int:
+    """Only what does not have the form of this setup; exit code 1 while there is any."""
+    gaps = result["not_ours"]
+    note, ignored, worktrees = "", [], []
+    if not result["started"]:
+        note = (
+            "There is nothing to take over: no Git repository with a commit and files"
+        )
+    else:
+        root = Path(result["root"])
+        ignored, worktrees = ignored_of_agents(root), worktrees_of_agents(root)
+        if not gaps:
+            note = (
+                "This scan finds nothing more. It does not read what scripts/check, the "
+                "README, docs/ and an installer say: look there for the old form"
+            )
+    if as_json:
+        found = {"root": result["root"], "not_ours": gaps, "note": note}
+        found |= {"ignored": ignored, "worktrees": worktrees}
+        print(json.dumps(found, indent=2))
+        return 1 if gaps else 0
+    lines = [note] if note else [f"{_plain(g['name'])}: {g['text']}" for g in gaps]
+    if ignored:
+        lines.append(
+            f"Also of other agents, but ignored by Git: {_some(ignored, MAX_ITEMS)}. Git "
+            "cannot restore these: remove only what the user agreed to by its name"
+        )
+    lines += map(_plain, worktrees)
+    _print("\n".join(lines))
+    return 1 if gaps else 0
+
+
+def _print(text: str) -> None:
+    # A file name need not be valid UTF-8.
+    print(text.encode("utf-8", "backslashreplace").decode("utf-8"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Print a read-only map of a repository."
@@ -1388,17 +1937,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not read the documentation source configuration",
     )
+    parser.add_argument(
+        "--takeover",
+        action="store_true",
+        help="Print only what does not have the form of this setup; exit code 1 while "
+        "there is something",
+    )
     args = parser.parse_args(argv)
     try:
-        result = scan(args.repo, not args.no_docs_sources)
+        docs_too = not (args.no_docs_sources or args.takeover)
+        result = scan(args.repo, docs_too, args.takeover)
     except ValueError as exc:
         print(f"repo_scan.py: error: {exc}", file=sys.stderr)
         return 1
+    if args.takeover:
+        return print_gaps(result, args.json_output)
     if args.json_output:
         print(json.dumps(result, indent=2))
     else:
-        # A file name need not be valid UTF-8.
-        print(render(result).encode("utf-8", "backslashreplace").decode("utf-8"))
+        _print(render(result))
     return 0
 
 

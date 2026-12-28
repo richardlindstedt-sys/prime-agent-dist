@@ -393,6 +393,10 @@ class ResolverTests(unittest.TestCase):
             (f"https://hunter2{'x' * 20}@example.com/docs.git", True),
             ("https://glpat-hunter2@example.com/docs.git", True),
             ("https://team@dev.azure.com/team/project/_git/docs", False),
+            # As Azure DevOps gives it, also for a team with a long name.
+            (f"https://{'team-' * 6}x@dev.azure.com/{'team-' * 6}x/a/_git/b", False),
+            (f"https://{'hunter2-' * 4}x@dev.azure.com/{'hunter2-' * 4}/a", True),
+            (f"https://ghp_hunter2{'x' * 9}@a.com/ghp_hunter2{'x' * 9}/a", True),
             ("ssh://git:hunter2@example.com/docs.git", True),
             ("ssh://git@example.com/docs.git", False),
             ("git@example.com:team/docs.git", False),

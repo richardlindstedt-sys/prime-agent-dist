@@ -7,9 +7,9 @@ check of "done": it passes only when every criterion is passed or n/a and every
 part of the request has a criterion. `new` also adds a criterion for each
 documentation source that the project-docs skill finds, one for the checks that
 repo_scan.py finds and one for a missing ENVIRONMENT.md. `run` executes a check and
-stores its result; what it needs to repeat the check stays in the Git directory and is
-never committed. After a change, next_step.py adds the next step of the task to the
-output.
+stores its result; `set` takes evidence that was seen by hand. What it needs to repeat
+a check, and to notice that files changed since, stays in the Git directory and is never
+committed. After a change, next_step.py adds the next step of the task to the output.
 
 The only subprocesses are `git`, next_step.py beside this file and, for `run`, the
 given command. Nothing else here uses the network.
@@ -48,37 +48,53 @@ FILE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.json")
 ISSUE_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*")
 # Surrogates stand for bytes that are not UTF-8; they cannot be stored or printed.
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
-# Contracts are committed and pushed, so text that looks private is refused.
-# A placeholder or a number instead of a name is a web route: /Users/{id}/avatar.
 PATH_START = r"(?:(?<![\w.~-])|(?<=[\s'\"]-\w))"  # also directly after -I or -L
+# A placeholder or a number instead of a name is a web route: /Users/{id}/avatar.
 HOME_RE = re.compile(
     PATH_START + r"(?:/(?:home|Users)/(?![{:<]|\d+/)[^/\s]+/|/root/)"
     r"|[A-Za-z]:\\(?i:users)\\[^\\\s]*"
 )
-# In a command, where hiding too much does no harm: without the last slash too.
-COMMAND_HOME_RE = re.compile(
-    PATH_START + r"(?:/(?:home|Users)/(?![{:<])['\"]*[^/\s'\"]+|/root(?![\w.-]))+"
-    r"|[A-Za-z]:\\(?i:users)\\[^\\\s'\"]*"
-)
 ROUTE_RE = re.compile(r"\b(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+/\S*")
+# A path on another computer, as in user@host:/srv/app, but not one of a list a:/b.
+HOST_PATH_RE = re.compile(r"(?<![\w./@-])(?:[\w.-]+@)?\w[\w.-]*:/(?!/)\S*")
+VALUE = r"[^\s\"'`<>(){}\[\]/\\|;,&]"  # a character of a password
+# Contracts are committed and pushed, so text with a secret is refused. IDs, names,
+# addresses and paths are allowed.
 SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY"
     r"|\b(?:gh[oprsu]_|github_pat_|glpat-|sk-|hf_)[A-Za-z0-9_-]{20,}"
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{30,}"
     r"|\bnpm_[A-Za-z0-9]{36}|\bpypi-[A-Za-z0-9_-]{40,}|\bxox[a-z]-[A-Za-z0-9-]{10,}"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ"
-    r"|://[^/\s:@]+:[^/\s@]+@"
+    # The password can also be a variable: name:$PASSWORD@host.
+    r"|://[^/\s:@]*:(?!\$[\w({]|\{\w)[^/\s@]+@"
+    # The signature of an address that gives access, such as a SAS.
+    r"|[?&;](?i:sig|[\w-]*signature)=(?=[^\s&]*[0-9])[\w%+/=.~-]{20,}"
     # NAME=value and "name": "value", also with escaped quotes.
-    r"|(?i:password|passwd|secret|token|(?:api|access|private|secret)[_-]?key)"
+    r"|(?i:password|passwd|secret|token"
+    r"|(?:api|access|private|secret|account|subscription)[_-]?key)"
     r"[\\\"']*\s*[=:]\s*[\\\"']*"
     r"(?:(?=[A-Za-z+_=-]*[0-9])(?=[0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{12,}"
     # Base64 can contain a slash; a path hardly ever looks like this.
     r"|(?=[^\s0-9]*[0-9])(?=[^\sa-z]*[a-z])(?=[^\sA-Z]*[A-Z])[A-Za-z0-9+/]{30,})"
+    # A password with a special character, but no mail address, @file.txt or variable.
+    r"|(?i:password|passwd|pwd|sshpass|secret(?:[_-]?key)?)[\\\"']*\s*[=:]\s*[\\\"']*"
+    r"(?![$%]|[\w.+-]*@(?:[\w-]+\.)+[A-Za-z]{2,}(?![^\s\"',;)]))"
+    rf"(?={VALUE}*?[0-9])(?={VALUE}*?[A-Za-z])(?={VALUE}*?[!#@$%^~]){VALUE}{{8,}}"
     r"|(?i:authorization[\\\"']*\s*[=:]\s*[\\\"']*(?:bearer|token|basic))\s+"
     r"(?=[^\s0-9=]*[0-9=])[\w+/.=~-]{12,}"
     # curl -u name:password
     r"|(?<!\S)(?:-[A-Za-z]*u|--user)[\s=]*[\\\"']*[^\s:\"']+:"
     r"(?=[^\s0-9]*[0-9])(?=[^\sA-Za-z]*[A-Za-z])[^\s\"'$]{8,}"
+)
+# Here a password is likely but not sure: -p is also a port, and a test database can
+# have a harmless one. So such a command runs, but is not shown in full.
+PASSWORD_RE = re.compile(
+    r"(?:--pass(?:word|wd)?[=\s]+|(?i:password|passwd|_pwd|sshpass)="
+    r"|\b(?:mysql|mariadb|mongo|sqlcmd|bcp|sshpass|(?:az|docker|podman) login)"
+    r".*\s-[pP]\s*)[\\\"']*"
+    r"(?![\\\"'$`<{-]|(?:[\d.]+:)*\d{1,5}(?:\s|$))\S",
+    re.DOTALL,
 )
 REQUIRED_KEYS = ("version", "title", "created", "criteria")
 OPTIONAL_KEYS = ("issue",)
@@ -122,10 +138,19 @@ CHECK_NAME_RE = re.compile(
 NOT_CHECK_RE = re.compile(r"(?:^|[-_.:/])(?:watch|fix)(?:$|[-_.:/])", re.I)
 # Names come from the repository, so only plain ones get into a contract.
 PLAIN_NAME_RE = re.compile(r"[\w@+.:/-]{1,80}")
+# A check with only these words and names of files is the review itself. Any other word
+# can make it a real check, such as one of the review form of a shop.
+REVIEW_WORDS = {"review", "reviews", "reviewed", "reviewer", "reviewers"}
+WORDS_AROUND_REVIEW = set(
+    "a agent all an and another approval approved approves at by change changes check "
+    "checked checks code diff file files final from independent is it look looks manual "
+    "of other passed passes peer qa read reads second separate subagent the this verdict "
+    "with".split()
+)
 # `new` adds these criteria itself, so they do not show that the request is met.
+DOCS_TEXTS = (DOCS_CRITERION.partition("{")[0], DOCS_CONFIG_CRITERION)
 AUTOMATIC_TEXTS = (
-    DOCS_CRITERION.partition("{")[0],
-    DOCS_CONFIG_CRITERION,
+    *DOCS_TEXTS,
     GATE_CRITERION.partition("{")[0],
     ENVIRONMENT_CRITERION,
 )
@@ -138,18 +163,30 @@ NEXT_STEP = (
     "next_step.py --contract {}"
 )
 RUNS_DIR = "prime-agent-contract"  # in the Git directory
+STATED_DIR = "prime-agent-stated"  # there too: the files when `set` said passed
 NEXT_DIR = "prime-agent-next"  # there too: what next_step.py remembers
 UNKNOWN_FILES = "(unknown, the tested commit is gone)"
-RUN_KEYS = {"argv", "folder", "exit", "time", "evidence", "head", "files", "wrote"}
+STATED_KEYS = {"evidence", "head", "files"}
+RUN_KEYS = {*STATED_KEYS, "argv", "folder", "exit", "time", "wrote", "path_hash"}
+UNNOTICED = (
+    "warning: the result is in the contract, but later changes to the tested files "
+    "will not be noticed: {}"
+)
 SHOWN_COMMAND_MAX = 180
 SHOWN_FOLDER_MAX = 60
+SHOWN_PATH_MAX = 40
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+SETS_PATH_RE = re.compile(r"(?:^|(?<=[\s;&|(]))PATH=")
+RUN_EVIDENCE_RE = re.compile(r"`.+`(?: in .+)?: exit 0, [\d-]{10} [\d:]{8}")
 OUTPUT_LINES = 40
 OUTPUT_BYTES = 64_000
 NAMES_SHOWN = 5
 MORE_CHECKS_SHOWN = 40
 # Not worth hashing or staging when a repository forgot to ignore them.
 GENERATED_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
+# With log.showSignature, `git log` prints more than the asked format.
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
+GIT += ("-c", "log.showSignature=false")
 
 
 class ContractError(Exception):
@@ -181,6 +218,7 @@ class Job:
     ids: list[str]
     argv: list[str]
     folder: str  # relative to the repository root
+    path_hash: str = ""  # of PATH when given or last passed; empty means now
 
 
 @dataclass
@@ -228,8 +266,9 @@ def find_repo(start: str | Path | None = None) -> Repo:
     return Repo(Path(proc.stdout.rstrip("\n")).resolve(), True)
 
 
-def _is_private(text: str) -> bool:
-    """Whether text names a home folder. `GET /home/feed/` is a web route."""
+def names_home_folder(text: str) -> bool:
+    """Whether text names a home folder, for library.py: a script for all projects
+    must not depend on one. `GET /home/feed/` is a web route."""
     home = str(Path.home())
     return (home not in ("", "/") and home in text) or bool(
         HOME_RE.search(ROUTE_RE.sub(" ", text))
@@ -237,7 +276,7 @@ def _is_private(text: str) -> bool:
 
 
 def validate_text(value: str, what: str) -> str:
-    """Return stripped, short, single-line text without private paths or secrets."""
+    """Return stripped, short, single-line text without secrets."""
     text = value.strip()
     if not text:
         raise ContractError(f"{what} must not be empty")
@@ -248,16 +287,48 @@ def validate_text(value: str, what: str) -> str:
         )
     if CONTROL_RE.search(text):
         raise ContractError(f"{what} must be a single line without control characters")
-    if _is_private(text):
-        raise ContractError(
-            f"{what} contains a private home path; use repo-relative paths, and "
-            "write a web route with its method, such as GET /home/feed/"
-        )
     if SECRET_RE.search(text):
         raise ContractError(
             f"{what} looks like it contains a secret; describe the result without it"
         )
     return text
+
+
+def portable(repo: Repo, text: str, folder: str = ".", by_hand: bool = False) -> str:
+    """Write the repository as seen from `folder`, "." for its root, and the home folder
+    of this computer as "~", because these paths work nowhere else. A web route such as
+    GET /app/x and a path after "host:" stay, and in text given by hand everything that
+    may be something else."""
+    home = Path.home()
+    here = "/".join(".." for _ in PurePosixPath(folder).parts) or "."
+    for place, short in ((repo.root, here), (home, "~"), (home.resolve(), "~")):
+
+        def shorten(match: re.Match[str]) -> str:
+            if match["kept"] or (by_hand and not _is_place(place, match["rest"])):
+                return match[0]
+            return short + match["rest"]
+
+        if place != Path("/"):
+            text = re.sub(
+                rf"(?P<kept>{ROUTE_RE.pattern}|{HOST_PATH_RE.pattern})"
+                rf"|{PATH_START}{re.escape(str(place))}(?![\w.-])"
+                r"(?P<rest>(?:/[^\s'\"`:,;()<>|]*)?)",
+                shorten,
+                text,
+            )
+    return text
+
+
+def _is_place(folder: Path, rest: str) -> bool:
+    """Whether text with this folder means it. /app alone is more likely a web route."""
+    if rest.strip("/"):
+        return os.path.exists(f"{folder}{rest.rstrip('.')}")
+    return len(folder.parts) > 2
+
+
+def given_text(repo: Repo, value: str, what: str) -> str:
+    """Validate text that was given by hand, with paths that work elsewhere too."""
+    return validate_text(portable(repo, value, by_hand=True), what)
 
 
 def validate_slug(slug: str) -> str:
@@ -610,12 +681,59 @@ def _done_line(contract: dict[str, Any]) -> str:
     return line
 
 
+def render_short(
+    contract: dict[str, Any],
+    rel: str,
+    staged: bool,
+    proofs: dict[str, str],
+    gaps: list[str],
+    earlier: dict[str, set[str]],
+) -> str:
+    """A few lines for the final answer: what is not met or was not run."""
+    criteria = contract["criteria"]
+    met = sum(c["status"] == "passed" for c in criteria)
+    lines = [
+        f"{contract['title']}: {met} of {len(criteria)} criteria are met "
+        f"({rel}{', staged' if staged else ''})"
+    ]
+    for c in criteria:
+        state = "open" if c["status"] == "pending" else c["status"]
+        if state == "passed":
+            if earlier.get(c["id"]):
+                state = "stated on an earlier version, not run"
+            elif proofs.get(c["id"]) == "ran" or (
+                # Without a record it ran in another clone, unless `set` stored it here.
+                c["id"] not in earlier and RUN_EVIDENCE_RE.fullmatch(c["evidence"])
+            ):
+                continue
+            else:
+                state = "stated, not run"
+        reason = f" ({c['evidence']})" if c["evidence"] else ""
+        lines.append(f"- {c['id']} {state}: {c['text']}{reason}")
+    if not criteria:
+        lines.append("- the contract has no criteria")
+    return "\n".join(lines + [f"- {gap}" for gap in gaps])
+
+
+def _command_lines(commands: list[tuple[list[str], str, str]]) -> list[str]:
+    """The whole commands of cut_commands() as code blocks."""
+    lines = []
+    for ids, folder, command in commands:
+        ticks = max(map(len, re.findall("`+", command)), default=0)
+        fence = "`" * max(3, ticks + 1)
+        place = "" if folder == "." else f" in {folder}"
+        lines += ["", f"The whole command of {', '.join(ids)}{place}:", ""]
+        lines += [fence, command, fence]
+    return lines
+
+
 def render_report(
     contract: dict[str, Any],
     rel: str,
     staged: bool,
     proofs: dict[str, str],
     gaps: list[str],
+    commands: list[tuple[list[str], str, str]],
 ) -> str:
     """Markdown suitable for an issue or pull request comment."""
     lines = [f"## Contract: {contract['title']}", ""]
@@ -628,7 +746,7 @@ def render_report(
         proof = f" ({proofs[c['id']]})" if c["id"] in proofs else ""
         cells = (c["id"], c["status"] + proof, _criterion_text(c), c["evidence"])
         lines.append("| " + " | ".join(_cell(v) for v in cells) + " |")
-    lines.append("")
+    lines += [*_command_lines(commands), ""]
     if is_done(contract, gaps):
         lines.append(_done_line(contract))
     elif not contract["criteria"]:
@@ -671,7 +789,7 @@ def docs_criteria(start: Path) -> tuple[list[str], list[str]]:
                 warnings.append(f'warning: documentation source "{label}": {note}')
         try:
             criteria.append(validate_text(DOCS_CRITERION.format(label), "criterion"))
-        except ContractError:  # a name that must not be committed
+        except ContractError:  # a name with a secret, or too long
             criteria.append(DOCS_CRITERION.format(f"{source['type']} source {number}"))
     return criteria, warnings
 
@@ -772,18 +890,26 @@ def environment_gaps(repo: Repo, contract: dict[str, Any], staged: bool) -> list
         return [f"{ENVIRONMENT_FILE} is not {where}, although its criterion is passed"]
     if not repo.is_git or any(_about_environment(criterion) for criterion in criteria):
         return []
-    is_environment_file = runpy.run_path(str(SCAN_SCRIPT))["is_environment_file"]
     changes = read_changes(repo)
     paths = set(changes.staged) | (set() if staged else changes.unstaged)
     if not exists:
         return [f"{ENVIRONMENT_FILE} was removed"] if ENVIRONMENT_FILE in paths else []
-    found = {path for path in paths if is_environment_file(path)}
+    found = _environment_files(paths)
     if not found or ENVIRONMENT_FILE in paths:
         return []
     return [
         f"{_names(found)} changed, but not {ENVIRONMENT_FILE} (update it, or add and "
         "close a criterion that names it and says why it still holds)"
     ]
+
+
+def _environment_files(paths: set[str]) -> set[str]:
+    """Those that say what the project runs on."""
+    try:
+        is_environment_file = runpy.run_path(str(SCAN_SCRIPT))["is_environment_file"]
+        return {path for path in paths if is_environment_file(path)}
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        raise ContractError(_printable(f"{type(exc).__name__}: {exc}")) from None
 
 
 def read_plan(source: str, allowed: set[str]) -> dict[str, Any]:
@@ -804,26 +930,30 @@ def read_plan(source: str, allowed: set[str]) -> dict[str, Any]:
     return plan
 
 
-def plan_lists(plan: dict[str, Any], known_parts: int = 0) -> dict[str, list[Any]]:
+def plan_lists(
+    repo: Repo, plan: dict[str, Any], known_parts: int = 0
+) -> dict[str, list[Any]]:
     """Validate the lists of a plan. known_parts are already in the contract."""
     lists: dict[str, list[Any]] = {}
     for key, what in PLAN_LISTS.items():
         items = plan.get(key, [])
         if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
             raise ContractError(f"plan: {key!r} must be an array of strings")
-        lists[key] = [validate_text(i, f"{what} {n}") for n, i in enumerate(items, 1)]
+        lists[key] = [
+            given_text(repo, item, f"{what} {n}") for n, item in enumerate(items, 1)
+        ]
     criteria = plan.get("criteria", [])
     if not isinstance(criteria, list):
         raise ContractError(f"plan: 'criteria' must be an array: {PLAN_FORM}")
     parts = known_parts + len(lists["request"])
     lists["criteria"] = [
-        _plan_criterion(item, f"criterion {n}", parts)
+        _plan_criterion(repo, item, f"criterion {n}", parts)
         for n, item in enumerate(criteria, 1)
     ]
     return lists
 
 
-def _plan_criterion(item: Any, what: str, parts: int) -> dict[str, str]:
+def _plan_criterion(repo: Repo, item: Any, what: str, parts: int) -> dict[str, str]:
     if (
         not isinstance(item, dict)
         or set(item) != set(PLAN_KEYS)
@@ -839,8 +969,8 @@ def _plan_criterion(item: Any, what: str, parts: int) -> dict[str, str]:
         raise ContractError(f"plan: {what}: {exc}") from None
     return {
         "for": ", ".join(names),
-        "text": validate_text(item["text"], what),
-        "check": validate_text(item["check"], f"{what} check"),
+        "text": given_text(repo, item["text"], what),
+        "check": given_text(repo, item["check"], f"{what} check"),
     }
 
 
@@ -851,9 +981,9 @@ def _numbered(items: list[dict[str, str]], first: int) -> list[dict[str, Any]]:
     ]
 
 
-def _short_items(criteria: list[str]) -> list[dict[str, str]]:
+def _short_items(repo: Repo, criteria: list[str]) -> list[dict[str, str]]:
     return [
-        {"text": validate_text(text, f"criterion {number}")}
+        {"text": given_text(repo, text, f"criterion {number}")}
         for number, text in enumerate(criteria, 1)
     ]
 
@@ -873,6 +1003,22 @@ def _uncovered_warnings(contract: dict[str, Any], slug: str) -> list[str]:
     return [
         f"warning: no criterion for {', '.join(uncovered)}; the contract stays open "
         f"until you add one with `add {slug} --from FILE|-`"
+    ]
+
+
+def _review_warnings(criteria: list[dict[str, Any]]) -> list[str]:
+    """Name new criteria whose planned check is only the review of the change."""
+    found = []
+    for item in criteria:
+        text = re.sub(r"\S+\.\w+", " ", item.get("check", item["text"]).lower())
+        words = set(re.findall(r"\w+", text))
+        if words & REVIEW_WORDS and words <= REVIEW_WORDS | WORDS_AROUND_REVIEW:
+            found.append(item["id"])
+    if not found:
+        return []
+    return [
+        f"warning: {', '.join(found)}: the review comes after all criteria and is no "
+        "check; name a command or what you will look at yourself"
     ]
 
 
@@ -897,7 +1043,7 @@ def cmd_new(
         items = items + [{**extra, "text": text} for text in texts]
     contract: dict[str, Any] = {
         "version": 1 if lists is None else 2,
-        "title": validate_text(title, "title"),
+        "title": given_text(repo, title, "title"),
         "created": _now().isoformat(),
     }
     if issue is not None:
@@ -912,6 +1058,7 @@ def cmd_new(
         if existing:
             raise ContractError(f"a contract for slug {slug!r} exists: {existing[0]}")
         write_contract(repo.contracts_dir / name, contract)
+    warnings += _review_warnings(contract["criteria"])
     warnings += _uncovered_warnings(contract, slug)
     if not repo.is_git:
         warnings.append(
@@ -963,9 +1110,9 @@ def cmd_add(
     """Add criteria or, with a plan, also request parts and the other lists."""
     with locked(repo):
         name, contract = _load_worktree(repo, ref)
-        items = _short_items(criteria)
+        items = _short_items(repo, criteria)
         if plan is not None:
-            lists = plan_lists(plan, len(contract.get("request", [])))
+            lists = plan_lists(repo, plan, len(contract.get("request", [])))
             if not any(lists.values()):
                 raise ContractError(f"the plan adds nothing: {PLAN_FORM}")
             items = lists["criteria"]
@@ -979,7 +1126,7 @@ def cmd_add(
         added = _numbered(items, max(numbers, default=0) + 1)
         contract["criteria"].extend(added)
         write_contract(repo.contracts_dir / name, contract)
-    warnings = _uncovered_warnings(contract, ref)
+    warnings = _review_warnings(added) + _uncovered_warnings(contract, ref)
     return Result(
         0,
         {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
@@ -999,14 +1146,35 @@ def cmd_set(
         given = evidence if evidence and evidence.strip() else None
         for criterion in matches:
             criterion["status"] = status
-            criterion["evidence"] = validate_text(given, "evidence") if given else ""
+            criterion["evidence"] = given_text(repo, given, "evidence") if given else ""
         write_contract(repo.contracts_dir / name, contract)
+        warnings = _store_stated(repo, name, matches) if status == "passed" else []
     return Result(
         0,
-        {"ok": True, "path": _rel(name), "contract": contract},
+        {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract},
         f"Updated {_rel(name)}: {', '.join(ids)} {'is' if len(ids) == 1 else 'are'} "
         f"{status}",
+        warnings,
     )
+
+
+def _store_stated(repo: Repo, name: str, criteria: list[dict[str, Any]]) -> list[str]:
+    """Remember locally which files evidence given by hand is about, return warnings.
+
+    It counts as long as the criterion has this evidence. What a documentation source
+    says does not change with the code, so its own criterion is left out.
+    """
+    given = [c for c in criteria if not c["text"].startswith(DOCS_TEXTS)]
+    if not repo.is_git or not given:
+        return []
+    try:
+        state = tested_state(repo, read_changes(repo))
+        stated = _load_records(repo, name, STATED_DIR)
+        stated |= {c["id"]: {"evidence": c["evidence"], **state} for c in given}
+        _write_text(_runs_path(repo, name, STATED_DIR), json.dumps(stated) + "\n")
+    except (ContractError, OSError) as exc:
+        return [UNNOTICED.format(exc)]
+    return []
 
 
 def _criteria_with(
@@ -1019,32 +1187,46 @@ def _criteria_with(
     return [known[i] for i in ids]
 
 
-def _shown(repo: Repo, text: str, limit: int) -> str:
-    """Text for the committed contract: short, one line, no private folders."""
-    text = _printable(text)
-    if str(repo.root) != "/":
-        text = re.sub(rf"{re.escape(str(repo.root))}(?![\w.-])", ".", text)
-    for home in (str(Path.home()), str(Path.home().resolve())):
-        if home != "/":
-            text = text.replace(home, "~")
-    text = COMMAND_HOME_RE.sub("<home>", text)
+def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _short_command(repo: Repo, argv: list[str], folder: str) -> str:
+    """A command for the committed contract: short, one line, and with only the start of
+    a long PATH=, so that the check after it stays visible."""
+    words = []
+    for before, word in zip(["", *argv], argv):
+        # In a script the value ends at a space, after `env` it can contain one.
+        script = re.fullmatch(r"-\w*c", before) or not word.startswith("PATH=")
+        words.append(
+            re.sub(
+                SETS_PATH_RE.pattern + (r"[^\s;&|]+" if script else ".+"),
+                lambda m: _cut(portable(repo, m[0], folder), SHOWN_PATH_MAX),
+                word,
+            )
+        )
+    command = portable(repo, _printable(shlex.join(words)), folder)
+    return _cut(command, SHOWN_COMMAND_MAX)
+
+
+def _has_secret(argv: list[str]) -> bool:
+    # `--token X` is as secret as `--token=X`, also inside `bash -c '...'`.
+    text = " ".join(argv)
+    words = text.split()
+    pairs = [f"{a}={b}" for a, b in zip(words, words[1:]) if a.startswith("-")]
+    return any(SECRET_RE.search(part) for part in (text, *pairs))
 
 
 def _shown_job(repo: Repo, job: Job) -> str:
     """The command as evidence shows it. Refuses one that contains a secret."""
-    # `--token X` is as secret as `--token=X`, also inside `bash -c '...'`.
-    text = " ".join(job.argv)
-    words = text.split()
-    pairs = [f"{a}={b}" for a, b in zip(words, words[1:]) if a.startswith("-")]
-    if any(SECRET_RE.search(part) for part in (text, *pairs)):
+    if _has_secret(job.argv):
         raise ContractError(
             "the command looks like it contains a secret, so it was not run; let "
             "the command read the secret from the environment or a file"
         )
-    shown = f"`{_shown(repo, shlex.join(job.argv), SHOWN_COMMAND_MAX)}`"
+    shown = f"`{_short_command(repo, job.argv, job.folder)}`"
     if job.folder != ".":
-        shown += f" in {_shown(repo, job.folder, SHOWN_FOLDER_MAX)}"
+        shown += f" in {_cut(_printable(job.folder), SHOWN_FOLDER_MAX)}"
     return validate_text(shown, "command")
 
 
@@ -1194,10 +1376,11 @@ def untracked_times(repo: Repo, changes: Changes) -> dict[str, int]:
 
 
 class Trees:
-    """The files of commits, read once each."""
+    """The files of commits, read once each, to compare what was tested with now."""
 
-    def __init__(self, repo: Repo) -> None:
+    def __init__(self, repo: Repo, ignored: set[str]) -> None:
         self.repo = repo
+        self.ignored = ignored
         self.known: dict[str | None, dict[str, str]] = {None: {}}
 
     def files(self, commit: str | None) -> dict[str, str]:
@@ -1214,6 +1397,7 @@ class Trees:
         paths = {*then["files"], *now["files"]}
         if before is not after:
             paths |= {path for path, _ in before.items() ^ after.items()}
+        paths -= self.ignored
         return {p for p in paths if self.blob(then, p) != self.blob(now, p)}
 
 
@@ -1224,21 +1408,44 @@ def _runs_path(repo: Repo, name: str, folder: str = RUNS_DIR) -> Path:
     return repo.root / proc.stdout.rstrip("\n")  # an absolute path stays as it is
 
 
-def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
-    """What `run` stored in this checkout, per criterion. Unusable data is ignored."""
+def _load_records(repo: Repo, name: str, folder: str) -> dict[str, dict[str, Any]]:
+    """What this checkout stored per criterion. Unusable data is ignored."""
     if not repo.is_git:
         return {}
     try:
-        data = json.loads(_runs_path(repo, name).read_text(encoding="utf-8"))
+        data = json.loads(_runs_path(repo, name, folder).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        criterion_id: run
-        for criterion_id, run in data.items()
-        if isinstance(run, dict) and set(run) == RUN_KEYS
-    }
+    return {i: record for i, record in data.items() if isinstance(record, dict)}
+
+
+def _plan_file(repo: Repo, name: str) -> set[str]:
+    """The file that `new --from` read. It is no part of the project, so it can go."""
+    with suppress(ContractError, OSError, ValueError, KeyError, TypeError):
+        state = _runs_path(repo, name, NEXT_DIR).read_text(encoding="utf-8")
+        return {json.loads(state)["plan"]}
+    return set()
+
+
+def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
+    """What `run` stored. Records of an older version have no hash of PATH."""
+    records = _load_records(repo, name, RUNS_DIR)
+    return {i: r for i, r in records.items() if {*r, "path_hash"} == RUN_KEYS}
+
+
+def _load_stated(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
+    """What `set` stored."""
+    records = _load_records(repo, name, STATED_DIR)
+    return {i: r for i, r in records.items() if set(r) == STATED_KEYS}
+
+
+def _path_hash() -> str:
+    """A short hash of PATH. Repeated and missing folders make no difference."""
+    # An empty entry is the current folder. isdir() is false for a forbidden one.
+    folders = dict.fromkeys(f for f in os.get_exec_path() if os.path.isdir(f or "."))
+    return hashlib.sha256(os.fsencode(os.pathsep.join(folders))).hexdigest()[:16]
 
 
 def _store_result(
@@ -1265,6 +1472,8 @@ def _store_result(
                 "wrote": sorted(
                     p for p, time in after.items() if before.get(p) != time
                 ),
+                # A check that fails can need the other PATH, so that is kept.
+                "path_hash": (code and job.path_hash) or _path_hash(),
                 **tested_state(repo, changes),
             }
         except ContractError as exc:
@@ -1281,12 +1490,7 @@ def _store_result(
                 _write_text(_runs_path(repo, name), json.dumps(runs) + "\n")
             except OSError as exc:
                 problem = exc
-    if problem is None:
-        return []
-    return [
-        "warning: the result is in the contract, but later changes to the tested "
-        f"files will not be noticed: {problem}"
-    ]
+    return [] if problem is None else [UNNOTICED.format(problem)]
 
 
 def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Result:
@@ -1358,7 +1562,7 @@ def cmd_run_again(repo: Repo, ref: str) -> Result:
     runs = _recorded(contract, stored)
     jobs: dict[tuple[str, ...], Job] = {}
     if runs:
-        trees = Trees(repo)
+        trees = Trees(repo, _plan_file(repo, name))
         changes = read_changes(repo)
         now = tested_state(repo, changes)
         output = _own_output(stored, changes, now, trees)
@@ -1366,7 +1570,8 @@ def cmd_run_again(repo: Repo, ref: str) -> Result:
             changed = _changed_since(trees, run, now) - output
             if run["exit"] or _affects(run, changed):
                 key = (run["folder"], *run["argv"])
-                jobs.setdefault(key, Job([], run["argv"], run["folder"]))
+                hashed = run.get("path_hash", "")
+                jobs.setdefault(key, Job([], run["argv"], run["folder"], hashed))
                 jobs[key].ids.append(criterion_id)
     repeated = {criterion_id for job in jobs.values() for criterion_id in job.ids}
     left = [
@@ -1374,12 +1579,45 @@ def cmd_run_again(repo: Repo, ref: str) -> Result:
         for c in open_criteria(contract)
         if c["id"] not in repeated and c["status"] != "blocked"
     ]
-    warnings = [
-        f"warning: not repeated, because `run` has no current result for them: "
-        f"{', '.join(left)}; give their command with "
-        f"`contract.py run {_slug_of(name)} IDS -- COMMAND`"
+    other_path = _path_warnings(name, list(jobs.values()))
+    for warning in other_path:  # now, because a check can take long or do harm
+        print(warning, file=sys.stderr, flush=True)
+    warnings: list[str] = []
+    if left:
+        warnings.append(
+            f"warning: not repeated, because `run` has no current result for them: "
+            f"{', '.join(left)}; give their command with "
+            f"`contract.py run {_slug_of(name)} IDS -- COMMAND`"
+        )
+    result = _run_jobs(repo, name, list(jobs.values()), warnings)
+    result.data["warnings"] = other_path + result.warnings
+    return result
+
+
+def _path_warnings(name: str, jobs: list[Job]) -> list[str]:
+    """Name the checks that last passed with another PATH and do not set it."""
+    now = _path_hash()
+    ids = [
+        criterion_id
+        for job in jobs
+        if job.path_hash not in ("", now) and not _sets_path(job.argv)
+        for criterion_id in job.ids
     ]
-    return _run_jobs(repo, name, list(jobs.values()), warnings if left else [])
+    if not ids:
+        return []
+    return [
+        f"warning: {', '.join(ids)}: PATH has changed since the check was given or "
+        "last passed, so other programs can answer; does it depend on that? Then put "
+        f"the right one into the command: `contract.py run {_slug_of(name)} IDS -- env "
+        "PATH=... COMMAND`"
+    ]
+
+
+def _sets_path(argv: list[str]) -> bool:
+    words = iter(argv)  # any() stops behind the first shell
+    return any(PurePosixPath(word).name in {"env", *SHELLS} for word in words) and any(
+        SETS_PATH_RE.search(word) for word in words
+    )
 
 
 def _own_output(
@@ -1413,6 +1651,24 @@ def _recorded(
     }
 
 
+def cut_commands(
+    repo: Repo, runs: dict[str, dict[str, Any]]
+) -> list[tuple[list[str], str, str]]:
+    """What ran where the evidence has only a part: (criteria, folder, command).
+
+    A command that can contain a password is left out."""
+    found: dict[tuple[str, str], list[str]] = {}
+    for criterion_id, run in runs.items():
+        argv, folder = run["argv"], run["folder"]
+        command = portable(repo, shlex.join(argv), folder)
+        complete = _short_command(repo, argv, folder) == _printable(command)
+        if complete or _has_secret(argv) or PASSWORD_RE.search(" ".join(argv)):
+            continue
+        lines = re.sub(r"[^\n\t]+", lambda m: _printable(m[0]), command)
+        found.setdefault((_printable(folder), lines), []).append(criterion_id)
+    return [(ids, *key) for key, ids in found.items()]
+
+
 def _changed_since(trees: Trees, run: dict[str, Any], now: dict[str, Any]) -> set[str]:
     try:
         trees.files(run["head"])
@@ -1422,29 +1678,67 @@ def _changed_since(trees: Trees, run: dict[str, Any], now: dict[str, Any]) -> se
 
 
 def check_proofs(
-    repo: Repo, name: str, contract: dict[str, Any], staged: bool
-) -> tuple[dict[str, str], list[str]]:
-    """Say which passed criteria `run` proved here, and warn when files changed."""
-    stored = load_runs(repo, name)
-    if not stored:
-        return {}, []
+    repo: Repo,
+    name: str,
+    contract: dict[str, Any],
+    staged: bool,
+    stored: dict[str, dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, set[str]], list[str]]:
+    """Say which passed criteria `run` proved here and which files changed after
+    evidence was given by hand, and warn when files changed."""
     runs = _recorded(contract, stored)
     passed = [c["id"] for c in contract["criteria"] if c["status"] == "passed"]
     ran = {i: runs[i] for i in passed if i in runs and runs[i]["exit"] == 0}
-    proofs = {i: "ran" if i in ran else "stated" for i in passed}
-    if not ran:
-        return proofs, []
+    proofs = {i: "ran" if i in ran else "stated" for i in passed} if stored else {}
+    by_hand = _recorded(contract, _load_stated(repo, name))
+    stated = {i: by_hand[i] for i in passed if i in by_hand and i not in ran}
+    earlier: dict[str, set[str]] = {}
+    if not ran and not stated:
+        return proofs, earlier, []
     try:
         changes = read_changes(repo)
-        trees = Trees(repo)
-        if staged:
-            return proofs, _staged_warnings(repo, name, ran, changes, trees)
+        trees = Trees(repo, _plan_file(repo, name))
         now = tested_state(repo, changes)
         output = _own_output(stored, changes, now, trees)
-        changed = {i: _changed_since(trees, ran[i], now) - output for i in ran}
-        return proofs, _changed_warnings(name, ran, changed)
+        if staged:
+            warnings = _staged_warnings(repo, name, ran, changes, trees)
+        else:
+            since = {i: _changed_since(trees, ran[i], now) - output for i in ran}
+            warnings = _changed_warnings(name, ran, since)
+        for criterion in contract["criteria"]:
+            if then := stated.get(criterion["id"]):
+                changed = _changed_since(trees, then, now) - output
+                if staged:
+                    changed &= _changed_in_commit(trees, then, changes)
+                earlier[criterion["id"]] = _outdating(criterion, changed)
+        return proofs, earlier, warnings + _stated_warnings(earlier)
     except ContractError as exc:
-        return proofs, [f"warning: cannot tell whether files changed: {exc}"]
+        return proofs, {}, [f"warning: cannot tell whether files changed: {exc}"]
+
+
+def _outdating(criterion: dict[str, Any], changed: set[str]) -> set[str]:
+    """The changed files after which a statement can be wrong."""
+    if changed and _for(criterion) == ["environment"]:
+        return _environment_files(changed) | (changed & {UNKNOWN_FILES})
+    return {path for path in changed if not _is_documentation(path)}
+
+
+def _changed_in_commit(
+    trees: Trees, then: dict[str, Any], changes: Changes
+) -> set[str]:
+    """Files of the staged change that differ from how they were then."""
+    index = {"head": changes.head, "files": changes.staged}
+    return _changed_since(trees, then, index) & {*changes.staged, UNKNOWN_FILES}
+
+
+def _stated_warnings(earlier: dict[str, set[str]]) -> list[str]:
+    # Other words than for `run`: next_step.py must not ask to repeat these checks.
+    return [
+        f"warning: {', '.join(ids)} {'was' if len(ids) == 1 else 'were'} stated "
+        f"before these files changed: {names}; does it still hold? Then repeat `set`, "
+        "or say in the final answer that it was seen on an earlier version"
+        for ids, names in _by_files(earlier)
+    ]
 
 
 def _names(paths: set[str]) -> str:
@@ -1549,7 +1843,7 @@ def _seen_unstaged(
 
 
 def _validate_stored_text(contract: dict[str, Any]) -> None:
-    """A hand-edited contract must not carry private text into a commit either."""
+    """A hand-edited contract must not carry a secret into a commit either."""
     validate_text(contract["title"], "title")
     for key, what in PLAN_LISTS.items():
         for number, item in enumerate(contract.get(key, []), 1):
@@ -1560,7 +1854,7 @@ def _validate_stored_text(contract: dict[str, Any]) -> None:
                 validate_text(item[key], f"{item['id']} {key}")
 
 
-def cmd_report(repo: Repo, ref: str, staged: bool) -> Result:
+def cmd_report(repo: Repo, ref: str, staged: bool, short: bool = False) -> Result:
     warnings = []
     if staged:
         if not repo.is_git:
@@ -1579,23 +1873,26 @@ def cmd_report(repo: Repo, ref: str, staged: bool) -> Result:
     else:
         name, contract = _load_worktree(repo, ref)
     _validate_stored_text(contract)
-    proofs, proof_warnings = check_proofs(repo, name, contract, staged)
-    warnings += proof_warnings
+    stored = load_runs(repo, name)
+    proofs, earlier, found = check_proofs(repo, name, contract, staged, stored)
+    warnings += found
     gaps = plan_gaps(contract)
     try:
         gaps += environment_gaps(repo, contract, staged)
-    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
-        reason = _printable(f"{type(exc).__name__}: {exc}")
+    except ContractError as exc:
         warnings.append(
-            f"warning: cannot tell whether {ENVIRONMENT_FILE} still holds: {reason}"
+            f"warning: cannot tell whether {ENVIRONMENT_FILE} still holds: {exc}"
         )
     done = is_done(contract, gaps)
-    text = render_report(contract, _rel(name), staged, proofs, gaps)
+    shown = (contract, _rel(name), staged, proofs, gaps)
+    text = render_report(*shown, cut_commands(repo, _recorded(contract, stored)))
     data = {"ok": done, "path": _rel(name), "staged": staged, "warnings": warnings}
     data.update(_summary(contract, gaps))
     data["criteria"] = contract["criteria"]
     data["proofs"] = proofs
     data["markdown"] = text
+    if short:
+        text = render_short(*shown, earlier)
     return Result(0 if done else 1, data, text, warnings)
 
 
@@ -1745,7 +2042,7 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
     if not dry_run:
         for rel in removed:
             (repo.root / rel).unlink()
-            for folder in (RUNS_DIR, NEXT_DIR):
+            for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR):
                 _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
     open_count = len(valid) - len(done)
     verb = "Would remove" if dry_run else "Removed"
@@ -1844,6 +2141,11 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument(
         "--staged", action="store_true", help="Check the copy in the Git index"
     )
+    report.add_argument(
+        "--short",
+        action="store_true",
+        help="A few lines for the final answer instead of Markdown",
+    )
     sub.add_parser("list", parents=[common], help="List contracts")
     prune = sub.add_parser(
         "prune", parents=[common], help="Delete finished, committed contracts"
@@ -1883,7 +2185,7 @@ def _usage_error(
 def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
     docs_start = None if args.no_docs_sources else start
     if args.source is None:
-        items = _short_items(args.criterion)
+        items = _short_items(repo, args.criterion)
         return cmd_new(repo, args.slug, args.title, items, None, args.issue, docs_start)
     plan = read_plan(args.source, {"title", "issue", "criteria", *PLAN_LISTS})
     issue = args.issue if args.issue is not None else plan.get("issue")
@@ -1897,7 +2199,7 @@ def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
     ):
         if not plan.get(key):
             raise ContractError(f"plan: {key!r} is missing, {meaning}: {PLAN_FORM}")
-    lists = plan_lists(plan)
+    lists = plan_lists(repo, plan)
     return cmd_new(
         repo, args.slug, plan["title"], lists["criteria"], lists, issue, docs_start
     )
@@ -1929,7 +2231,7 @@ def run(args: argparse.Namespace, command: list[str]) -> Result:
         ids = _split_ids(args.criterion_ids)
         return cmd_run(repo, args.contract, ids, command, start)
     if args.command == "report":
-        return cmd_report(repo, args.contract, args.staged)
+        return cmd_report(repo, args.contract, args.staged, args.short)
     if args.command == "list":
         return cmd_list(repo)
     with locked(repo):

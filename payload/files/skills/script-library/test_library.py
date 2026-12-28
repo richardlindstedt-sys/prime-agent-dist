@@ -184,6 +184,41 @@ class LibraryTests(unittest.TestCase):
                 )
                 library.shutil.rmtree(folder)
 
+    def test_a_script_of_one_project_may_name_folders_but_no_secrets(self) -> None:
+        paths = CODE + f"PLACES = '/home/jane/app {self.home}/x 10.1.2.3'\n"
+        self.save("only-here", self.project, code=paths)
+        self.assertIn("is ready for this project", self.run_main("check", "only-here"))
+        self.save(code=paths)
+        failed = self.run_main("check", "add-numbers", code=1)
+        self.assertIn("add.py:3 names a home folder", failed)
+        secret = CODE + f"TOKEN = '{'abc123' * 3}'\n"
+        for name, base in (("only-here", self.project), ("add-numbers", self.home)):
+            with self.subTest(name=name):
+                self.save(name, base, code=secret)
+                failed = self.run_main("check", name, code=1)
+                self.assertIn("add.py:3 looks like a secret", failed)
+
+    def test_a_script_that_moves_to_all_projects_is_checked_again(self) -> None:
+        paths = CODE + "PLACE = '/home/jane/app'\n"
+        own = self.save("only-here", self.project, code=paths)
+        self.run_main("check", "only-here")
+        shared = self.home / ".prime/agent/skills/only-here"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        own.rename(shared)
+        self.assertIn("(for all projects, changed or failed", self.run_main())
+        self.run_main("check", "only-here", code=1)
+        # The other way it stays checked, and so does one with an older stamp.
+        self.save()
+        self.run_main("check", "add-numbers")
+        folder = self.home / ".prime/agent/skills/add-numbers"
+        stamp = json.loads((folder / library.STAMP).read_text())
+        self.assertEqual(stamp.pop("for"), "all projects")
+        library.shutil.copytree(folder, own.with_name("add-numbers"))
+        self.assertIn("add-numbers (for this project, checked 2", self.run_main())
+        library.shutil.rmtree(own.with_name("add-numbers"))
+        (folder / library.STAMP).write_text(json.dumps(stamp))
+        self.assertIn("add-numbers (for all projects, checked 2", self.run_main())
+
     def test_descriptions_in_other_forms(self) -> None:
         for text, expected in (
             ('"Adds: two. Use when adding."', "Adds: two. Use when adding."),
