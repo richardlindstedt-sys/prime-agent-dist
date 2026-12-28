@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Tests for supply_chain.py. Fake scanners stand in for the real ones."""
 
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -22,7 +26,7 @@ import supply_chain  # noqa: E402
 
 # Each fake answers from a JSON file, and finds what the check plants on purpose.
 FAKE = r"""#!{python}
-import json, os, sys
+import hashlib, json, os, re, sys, time
 from pathlib import Path
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 version = {versions}[name]
@@ -34,16 +38,32 @@ with open({log!r}, "a") as log:
     log.write(json.dumps([name, args, sorted(os.environ)]) + "\n")
 if name == "betterleaks":
     if args[0] == "fs":
-        texts = {{p: p.read_bytes() for p in Path(args[1]).rglob("*") if p.is_file()}}
+        place = Path(args[1])
+        files = [place] if place.is_file() else place.rglob("*")
+        texts = {{p: p.read_bytes() for p in files if p.is_file()}}
         found = [
             {{
-                "rule_id": "token",
+                "rule_id": "private-key" if b"KEY" in text else "token",
                 "match": {{}} if p.suffix == ".p12" else {{"fingerprint": "b1"}},
                 "location": {{"path": str(p), "start_line": 2}},
             }}
             for p, text in texts.items()
             if b"TOKEN = " in text and plan["finds_binary"]
+            and not (b"UNSURE" in text and "--confidence=high" in args)
         ]
+        for p, text in texts.items():
+            for token in re.findall(rb"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+", text):
+                found.append(
+                    {{
+                        "rule_id": "jwt",
+                        "confidence": "high",
+                        "match": {{
+                            "value": token.decode(),
+                            "fingerprint": hashlib.sha256(token).hexdigest(),
+                        }},
+                        "location": {{"path": str(p), "start_line": 1}},
+                    }}
+                )
         if "--config" in args and plan["config"] == "binary":
             found = []
     else:
@@ -57,8 +77,15 @@ if name == "betterleaks":
     Path(args[args.index("--output") + 1]).write_text(json.dumps(report))
     sys.exit(1 if found else 0)
 if name == "syft":
-    parts = []
-    for purl, file in plan["parts"] if args[1].startswith("dir:") else []:
+    parts, read = [], plan["parts"] if args[1].startswith("dir:") else []
+    if read == "requirements":  # what the file in the scanned folder names
+        text = (Path(args[1][4:]) / "requirements.txt").read_text()
+        read = [
+            [f"pkg:pypi/{{line.replace('==', '@')}}", "requirements.txt"]
+            for line in text.split()
+            if "==" in line
+        ]
+    for purl, file in read:
         version = purl.rsplit("@", 1)[1] if "@" in purl else "UNKNOWN"
         place = {{"name": "syft:location:0:path", "value": "/" + file}}
         parts.append(
@@ -73,20 +100,35 @@ if name == "syft":
     bom = {{"bomFormat": "CycloneDX", "source": args[1], "components": parts}}
     Path(output).write_text(json.dumps(bom))
     sys.exit()
+time.sleep(plan["osv_seconds"])
 if plan["osv_exit"]:
     print("could not load db", file=sys.stderr)
     sys.exit(plan["osv_exit"])
+if plan["osv_kept"] is not None:  # the list cannot be downloaded, but one is kept
+    if "--download-offline-databases" in args:
+        print("unable to fetch OSV database: no network", file=sys.stderr)
+        sys.exit(127)
+    if not plan["osv_kept"]:
+        sys.exit(127)
+    print("Loaded PyPI local db from", plan["osv_kept"], file=sys.stderr)
 results = []
 for path in [args[i + 1] for i, a in enumerate(args) if a == "--lockfile"]:
     packages = []
     for part in json.loads(Path(path).read_text())["components"]:
         groups = plan["groups"].get(part["purl"], [])
         if "planted" in path and plan["finds_planted"]:
-            groups = [{{"ids": ["X-1"], "max_severity": "9.0"}}]
+            kind = "MAL-9" if part["purl"] in plan["malware"] else "X-1"
+            groups = [{{"ids": [kind], "max_severity": "9.0"}}]
         if groups:
-            info = {{"name": part["name"], "version": part["version"], "ecosystem": "E"}}
-            fixed = {{"package": info, "ranges": [{{"events": [{{"fixed": "9.9"}}]}}]}}
-            known = [{{"id": g["ids"][0], "affected": [fixed]}} for g in groups]
+            kind = plan["ecosystems"].get(part["purl"], "E")
+            own_fix, kind = kind == "E" or kind.endswith("+fix"), kind.removesuffix("+fix")
+            info = {{"name": part["name"], "version": part["version"], "ecosystem": kind}}
+            events = [{{"events": [{{"fixed": "9.9"}}]}}]
+            fixed = [{{"package": info, "ranges": events}}]
+            if not own_fix:  # Only a later release has a fix.
+                later = {{**info, "ecosystem": kind + "-later"}}
+                fixed = [{{"package": info, "ranges": []}}, {{"package": later, "ranges": events}}]
+            known = [{{"id": g["ids"][0], "affected": fixed}} for g in groups]
             packages.append(
                 {{"package": info, "groups": groups, "vulnerabilities": known}}
             )
@@ -103,8 +145,8 @@ def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
-    return subprocess.run(
-        ["git", *who, *args],
+    return subprocess.run(  # noqa: S603 - git with the arguments of a test
+        ["git", *who, *args],  # noqa: S607
         cwd=repo,
         env=env,
         check=True,
@@ -177,9 +219,15 @@ class CheckTests(Base):
             "parts": [ALPHA],
             "groups": {},
             "osv_exit": 0,
+            "osv_seconds": 0,
             "finds_planted": True,
+            # The advisories for the others were withdrawn.
+            "malware": [some[-1] for some in supply_chain.KNOWN_MALWARE.values()],
             "config": "",
             "finds_binary": True,
+            "osv_kept": None,
+            # By purl; another than E has a fix only in a later one, unless "+fix" ends it.
+            "ecosystems": {},
         }
         self.plan_file.write_text(json.dumps(plan | changes))
 
@@ -206,21 +254,27 @@ class CheckTests(Base):
         return git(self.repo, "rev-parse", "HEAD")
 
     def test_secrets_fail_without_showing_them(self):
+        # The value can also be in the name of a file, which --redact would change.
         leak = {
             "rule_id": "github-pat",
-            "match": {"value": "SECRET", "fingerprint": "f00"},
+            "confidence": "high",
+            "match": {"value": "SECRET", "full": "x = SECRET", "fingerprint": "f00"},
+            "component_sets": [{"components": [{"match": {"value": "SECRET"}}]}],
             "attributes": {"git.sha": "a" * 40},
-            "location": {"path": "a.py", "start_line": 3},
+            "location": {"path": "SECRET/a.py", "start_line": 3},
         }
         self.plan(leaks=[leak])
         code, out = self.run_check()
         self.assertEqual(code, 1)
-        expected = "github-pat in a.py:3, commit aaaaaaaaaaaa, fingerprint f00"
+        expected = "github-pat in SECRET/a.py:3, commit aaaaaaaaaaaa, fingerprint f00"
         self.assertIn(expected, out)
-        self.assertNotIn("SECRET", out)
-        self.assertTrue(
-            all("--redact" in args for args, _ in self.calls("betterleaks"))
-        )
+        self.assertEqual(out.count("SECRET"), 1, out)
+        for args, _ in self.calls("betterleaks"):
+            self.assertIn("--silent", args)
+            self.assertNotIn("--redact", args)
+        kept = supply_chain._without_value(leak)
+        self.assertEqual(kept["match"], {"fingerprint": "f00"})
+        self.assertNotIn("component_sets", kept)
         # A commit message is searched too, and has no path.
         for args, _ in self.calls("betterleaks"):
             if args[0] == "git":
@@ -244,6 +298,56 @@ class CheckTests(Base):
                     out.count("  1 of these have a comment such as"), count
                 )
                 self.assertIn("If it is none, add its fingerprint to .betterleaks", out)
+
+    def test_unsure_findings_in_tests_translations_and_samples_are_left_out(self):
+        def leak(path, rule="generic-password", **more):
+            place = {"path": path, "start_line": 1}
+            return {"rule_id": rule, "location": place, "attributes": {}, **more}
+
+        left = [
+            leak("tests/test_login.py", confidence="low"),
+            leak("items/tests.py", confidence="medium"),
+            leak("web/src/login.test.ts", confidence="low"),
+            leak("locales/de.json", confidence="low"),
+            leak("src/messages/de/auth.po", confidence="medium"),
+            leak(".env.example", confidence="low"),
+            leak("cypress/e2e/login.cy.ts", confidence="low"),
+            leak("e2e/auth.setup.ts", confidence="medium"),
+            leak("testdata/users.json", confidence="low"),
+            leak("fixtures/users.yaml", confidence="low"),
+            leak("lang/de/auth.php", confidence="low"),
+            leak("src/lang/de.json", confidence="low"),
+            leak("src/i18n/de.ts", confidence="low"),
+            leak(".env.dist", confidence="low"),
+            leak("example.env", confidence="low"),
+        ]
+        kept = [
+            leak("app/settings.py", confidence="low"),
+            leak("src/messages/mailer.ts", confidence="low"),
+            leak("tests/test_a.py", confidence="high"),
+            leak("tests/test_b.py"),
+            leak("tests/test_c.py", rule="github-pat", confidence="high"),
+            # A saved login has real tokens.
+            leak("playwright/.auth/user.json", confidence="low"),
+        ]
+        self.plan(leaks=left + kept)
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Secrets: 6 found in 1 commits", out)
+        self.assertIn(
+            "  15 left out: findings of a general rule that are not sure", out
+        )
+        self.assertIn(
+            "  left out: generic-password in locales/de.json:1, fingerprint", out
+        )
+        for item in kept:
+            self.assertIn(f"in {item['location']['path']}:1, commit", out)
+        self.plan(leaks=[leak(f"tests/t{n}.py", confidence="low") for n in range(25)])
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            (out.count("  left out: "), out.count("  ... 5 more")), (20, 1)
+        )
 
     def test_binary_files_are_searched_too(self):
         text = 'TOKEN = "x"\n'
@@ -371,9 +475,10 @@ class CheckTests(Base):
         # The remote does not exist yet, so everything is new to it.
         code, out = self.run_check("--outgoing", "origin")
         self.assertEqual(code, 0, out)
-        self.assertRegex(out, r"^Secrets: 0 found in [1-9]\d* commits\n")
+        self.assertRegex(out, r"(?m)^Secrets: 0 found in [1-9]\d* commits\n")
         self.assertIn("the remote did not answer", out)
-        self.assertEqual(self.calls("syft"), [])
+        # Also the file with the packages is new to it.
+        self.assertEqual(len(self.calls("syft")), 1)
         git(self.repo, "update-ref", "refs/remotes/origin/main", old)
         self.assertIn("in 0 commits", self.run_check("--outgoing", "origin")[1])
         git(self.repo, "checkout", "-q", "-b", "feature")
@@ -403,6 +508,7 @@ class CheckTests(Base):
                 self.plan(leaks=[leak | {"location": place}])
                 result, out = self.run_check("--outgoing", "origin")
                 self.assertEqual(result, code, out)
+        self.assertEqual(len(self.calls("syft")), 1)
         # Another remote may have none of it.
         self.plan(leaks=[{"rule_id": "x", "attributes": {"git.sha": old}}])
         self.assertEqual(self.run_check("--outgoing", "public")[0], 1)
@@ -558,6 +664,462 @@ class CheckTests(Base):
         said = f"--revision {first}..{self.head()} "
         self.assertIn(said, " ".join(self.calls("betterleaks")[-2][0]))
 
+    def state(self):
+        """What belongs to the user: files, index, branches, stash and objects."""
+        index = (self.repo / ".git/index").read_bytes()
+        names = [str(path) for path in sorted(self.repo.rglob("*"))]
+        return (
+            index,
+            names,
+            git(self.repo, "for-each-ref"),
+            git(self.repo, "stash", "list"),
+        )
+
+    def test_the_files_as_they_are_now(self):
+        secret = b"\0TOKEN = "
+        self.write(".gitignore", "ignored.bin\nrequirements-dev.txt\n")
+        self.write("gone.bin", "\0TOKEN = ")
+        self.commit()
+        old = self.head()
+        (self.repo / "gone.bin").unlink()
+        self.write("requirements-dev.txt", "gamma\n")
+        git(self.repo, "add", "-f", "requirements-dev.txt")  # so it is in the project
+        self.write("requirements.txt", "alpha==1.0\nbeta\n")
+        self.write("sub/new.py", "x")
+        # Git ignores the one in this project, and the other everywhere for this user.
+        (self.repo / "ignored.bin").write_bytes(secret)
+        (self.repo / "mine.bin").write_bytes(secret)
+        self.write("../ignore", "mine.bin\n")
+        self.write("../config", f"[core]\nexcludesFile = {self.base}/ignore\n")
+        before = self.state()
+        env = {"GIT_CONFIG_GLOBAL": str(self.base / "config")}
+        with mock.patch.dict(os.environ, env):
+            code, out = self.run_check("--worktree")
+            self.assertEqual(code, 1, out)
+            self.assertIn("1 found in 2 commits and the files as they are now\n", out)
+            self.assertIn(f"in gone.bin, commit {old[:12]}, fingerprint b1", out)
+            self.assertIn("A secret in the history is leaked", out)
+            self.assertNotIn("not committed", out)
+            for name in ("requirements.txt: beta", "requirements-dev.txt: gamma"):
+                self.assertIn(f"FAILED: packages not checked: {name};", out)
+            self.assertIn("NOT OK: the files as they are now\n", out)
+            self.assertIn("SBOM of the files: 1 pypi", out)
+            (self.repo / "sub/new.py").write_bytes(secret + b"2")
+            out = self.run_check("--worktree", "--since", old)[1]
+        self.assertIn("1 found in 0 commits and the files as they are now\n", out)
+        self.assertIn("token in sub/new.py, not committed, fingerprint b1", out)
+        self.assertIn("Take a secret that is not committed out of the file", out)
+        self.assertNotIn("A secret in the history is leaked", out)
+        self.assertEqual(self.state(), before)
+        # Without the option it is the commit, as before.
+        self.assertNotIn("requirements.txt: beta", self.run_check()[1])
+        for args in (("--commit", old), ("--outgoing", "origin")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_check("--worktree", *args)
+
+    def test_a_repository_without_a_commit(self):
+        shutil.rmtree(self.repo / ".git")
+        out = self.run_check()[1]
+        self.assertIn(f"ERROR: {self.repo} is in no Git repository. Go to", out)
+        git(self.repo, "init", "-q", "-b", "main")
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        said = "There is no commit yet, so this checks the files as they are now.\n"
+        self.assertTrue(out.startswith(said), out)
+        self.assertIn("OK: the files as they are now\n", out)
+        self.assertEqual(git(self.repo, "count-objects"), "0 objects, 0 kilobytes")
+        (self.repo / "key.bin").write_bytes(b"\0TOKEN = ")
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("token in key.bin, not committed, fingerprint b1", out)
+        git(self.repo, "init", "-q", "other")
+        self.write("other/x")
+        code, out = self.run_check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("ERROR: Git cannot read the files as they are now: err", out)
+        self.assertIn("'other/' does not have a commit checked out", out)
+        self.assertIn(" in .gitignore, then repeat this\n", out)
+        # A push is about commits.
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual((code, out.count("commit first")), (2, 1), out)
+        for option in ("--commit", "--since"):
+            code, out = self.run_check(option, "v9")
+            self.assertEqual(code, 2)
+            self.assertIn("ERROR: this repository has no commit v9; `git log", out)
+
+    def test_a_push_checks_the_packages_only_when_it_changes_them(self):
+        self.write("samples/pyproject.toml", '[project]\ndependencies = ["beta"]\n')
+        self.commit()
+        url = self.remote("shared.git")
+        git(self.repo, "remote", "add", "origin", url)
+        git(self.repo, "push", "-q", "origin", "main")
+        bad = {ALPHA[0]: [{"ids": ["GHSA-1"], "max_severity": "9.0"}]}
+        self.plan(groups=bad)
+        self.write("app.py", "x")
+        self.commit()
+        # An old package with a new vulnerability does not stop other work.
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual((code, self.log.read_text().count("syft")), (0, 0), out)
+        self.assertNotIn("packages", out)
+        why = "These commits change requirements.txt, so the packages are checked too."
+        self.write("requirements.txt", "alpha==1.0\n# more\n")
+        self.commit()
+        # The remote has this version already, so it does not stop the push. A project
+        # without this check only learns how many there are.
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual((code, out.count(why)), (0, 1), out)
+        said = "  1 more that the remote has already. They do not stop the push.\n"
+        self.assertIn(said, out)
+        self.assertEqual(out.count("supply_chain.py setup` adds this check"), 1, out)
+        self.assertNotIn("alpha 1.0", out)
+        self.assertNotIn("stops on them", out)
+        # A project with this check gets them listed.
+        self.write("scripts/supply_chain.py", "")
+        self.commit()
+        out = self.run_check("--outgoing", "origin")[1]
+        self.assertIn(
+            "\n    vulnerable: alpha 1.0 (E): 9.0, GHSA-1, fixed in 9.9\n", out
+        )
+        self.assertIn("The check without --outgoing stops on them:", out)
+        git(self.repo, "rm", "-q", "scripts/supply_chain.py")
+        self.commit()
+        # Malware stops it in any package, and a vulnerable version that it brings in.
+        self.plan(groups={ALPHA[0]: [{"ids": ["MAL-1"], "max_severity": ""}]})
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: malware: alpha 1.0", out)
+        newer = {"pkg:pypi/alpha@2.0": [{"ids": ["GHSA-2"], "max_severity": "9.0"}]}
+        self.plan(parts="requirements", groups=bad | newer)
+        self.write("requirements.txt", "alpha==2.0\n")
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: vulnerable: alpha 2.0", out)
+        self.assertNotIn("alpha 1.0", out)
+        # What nobody knows to be bad is only named, also in a project file that the
+        # push changes: a project can do without a lock file.
+        self.plan()
+        self.write(
+            "samples/pyproject.toml", '[project]\ndependencies = ["beta", "c"]\n'
+        )
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 0, out)
+        said = (
+            "  Lock files or settings for safe installs are missing; `python3 ~/.prime"
+        )
+        self.assertIn(said, out)
+        self.assertNotIn("stops on this", out)
+        # The exact version of a malicious package is found without a lock file.
+        self.plan(groups={"pkg:pypi/beta@6.6.6": [{"ids": ["MAL-1"]}]})
+        self.write(
+            "samples/pyproject.toml", '[project]\ndependencies = ["beta==6.6.6"]\n'
+        )
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: malware: beta 6.6.6", out)
+        # A project with this check gets each line.
+        self.plan()
+        self.write("scripts/supply_chain.py", "")
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 0, out)
+        said = (
+            "  the check without --outgoing stops on this: packages not checked: samp"
+        )
+        self.assertIn(said, out)
+        # A merge brings nothing that the remote does not have, except its own changes.
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.repo, "checkout", "-q", "-b", "feature", "HEAD~1")
+        self.write("other.py", "x")
+        self.commit()
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        self.assertNotIn("packages", self.run_check("--outgoing", "origin")[1])
+        self.write("requirements.txt", "alpha==1.0\n# mixed\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--amend", "--no-edit")
+        self.assertIn(why, self.run_check("--outgoing", "origin")[1])
+
+    def test_a_push_does_not_wait_for_the_list_of_vulnerabilities(self):
+        empty = self.remote("empty.git")
+        self.plan(osv_exit=127)
+        code, out = self.run_check("--outgoing", empty)
+        self.assertEqual(code, 2, out)
+        self.assertIn("reaches osv-vulnerabilities.storage.googleapis.com, then", out)
+        self.plan(osv_seconds=30)
+        with mock.patch.object(supply_chain, "PUSH_SECONDS", 1):
+            code, out = self.run_check("--outgoing", empty)
+        self.assertEqual(code, 2, out)
+        self.assertIn("Run this check once without `--outgoing`: it waits long", out)
+        # A secret stops a push also when the packages could not be checked.
+        leak = {"rule_id": "x", "attributes": {"git.sha": self.head()}}
+        self.plan(osv_exit=127, leaks=[leak])
+        code, out = self.run_check("--outgoing", empty)
+        self.assertEqual((code, out.count("\nERROR: ")), (1, 1), out)
+        self.assertIn("FAILED: secret: x", out)
+
+    def test_a_change_is_judged_by_the_packages_that_it_brings(self):
+        bad = [{"ids": ["GHSA-1"], "max_severity": "9.0"}]
+        groups = {"pkg:pypi/alpha@1.0": bad, "pkg:pypi/beta@2.0": bad}
+        self.plan(parts="requirements", groups=groups)
+        # The last commit has a vulnerable package already; the change adds another.
+        self.write("requirements.txt", "alpha==1.0\nbeta==2.0\n")
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: vulnerable: beta 2.0", out)
+        self.assertNotIn("FAILED: vulnerable: alpha", out)
+        said = "  1 more that HEAD has already. They do not stop this."
+        self.assertIn(f"{said} The check without --worktree stops on them:\n", out)
+        self.write("requirements.txt", "alpha==1.0\n# only a comment\n")
+        self.assertEqual(self.run_check("--worktree")[0], 0)
+        # Malware counts in any package; the commit itself is judged in full.
+        self.assertEqual(self.run_check()[0], 1)
+        self.plan(
+            parts="requirements", groups={"pkg:pypi/alpha@1.0": [{"ids": ["MAL-1"]}]}
+        )
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: malware: alpha 1.0", out)
+        # Without a commit, everything is new.
+        shutil.rmtree(self.repo / ".git")
+        git(self.repo, "init", "-q", "-b", "main")
+        self.plan(parts="requirements", groups=groups)
+        self.assertIn("FAILED: vulnerable: alpha 1.0", self.run_check("--worktree")[1])
+
+    def test_an_update_that_fixes_only_some_vulnerabilities(self):
+        one, two = ({"ids": [f"GHSA-{n}"], "max_severity": "9.0"} for n in (1, 2))
+        groups = {
+            "pkg:pypi/alpha@1.0": [one, two],
+            "pkg:pypi/alpha@1.1": [one],
+            "pkg:pypi/alpha@1.2": [one, {"ids": ["GHSA-3"], "max_severity": "8.0"}],
+        }
+        self.plan(parts="requirements", groups=groups)
+        url = self.remote("shared.git")
+        git(self.repo, "remote", "add", "origin", url)
+        git(self.repo, "push", "-q", "origin", "main")
+        # The remote has GHSA-1 in alpha already: 1.1 fixes GHSA-2 and brings nothing.
+        self.write("requirements.txt", "alpha==1.1\n")
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 0, out)
+        said = (
+            "  1 more that HEAD has already. They do not stop this. The check without"
+        )
+        self.assertIn(said, out)
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 0, out)
+        self.assertIn("  1 more that the remote has already.", out)
+        # A version with a vulnerability that the remote's does not have stops it.
+        self.write("requirements.txt", "alpha==1.2\n")
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "FAILED: vulnerable: alpha 1.2 (E): 8.0, GHSA-3, fixed in 9.9", out
+        )
+        self.assertNotIn("FAILED: vulnerable: alpha 1.2 (E): 9.0, GHSA-1", out)
+
+    def test_a_push_leaves_out_packages_that_the_project_does_not_want_checked(self):
+        url = self.remote("shared.git")
+        git(self.repo, "remote", "add", "origin", url)
+        git(self.repo, "push", "-q", "origin", "main")
+        bad = [{"ids": ["GHSA-1"], "max_severity": "9.0"}]
+        self.plan(parts="requirements", groups={"pkg:pypi/alpha@2.0": bad})
+        text = "# Environment\n\n- Not wanted: linter, vulnerability scan (old tools)\n"
+        self.write("ENVIRONMENT.md", text)
+        self.write("requirements.txt", "alpha==2.0\n")
+        self.commit()
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 0, out)
+        said = "so the packages are checked for malware, not for vulnerabilities: ENVIR"
+        self.assertIn(said, out)
+        self.assertIn("  1 known vulnerabilities are not shown\n", out)
+        self.assertNotIn("GHSA-1", out)
+        # Malware stops the push all the same.
+        malware = [{"ids": ["MAL-1"], "max_severity": ""}]
+        self.plan(parts="requirements", groups={"pkg:pypi/alpha@2.0": malware})
+        code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: malware: alpha 2.0", out)
+        # A run without --outgoing checks them; so does a push without that line.
+        self.plan(parts="requirements", groups={"pkg:pypi/alpha@2.0": bad})
+        self.assertEqual(self.run_check()[0], 1)
+        for text in (
+            "Not wanted: secret scan\n",
+            "Not wanted: vulnerability scan for docs\n",
+            "Kept as it is: vulnerability scan\n",
+            "We want a vulnerability scan.\n",
+        ):
+            with self.subTest(text=text):
+                self.write("ENVIRONMENT.md", text)
+                self.commit()
+                self.assertEqual(self.run_check("--outgoing", "origin")[0], 1)
+
+    def test_a_list_of_vulnerabilities_that_was_kept_can_do(self):
+        kept = self.base / "cache/osv/osv-scalibr/PyPI/all.zip"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"")
+        self.plan(osv_kept=str(kept))
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        self.assertRegex(
+            out, r"  the list of vulnerabilities is from [-\d]+ [:\d]+; it could not be"
+        )
+        week = (datetime.now() - timedelta(days=8)).timestamp()
+        os.utime(kept, (week, week))
+        code, out = self.run_check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("unable to fetch OSV database", out)
+        self.plan(osv_kept="")
+        self.assertEqual(self.run_check()[0], 2)
+
+    def test_a_requirements_file_without_the_packages_they_bring(self):
+        said = "  requirements.txt: only the packages that it names were checked, not"
+        self.assertIn(said, self.run_check()[1])
+        self.write("requirements.txt", "alpha==1.0\n    # via beta\n")
+        self.commit()
+        self.assertNotIn(said, self.run_check()[1])
+
+    def test_a_staged_secret_is_found_before_the_commit(self):
+        (self.repo / "key.bin").write_bytes(b"\0TOKEN = ")
+        git(self.repo, "add", "key.bin")
+        (self.repo / "key.bin").write_bytes(b"\0clean")
+        before = self.state()
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 found in 1 commits and the files as they are now\n", out)
+        said = "token in key.bin, staged with `git add`, not committed, fingerprint b1"
+        self.assertIn(said, out)
+        self.assertIn("So stage the file again with `git add <file>`, or unstage", out)
+        self.assertEqual(self.state(), before)
+
+    def test_an_image_waits_for_the_fixes_of_its_distribution(self):
+        purls = ["pkg:deb/debian/glibc@2.36-9?distro=debian-12", "pkg:pypi/alpha@1.0"]
+        bad = [{"ids": ["DEBIAN-CVE-1"], "max_severity": "9.8"}]
+        self.plan(
+            parts=[[purl, "requirements.txt"] for purl in purls],
+            groups=dict.fromkeys(purls, bad),
+            ecosystems={purls[0]: "Debian:12", purls[1]: "PyPI"},
+        )
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        said = (
+            "  1 more in packages of a Linux distribution that has no fix for them yet."
+        )
+        self.assertIn(f"{said} They do not stop this.", out)
+        self.assertIn(
+            "\n    glibc 2.36-9 (Debian:12): 9.8, DEBIAN-CVE-1, no fix yet\n", out
+        )
+        self.assertIn(
+            "FAILED: vulnerable: alpha 1.0 (PyPI): 9.8, DEBIAN-CVE-1, no fix", out
+        )
+        self.assertNotIn("The Linux distribution of the image has these fixes", out)
+        # A fix of the image's own release counts.
+        self.plan(
+            parts=[[purls[0], "requirements.txt"]],
+            groups={purls[0]: bad},
+            ecosystems={purls[0]: "Debian:12+fix"},
+        )
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        said = (
+            "FAILED: vulnerable: glibc 2.36-9 (Debian:12): 9.8, DEBIAN-CVE-1, fixed in"
+        )
+        self.assertIn(said, out)
+        self.assertIn("The Linux distribution of the image has these fixes", out)
+
+    def test_malware_has_its_own_advice(self):
+        groups = [{"ids": ["MAL-1", "GHSA-1"], "max_severity": ""}]
+        self.plan(groups={ALPHA[0]: groups})
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        said = "FAILED: malware: alpha 1.0 (E): MAL-1, GHSA-1, fixed in 9.9. Remove it."
+        self.assertIn(said, out)
+        self.assertIn("replace every secret that this computer could read", out)
+        self.assertNotIn("Update what is vulnerable", out)
+        self.plan(groups={ALPHA[0]: [{"ids": ["GHSA-1"], "max_severity": "9"}]})
+        out = self.run_check()[1]
+        self.assertIn("  Update what is vulnerable. Is there no fix", out)
+        self.assertNotIn("malware", out)
+        # A list without malware finds none.
+        self.plan(malware=[])
+        code, out = self.run_check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("missed known malware (pypi): pkg:pypi/lightning@2.6.2, ", out)
+
+    def test_the_settings_of_the_package_manager_count(self):
+        self.write("web/package.json", '{"dependencies": {"beta": "1"}}')
+        self.commit()
+        self.plan(parts=[ALPHA, ["pkg:npm/beta@1.0.0", "web/package-lock.json"]])
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        said = "unsafe installs: web/package-lock.json: set `{}` in web/{}"
+        for line, file in (
+            ("min-release-age=3", ".npmrc"),
+            ("strict-allow-scripts=true", ".npmrc"),
+            ("engine-strict=true", ".npmrc"),
+            ('"engines": {"npm": ">=11.16"}', "package.json"),
+        ):
+            self.assertIn(f"FAILED: {said.format(line, file)}", out)
+        self.assertIn(
+            "`npm ci --ignore-scripts`. Then `npm install-scripts ls` lists", out
+        )
+        self.assertEqual(self.run_check("--unlocked-ok", "web")[0], 0)
+        code, out = self.run_check("--outgoing", self.remote("empty.git"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("  Lock files or settings for safe installs are missing", out)
+        settings = "min-release-age=3\nstrict-allow-scripts=true\nengine-strict=true\n"
+        self.write("web/.npmrc", settings)
+        manifest = {"dependencies": {"beta": "1"}, "engines": {"npm": ">=11.16"}}
+        self.write("web/package.json", json.dumps(manifest))
+        self.commit()
+        code, out = self.run_check()
+        self.assertEqual((code, out.lower().count("unsafe")), (0, 0), out)
+
+    def test_a_native_build_that_nobody_decided_on(self):
+        settings = "min-release-age=3\nstrict-allow-scripts=true\nengine-strict=true\n"
+        self.write(".gitignore", "node_modules/\n")
+        self.write("web/.npmrc", settings)
+        manifest = {
+            "dependencies": {"better-sqlite3": "13"},
+            "engines": {"npm": ">=11.16"},
+            "allowScripts": {"bcrypt": False},
+        }
+        self.write("web/package.json", json.dumps(manifest))
+        # npm leaves out hasInstallScript for a package that only has a binding.gyp.
+        installed = ["better-sqlite3", "@x/native", "node-gyp", "bcrypt"]
+        packages = {f"node_modules/{name}": {} for name in installed}
+        packages["node_modules/bcrypt"] = {"hasInstallScript": True}
+        self.write("web/package-lock.json", json.dumps({"packages": packages}))
+        self.commit()
+        lock = "web/package-lock.json"
+        self.plan(parts=[ALPHA, ["pkg:npm/better-sqlite3@13.2.0", lock]])
+        for folder, scripts in (
+            ("better-sqlite3", {"build-release": "node-gyp rebuild"}),
+            ("@x/native", {}),
+            ("bcrypt", {"install": "node-gyp-build"}),  # strict-allow-scripts stops it
+            ("node-gyp/test/fixtures/a", {}),  # no package of its own
+        ):
+            name = folder.split("/test/")[0]
+            self.write(f"web/node_modules/{folder}/binding.gyp", "{}")
+            data = {"name": name, "scripts": scripts}
+            self.write(f"web/node_modules/{folder}/package.json", json.dumps(data))
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 1, out)
+        said = (
+            "unsafe installs: web/package-lock.json: {} builds native code at `npm ci`"
+        )
+        for name in ("better-sqlite3", "@x/native"):
+            self.assertIn(f"FAILED: {said.format(name)} without asking", out)
+        self.assertEqual(out.count("builds native code"), 2, out)
+        # The full check is about the commit, which has no node_modules.
+        self.assertEqual(self.run_check()[0], 0)
+        manifest["allowScripts"] |= {"better-sqlite3@13.2.0": False, "@x/native": True}
+        self.write("web/package.json", json.dumps(manifest))
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 0, out)
+
     def test_the_projects_own_package_is_not_looked_up(self):
         self.write("package.json", '{"name": "App", "version": "1.0.0"}')
         self.write("tests/fixture/package.json", '{"name": "beta", "version": "0.1"}')
@@ -567,9 +1129,16 @@ class CheckTests(Base):
         parts = [ALPHA, *([purl, "package-lock.json"] for purl in purls)]
         self.plan(parts=parts, groups=dict.fromkeys(purls, bad))
         out = self.run_check()[1]
-        self.assertNotIn("vulnerable: app", out)
+        self.assertNotIn(": app 1.0.0", out)
         # A sample that has the name of a real package does not hide that one.
-        self.assertIn("vulnerable: beta 2.0.0", out)
+        self.assertIn("malware: beta 2.0.0", out)
+        # Yarn gives this version to each package of the workspace.
+        yarn = ("pkg:npm/yarn@0.0.0-use.local", "pkg:npm/yarn@1.0.0")
+        for purl, code in zip(yarn, (0, 1), strict=True):
+            self.plan(parts=[ALPHA, [purl, "x/yarn.lock"]], groups={purl: bad})
+            self.write("x/yarn.lock", "")
+            result, out = self.run_check()
+            self.assertEqual(result, code, out)
 
     def test_an_exception_needs_a_reason_and_ends(self):
         self.plan(groups={ALPHA[0]: [{"ids": ["GHSA-1"], "max_severity": "9.0"}]})
@@ -620,6 +1189,267 @@ class CheckTests(Base):
         code, out = self.run_check("--artifact", "dist/typo.tar")
         self.assertEqual((code, len(self.calls("syft"))), (2, before))
         self.assertIn("there is no dist/typo.tar", out)
+
+    def test_an_artifact_is_searched_for_secrets(self):
+        page = self.base / "dist/assets"
+        page.mkdir(parents=True)
+        self.assertEqual(self.run_check("--artifact", str(page.parent))[0], 0)
+        for name in ("index-a1.js", "index-b2.js"):
+            (page / name).write_text('TOKEN = "x"')
+        found = "secret in the artifact: token in"
+        whole, one = str(page.parent), str(page / "index-a1.js")
+        for artifact, place in (
+            (whole, "assets/index-a1.js:2 and 1 more places"),
+            (one, "index-a1.js:2"),
+        ):
+            with self.subTest(artifact=artifact):
+                code, out = self.run_check("--artifact", artifact)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"Secrets in {artifact}: 1 found", out)
+                # The scanner does not sort the files.
+                said = out.replace("index-b2", "index-a1")
+                self.assertIn(f"FAILED: {found} {place}, fingerprint b1\n", said)
+                self.assertIn("publishable key? Then add its fingerprint to .bett", out)
+        # What a build and a compiled program always contain is no secret.
+        self.write("../made/manifest.json", 'TOKEN = "UNSURE"')
+        self.write("../made/program", "\0ELF TOKEN = KEY")
+        made = str(self.base / "made")
+        self.assertEqual(self.run_check("--artifact", made)[0], 0)
+        self.write("../made/server.pem", "TOKEN = KEY")
+        code, out = self.run_check("--artifact", made)
+        self.assertEqual(code, 1, out)
+        self.assertIn("secret in the artifact: private-key in server.pem:2, ", out)
+        # A finding that is only about the kind of file has the Git ID of that file.
+        (page / "a.p12").write_text("TOKEN = ")
+        key = git(self.repo, "hash-object", str(page / "a.p12"))
+        self.write(".betterleaksignore", "# publishable\nb1\n")
+        self.commit()
+        code, out = self.run_check("--artifact", whole)
+        self.assertEqual((code, out.count("FAILED")), (1, 1), out)
+        self.assertIn(f"{found} assets/a.p12:2, fingerprint {key}\n", out)
+        self.write(".betterleaksignore", f"b1\n{key}\n")
+        self.commit()
+        code, out = self.run_check("--artifact", whole)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Secrets in {whole}: 0 found", out)
+        out = self.run_check("--artifact", "docker:app")[1]
+        said = "docker:app is no file or folder, so not searched for secrets"
+        self.assertIn(said, out)
+
+    def test_values_of_the_env_files_in_an_artifact(self):
+        def jwt(role):
+            body = base64.urlsafe_b64encode(json.dumps({"role": role}).encode())
+            return f"eyJhbGciOiJIUzI1NiJ9.{body.decode().rstrip('=')}.c2lnbmF0dXJl"
+
+        database = "postgresql://owner:npg_s3cr3t@db.example.com/app"
+        values = {
+            "VITE_SUPABASE_URL": "https://abc.supabase.co",
+            "VITE_SUPABASE_ANON_KEY": "anon-key-value-1234",
+            "VITE_APP_TITLE": "A title that is no secret",
+            "VITE_DATABASE_URL": database,
+            "VITE_RESEND_API_KEY": "re_123456789abcdef",
+            "VITE_SHORT_KEY": "1234567",
+        }
+        # Git ignores it, but the build reads it.
+        self.write(".gitignore", "*.local\n")
+        self.write(
+            "web/.env.production.local",
+            "".join(f"{k}={v}\n" for k, v in values.items()),
+        )
+        self.write("web/.env.example", "VITE_OTHER_KEY=placeholder-value\n")
+        self.commit()
+        page = self.base / "dist/assets"
+        page.mkdir(parents=True)
+        bundle = " ".join([*values.values(), "placeholder-value", jwt("anon")])
+        (page / "index.js").write_text(bundle)
+        code, out = self.run_check("--artifact", str(page.parent))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"Secrets in {page.parent}: 2 found", out)
+        fingerprint = hashlib.sha256(database.encode()).hexdigest()
+        said = (
+            "secret in the artifact: VITE_DATABASE_URL of web/.env.production.local in"
+        )
+        self.assertIn(f"{said} assets/index.js, fingerprint {fingerprint}\n", out)
+        self.assertIn("VITE_RESEND_API_KEY of web/.env.production.local in ", out)
+        self.assertNotIn(database, out)
+        # A service_role key must never reach the browser.
+        (page / "index.js").write_text(jwt("service_role"))
+        code, out = self.run_check("--artifact", str(page.parent))
+        self.assertEqual(code, 1, out)
+        self.assertIn("jwt (a Supabase service_role key: it must never reach", out)
+        # An exception counts for the value, as for the scanner.
+        self.write(".betterleaksignore", f"{fingerprint}\n")
+        self.commit()
+        (page / "index.js").write_text(database)
+        self.assertEqual(self.run_check("--artifact", str(page.parent))[0], 0)
+
+    def test_values_that_every_browser_gets_are_no_secrets(self):
+        values = {
+            "VITE_FIREBASE_API_KEY": "AIza" + "a1B2c3D4e5" * 3 + "xyz12",
+            "VITE_FIREBASE_AUTH_DOMAIN": "my-shop-1234.firebaseapp.com",
+            "VITE_SENTRY_DSN": f"https://{'e3' * 16}@o45071.ingest.de.sentry.io/45071234",
+            "VITE_POSTHOG_KEY": "phc_SVSlaFNOR665zBseJDjCZaSb5zeOx50fW1iNLBoulBD",
+            "VITE_RECAPTCHA_SITE_KEY": "6LcAbCdEfGhIjKlMnOpQrStUvWxYz0123456789a",
+            "VITE_AUTH_PROVIDER": "supabase",
+            "DB_PASSWORD": "pass" + "word",
+        }
+        self.write(".env", "".join(f"{k}={v}\n" for k, v in values.items()))
+        page = self.base / "dist"
+        page.mkdir()
+        (page / "index.js").write_text(
+            '<input type="password"> ' + " ".join(values.values())
+        )
+        code, out = self.run_check("--artifact", str(page))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Secrets in {page}: 0 found", out)
+        self.assertEqual(out.count("  left out: "), len(values), out)
+        for name, why in (
+            ("VITE_FIREBASE_API_KEY", "a Google API key for the browser, public when"),
+            ("VITE_FIREBASE_AUTH_DOMAIN", "its name says that it is public"),
+            ("VITE_SENTRY_DSN", "a Sentry DSN, which is public"),
+            ("VITE_POSTHOG_KEY", "a PostHog project key, which is public"),
+            ("VITE_RECAPTCHA_SITE_KEY", "its name says that it is public"),
+            ("VITE_AUTH_PROVIDER", "its name does not say that it is a secret"),
+            ("DB_PASSWORD", "a word, not a random value"),
+        ):
+            self.assertIn(f"  left out: {name} of .env in index.js: {why}", out)
+        # A random value in the same place is a secret.
+        self.write(".env", "DB_PASSWORD=" + "s3cr3t-" + "Value-42x\n")
+        (page / "index.js").write_text("s3cr3t-Value-42x")
+        self.assertEqual(self.run_check("--artifact", str(page))[0], 1)
+
+    def test_secrets_that_look_like_public_values(self):
+        def value(start, size):
+            return (
+                start
+                + "".join(f"{n % 10}{chr(97 + n % 26)}" for n in range(size))[:size]
+            )
+
+        secrets = {
+            "VITE_DATABASE_URL": "postgresql://owner:npg_Ab12Cd34Ef56@db.example.com/x",
+            "REDIS_URL": "redis://:pw8Hk2Lq9Zx@cache.example.com:6379/0",
+            "VITE_OPENAI_API_KEY": value("sk-proj-", 40),
+            "VITE_POSTHOG_PERSONAL_KEY": value("phx_", 40),
+            "VITE_STRIPE_SECRET_KEY": value("sk_live_", 30),
+            "VITE_GEMINI_API_KEY": value("AIza", 35),
+            "VITE_RECAPTCHA_SECRET_KEY": value("6Le", 37),
+            "VITE_ADMIN_TOKEN_ID": value("tk", 20),
+            # Frameworks put PUBLIC into the name of every variable for the browser.
+            "NEXT_PUBLIC_GEMINI_API_KEY": "AIza" + value("", 35)[1:] + "x",
+            # People choose such passwords.
+            "VITE_DB_PASSWORD": "Sommer" + "2024",
+            "VITE_ADMIN_PASSWORD": "correcthorse" + "batterystaple",
+            "VITE_ROOT_PASSWORD": "Sommer" + "2024!x",
+        }
+        public = {
+            "VITE_RECAPTCHA_SITE_KEY": value("6Lc", 37),
+            "VITE_FIREBASE_API_KEY": "AIza" + value("", 35)[::-1],
+            "NEXT_PUBLIC_FIREBASE_API_KEY": "AIza" + value("", 35)[::-1].upper(),
+            "DB_PASSWORD": "pass" + "word",
+            "PGPASSWORD": "post" + "gres",
+        }
+        self.write(
+            ".env", "".join(f"{k}={v}\n" for k, v in {**secrets, **public}.items())
+        )
+        page = self.base / "dist"
+        page.mkdir()
+        (page / "index.js").write_text(" ".join([*secrets.values(), *public.values()]))
+        code, out = self.run_check("--artifact", str(page))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"Secrets in {page}: {len(secrets)} found", out)
+        for name in secrets:
+            self.assertIn(
+                f"FAILED: secret in the artifact: {name} of .env in index.js", out
+            )
+        for name in public:
+            self.assertIn(f"  left out: {name} of .env in index.js: ", out)
+        self.assertIn(
+            "  A Google key for Firebase or Maps that is limited to your", out
+        )
+        # A web server gives an .env file to everyone who asks for it.
+        (page / "index.js").unlink()
+        self.write("../dist/.env", "X=1\n")
+        self.write("../dist/.env.example", "X=\n")
+        code, out = self.run_check("--artifact", str(page))
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "FAILED: secret in the artifact: an .env file in .env, finger", out
+        )
+        self.assertNotIn(".env.example", out)
+
+    def test_a_package_that_another_one_brings(self):
+        astro, dom = "pkg:npm/astro@7.5.3", "pkg:npm/domutils@3.2.2"
+        star = "pkg:pypi/starlette@0.1"
+        bad = [{"ids": ["GHSA-1"], "max_severity": "7.5"}]
+        self.write("package.json", '{"dependencies": {"astro": "7.5.3"}}')
+        self.write(
+            "pyproject.toml", '[project]\nname = "x"\ndependencies = ["fastapi"]\n'
+        )
+        # The lock files say which package brings which.
+        packages = {
+            "": {"dependencies": {"astro": "7.5.3"}},
+            "node_modules/astro": {"dependencies": {"svgo": "^4"}},
+            "node_modules/svgo": {"dependencies": {"css-select": "^6"}},
+            "node_modules/css-select": {"dependencies": {"domutils": "^3"}},
+            "node_modules/domutils": {},
+        }
+        self.write("package-lock.json", json.dumps({"packages": packages}))
+        uv = (
+            '[[package]]\nname = "x"\nsource = { editable = "." }\n'
+            'dependencies = [{ name = "fastapi" }]\n\n'
+            '[[package]]\nname = "fastapi"\ndependencies = [{ name = "starlette" }]\n'
+        )
+        self.write("uv.lock", uv)
+        self.commit()
+        parts = [
+            [astro, "package-lock.json"],
+            [dom, "package-lock.json"],
+            [star, "uv.lock"],
+        ]
+        groups = {dom: bad, star: bad}
+        self.plan(
+            parts=parts, groups=groups, ecosystems={dom: "npm+fix", star: "PyPI+fix"}
+        )
+        out = self.run_check("--unlocked-ok", ".")[1]
+        said = (
+            "  domutils comes with css-select (from astro > svgo). Does a newer version "
+            "of css-select not bring the fix?"
+        )
+        self.assertIn(said, out)
+        said = (
+            "  starlette comes with fastapi. Does a newer version of fastapi not bring"
+        )
+        self.assertIn(said, out)
+        npm = '"overrides": {"domutils": "^9.9"} in package.json, then `npm install`'
+        self.assertIn(
+            f"not bring the fix? Then add {npm}, and run the checks again", out
+        )
+        uv = 'override-dependencies = ["starlette>=9.9"] below `[tool.uv]` in pyproject'
+        self.assertIn(uv, out)
+        # Not for a package that the project asks for itself.
+        self.write("package.json", '{"dependencies": {"astro": "7", "domutils": "3"}}')
+        self.commit()
+        self.assertNotIn("domutils comes with", self.run_check()[1])
+        # Without what the lock file says, the line still gives the way.
+        self.write("package-lock.json", "{}")
+        self.write("package.json", '{"dependencies": {"astro": "7.5.3"}}')
+        self.commit()
+        out = self.run_check("--unlocked-ok", ".")[1]
+        said = "  domutils comes with another package. Does a newer version of that one"
+        self.assertIn(said, out)
+
+    def test_a_lock_file_of_another_form_names_no_way(self):
+        lock = self.repo / "uv.lock"
+        for text in (
+            "package = [1]\n",
+            'package = "x"\n',
+            '[[package]]\nname = "x"\ndependencies = "y"\n',
+            '[[package]]\nname = "x"\n[package.dev-dependencies]\ndev = "y"\n',
+            '[[package]]\nname = "x"\ndependencies = [1, { name = "y" }]\n',
+        ):
+            with self.subTest(text=text):
+                lock.write_text(text)
+                self.assertEqual(supply_chain._brought_by(lock, "y"), [])
 
     def test_a_shallow_clone_is_an_error(self):
         self.commit()
@@ -673,17 +1503,20 @@ class CheckTests(Base):
 # The project's command for all checks in each language: it notes how it was started,
 # and fails when a file "broken" is there.
 PYTHON_CHECK = """\
+# Runs all tests.
 import os, sys
 with open(os.environ["LOG"], "a") as log:
     print("check", *sys.argv[1:], file=log)
 sys.exit(os.path.exists("broken"))
 """
-SHELL_CHECK = 'echo "check $*" >>"$LOG"\ntest ! -e broken\n'
+SHELL_CHECK = '# Runs all tests.\necho "check $*" >>"$LOG"\ntest ! -e broken\n'
 NODE_CHECK = """\
+// Runs all tests.
 fs.appendFileSync(process.env.LOG, ["check", ...process.argv.slice(2)].join(" ") + "\\n");
 process.exit(fs.existsSync("broken") ? 1 : 0);
 """
 POWERSHELL_CHECK = """\
+# Runs all tests.
 param([switch]$Full)
 Add-Content $env:LOG ("check" + $(if ($Full) { " --full" }))
 exit [int](Test-Path broken)
@@ -740,8 +1573,8 @@ class HookTests(Base):
         env |= {"HOME": str(self.base), "POWERSHELL_TELEMETRY_OPTOUT": "1"}
         # It needs no ICU library then, which can be one of the user only.
         env |= {"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1"}
-        result = subprocess.run(
-            ["git", "push", *args],
+        result = subprocess.run(  # noqa: S603 - git with the arguments of a test
+            ["git", "push", *args],  # noqa: S607
             cwd=folder or self.repo,
             env=env | {"LOG": str(self.log), "PATH": path or os.environ["PATH"]},
             check=False,
@@ -1005,12 +1838,53 @@ class HookTests(Base):
         code, out = self.run_check("setup", "--hook")
         self.assertEqual(code, 1)
         self.assertIn(f"Run `chmod +x scripts/check`, {again}", out)
-        self.write("scripts/check.py")
+        self.write("scripts/check.py", "import subprocess  # runs pytest\n")
         code, out = self.run_check("setup", "--hook")
         self.assertEqual(code, 1)
         self.assertIn(f": scripts/check, scripts/check.py. Keep one, {again}", out)
         self.assertFalse((self.repo / ".githooks").exists())
         self.assertFalse((self.repo / "scripts/supply_chain.py").exists())
+        # This script knows a way to write one.
+        (self.repo / "scripts/check").unlink()
+        (self.repo / "scripts/check.py").unlink()
+        out = self.run_check("setup", "--hook")[1]
+        said = f"{again}. Or run `python3 ~/.prime/agent/skills/delivery-pipeline/pipel"
+        self.assertIn(said, out)
+
+    def test_a_helper_of_the_same_name_is_no_command_for_all_checks(self):
+        none = "there is no command for all checks"
+        health = '#!/bin/sh\ncurl -fsS "https://${1:?usage: check.sh <host>}/health"\n'
+        self.write("scripts/check.sh", health)
+        self.assertIn(none, supply_chain._check_command(self.repo)[1])
+        self.assertEqual(supply_chain._check_files(self.repo), [])
+        # It counts when it runs checks, knows --full, or the hook runs it.
+        for text in (
+            "#!/bin/sh\nset -eu\nnpm run lint\nnpm test\n",
+            '#!/bin/sh\n[ "$1" = --full ] && echo slow\n',
+            "#!/bin/sh\n./scripts/lint.sh\n",
+        ):
+            with self.subTest(text=text):
+                self.write("scripts/check.sh", text)
+                self.assertEqual(supply_chain._check_command(self.repo)[1], "")
+        self.write("scripts/check.sh", health)
+        self.write(".githooks/pre-push", "#!/bin/sh\nsh scripts/check.sh --full\n")
+        self.assertEqual(supply_chain._check_files(self.repo), ["scripts/check.sh"])
+        (self.repo / ".githooks/pre-push").unlink()
+        # A twin for Windows is no second command on Linux and macOS.
+        self.write("scripts/check.ps1", POWERSHELL_CHECK)
+        expected = ("pwsh -NoProfile -File scripts/check.ps1 -Full", "")
+        self.assertEqual(supply_chain._check_command(self.repo), expected)
+        self.write("scripts/check.sh", SHELL_CHECK)
+        self.assertEqual(
+            supply_chain._check_command(self.repo), ("sh scripts/check.sh --full", "")
+        )
+        # Without the exec bit, scripts/check says what to do.
+        self.write("scripts/check", "#!/bin/sh\n")
+        (self.repo / "scripts/check.sh").unlink()
+        (self.repo / "scripts/check.ps1").unlink()
+        self.assertIn(
+            "chmod +x scripts/check", supply_chain._check_command(self.repo)[1]
+        )
 
     def test_a_different_hook_stays(self):
         self.check_file("scripts/check", "#!/bin/sh\n", 0o755)
@@ -1041,9 +1915,80 @@ class HookTests(Base):
         self.hook.unlink()
         (self.repo / "scripts/check").unlink()
         check = self.repo / "scripts/check.sh"
-        check.write_bytes(b"#!/bin/sh -e\n# pr\xfcfe\n")
+        check.write_bytes(b"#!/bin/sh -e\n# pr\xfcfe\nmake test\n")
         self.run_check("setup", "--hook")
         self.assertIn("\n    sh -e scripts/check.sh --full\n", self.hook.read_text())
+
+    def test_an_older_copy_is_brought_up_to_date(self):
+        self.set_up()
+        # The hook as v0.9.0 to v0.10.2 wrote it.
+        now = (
+            "# run all checks of the project. When these commits change a file that "
+            "names packages,\n# the packages are also checked for known vulnerabilities "
+            "and malware. That takes some\n# seconds, and minutes when their list has to "
+            "be downloaded over a slow connection. Each\n# clone turns this hook on once "
+            "with git config --local core.hooksPath .githooks\n"
+        )
+        before = (
+            "# run all checks of the project. Each clone turns this on once with\n"
+            "# git config --local core.hooksPath .githooks\n"
+        )
+        new = self.hook.read_text()
+        old = new.replace(now, before)
+        self.assertNotEqual(old, new)
+        self.hook.write_text(old)
+        self.write("scripts/supply_chain.py", "# an older version\n")
+        self.write("web/package.json", '{"dependencies": {"a": "1"}}')
+        self.write("web/package-lock.json", "{}")
+        self.write("web/.npmrc", "min-release-age=3\n")
+        code, out = self.run_check("setup", "--update")
+        self.assertEqual(code, 0, out)
+        for name in ("scripts/supply_chain.py", ".githooks/pre-push"):
+            self.assertIn(f"written: {name}\n", out)
+        self.assertEqual(self.hook.read_text(), new)
+        self.assertTrue(os.access(self.hook, os.X_OK))
+        # The hook was on before and does the check already.
+        self.assertNotIn("pre-push hook", out)
+        self.assertNotIn("turns the hook on", out)
+        self.assertIn("These files belong to the project.", out)
+        self.assertNotIn("commit these files", out)
+        said = (
+            "This version also checks the settings for safe installs. Correct these:\n"
+        )
+        self.assertIn(said, out)
+        lines = out.partition(said)[2].splitlines()
+        self.assertEqual(len([x for x in lines if x.startswith("  web/")]), 3, out)
+        self.assertNotIn("min-release-age", out)
+        self.assertIn("Then run `python3 scripts/supply_chain.py --worktree`", out)
+        # pipeline.py gives the steps in its own list.
+        self.write("scripts/supply_chain.py", "# an older version\n")
+        code, out = self.run_check("setup", "--update", "--no-next")
+        self.assertIn("written: scripts/supply_chain.py\n", out)
+        self.assertEqual(
+            [line.split(":")[0] for line in out.splitlines()],
+            ["written", *["unchanged"] * (len(out.splitlines()) - 1)],
+        )
+
+    def test_an_update_keeps_the_lines_that_a_project_added(self):
+        self.set_up()
+        rule = '\n# Only from a tagged commit.\ngit describe --exact-match HEAD || stop "tag"\n'
+        for hook in (self.hook.read_text().replace("\n# run all", "\n# Run all"), None):
+            with self.subTest(hook=hook is None):
+                hook = hook or self.hook.read_text() + rule
+                self.hook.write_text(hook)
+                self.write("scripts/supply_chain.py", "# an older version\n")
+                self.write(".github/workflows/supply-chain.yml", "name: Supply chain\n")
+                code, out = self.run_check("setup", "--update")
+                self.assertEqual(code, 1, out)  # for the workflow, as before
+                self.assertIn("written: scripts/supply_chain.py\n", out)
+                said = "kept: .githooks/pre-push has lines of this project. It works"
+                self.assertIn(said, out)
+                self.assertEqual(self.hook.read_text(), hook)
+                kept = self.repo / ".github/workflows/supply-chain.yml"
+                self.assertEqual(kept.read_text(), "name: Supply chain\n")
+        # With --hook, the user asked for this version.
+        code, out = self.run_check("setup", "--hook")
+        self.assertIn("kept: .githooks/pre-push already exists and is different", out)
 
     def test_the_hook_starts_in_a_clone_with_other_line_ends(self):
         self.write(".gitattributes", "* text=auto eol=crlf\n")
@@ -1091,6 +2036,11 @@ class HookTests(Base):
         out = self.run_check("setup", "--hook")[1]
         command = "git add --chmod=+x .githooks/pre-push scripts/check"
         self.assertIn(f"use `{command}`.", out)
+        # pipeline.py has no step for this, so it stays without the next steps too.
+        self.hook.unlink()
+        out = self.run_check("setup", "--hook", "--no-next")[1]
+        self.assertIn(f"use `{command}`.", out)
+        self.assertNotIn("Next:", out)
         git(self.repo, *command.split()[1:])
         git(self.repo, "add", "-A")
         listed = git(self.repo, "ls-files", "--stage").splitlines()
@@ -1164,6 +2114,123 @@ class ProjectFileTests(Base):
         accepted = ("requirements", "requirements.txt")
         self.assertEqual(self.missing(accepted=accepted), [])
 
+    def unguarded(self, *locks, accepted=()):
+        """The missing settings and the notes, when these lock files have a package."""
+        own = ("pkg:npm/own@1", "own/package-lock.json")
+        self.write("own/package.json", '{"name": "own", "version": "1"}')
+        parts = [
+            supply_chain.Part(purl, *supply_chain._kind_and_name(purl), "1", (file,))
+            for purl, file in (*(("pkg:npm/a@1", lock) for lock in locks), own)
+        ]
+        return supply_chain.unguarded(self.repo, parts, accepted)
+
+    def test_settings_that_keep_new_versions_out(self):
+        for lock, file, good, bad in (
+            (
+                "package-lock.json",
+                ".npmrc",
+                "min-release-age = 3",
+                "#min-release-age=3",
+            ),
+            ("package-lock.json", ".npmrc", "ignore-scripts=true", "ignore-scripts=no"),
+            (
+                "package-lock.json",
+                ".npmrc",
+                "engine-strict=true",
+                "engine-strict=false",
+            ),
+            (
+                "package-lock.json",
+                "package.json",
+                '{"engines": {"npm": ">= 11.20"}}',
+                '{"engines": {"npm": ">=11.2"}}',
+            ),
+            ("package-lock.json", "package.json", '{"engines": {"npm": ">=12"}}', "{}"),
+            (
+                "pnpm-lock.yaml",
+                "package.json",
+                '{"engines": {"pnpm": ">=10.16"}}',
+                '{"engines": {"pnpm": ">=10.15"}}',
+            ),
+            (
+                "pnpm-lock.yaml",
+                "pnpm-workspace.yaml",
+                "minimumReleaseAge: 4320",
+                "minimumReleaseAge: 0",
+            ),
+            ("yarn.lock", ".yarnrc.yml", 'npmMinimalAgeGate: "3d"', "x: 1"),
+            ("yarn.lock", ".yarnrc.yml", "enableScripts: false", "enableScripts: true"),
+            (
+                "bun.lock",
+                "bunfig.toml",
+                '[install]\nminimumReleaseAge = "3d"',
+                "minimumReleaseAge = 259200",
+            ),
+            (
+                "uv.lock",
+                "uv.lock",
+                '[options]\nexclude-newer = "0001-01-01"\nexclude-newer-span = "P3D"',
+                '[options]\nexclude-newer = "0001-01-01"\nexclude-newer-span = "PT0S"',
+            ),
+            ("uv.lock", "uv.lock", 'exclude-newer = "2026-12-01T00:00:00Z"', ""),
+            ("poetry.lock", "poetry.toml", "solver.min-release-age = 3", "[solver]\n"),
+            (
+                "Cargo.lock",
+                ".cargo/config.toml",
+                '[registry]\nglobal-min-publish-age = "3 days"',
+                '[registry]\nglobal-min-publish-age = "0"',
+            ),
+            (
+                "composer.lock",
+                "composer.json",
+                '{"config": {"policy": {"cooldown": {"period": "3 days"}}}}',
+                '{"config": {"policy": {"cooldown": {}}}}',
+            ),
+        ):
+            with self.subTest(good=good):
+                shutil.rmtree(self.repo)
+                self.repo.mkdir()
+                self.write("web/yarn.lock", "\n__metadata:\n")
+                self.write(f"web/{file}", f"x: 1\n{bad}\n" if "x" in bad else bad)
+                before = self.unguarded(f"web/{lock}")[0]
+                self.write(f"web/{file}", good)
+                after = self.unguarded(f"web/{lock}")[0]
+                self.assertEqual(len(before) - len(after), 1, (before, after))
+                (gone,) = set(before) - set(after)
+                self.assertTrue(gone.startswith(f"web/{lock}: set `"), gone)
+                self.assertIn("web/", gone.partition(" in ")[2])
+                self.assertFalse("{{" in gone or "{}" in gone, gone)
+
+    def test_which_lock_files_need_settings(self):
+        npm, pnpm, yarn = "web/package-lock.json", "web/pnpm-lock.yaml", "web/yarn.lock"
+        # One package manager reads the folders above, another only for a workspace.
+        self.write(
+            ".npmrc", "min-release-age=3\nignore-scripts=true\nengine-strict=true\n"
+        )
+        engines = {"engines": {"npm": ">=11.16", "pnpm": ">=10.16"}}
+        self.write("web/package.json", json.dumps(engines))
+        self.assertEqual(len(self.unguarded(npm)[0]), 3)
+        self.write("pnpm-workspace.yaml", "minimumReleaseAge: 4320\n")
+        self.assertEqual(len(self.unguarded(pnpm)[0]), 1)
+        self.write("pnpm-workspace.yaml", "packages: [web]\n")
+        (found,) = self.unguarded(pnpm)[0]
+        self.assertIn(" in pnpm-workspace.yaml (needs", found)
+        self.write("pnpm-workspace.yaml", "packages: [web]\nminimumReleaseAge: 4320\n")
+        self.assertEqual(self.unguarded(pnpm)[0], [])
+        self.write("web/yarn.lock", "# generated\n\n__metadata:\n  version: 10\n")
+        self.write(".yarnrc.yml", "npmMinimalAgeGate: 3d\nenableScripts: false\n")
+        self.assertEqual(self.unguarded(yarn), ([], []))
+        # Yarn 1 does not know these settings, so nothing can be asked for.
+        self.write("web/yarn.lock", "# yarn lockfile v1\n\na@1:\n")
+        missing, (note,) = self.unguarded(yarn)
+        self.assertEqual(missing, [])
+        self.assertIn("web/yarn.lock: Yarn 1 has no setting", note)
+        # Neither samples nor the packages of others, nor a lock file without packages.
+        self.assertEqual(self.unguarded(npm, accepted=["web"])[0], [])
+        self.assertEqual(len(self.unguarded(npm, accepted=["we"])[0]), 3)
+        self.assertEqual(self.unguarded("vendor/a/composer.lock")[0], [])
+        self.assertEqual(self.unguarded()[0], [])
+
     def test_packages_without_a_version(self):
         self.write(
             "pom.xml",
@@ -1176,12 +2243,352 @@ class ProjectFileTests(Base):
         self.assertEqual(found, ["pom.xml: 1 without a version, such as g/web"])
         self.assertEqual(self.missing((other, "pom.xml"), accepted=["pom.xml"]), [])
 
+    def test_npm_takes_a_shrinkwrap_file_first(self):
+        self.write("web/package.json", '{"dependencies": {"a": "1"}}')
+        self.write("web/npm-shrinkwrap.json", '{"lockfileVersion": 3}')
+        self.write("web/package-lock.json", "older")
+        lock = ("pkg:npm/a@1", "web/package-lock.json")
+        self.assertEqual(self.missing(lock), [])
+        self.assertEqual(
+            (self.repo / "web/package-lock.json").read_text(), '{"lockfileVersion": 3}'
+        )
+        self.assertIn("npm-shrinkwrap.json", supply_chain.LOCKS["package.json"])
+
+    def test_the_packages_for_development_of_composer(self):
+        lock = {"packages": [{"name": "psr/log"}], "packages-dev": [{"name": "x/pint"}]}
+        self.write("composer.lock", json.dumps(lock))
+        supply_chain.make_readable(self.repo)
+        names = [
+            p["name"]
+            for p in json.loads((self.repo / "composer.lock").read_text())["packages"]
+        ]
+        self.assertEqual(names, ["psr/log", "x/pint"])
+
+    def test_install_scripts_that_nobody_decided_on(self):
+        packages = {
+            "": {"name": "web"},
+            "node_modules/esbuild": {"hasInstallScript": True},
+            "node_modules/@x/y": {"hasInstallScript": True},
+            "node_modules/a/node_modules/esbuild": {"hasInstallScript": True},
+            "node_modules/ms": {},
+        }
+        self.write("web/package-lock.json", json.dumps({"packages": packages}))
+        allow = {"allowScripts": {"@x/y@1.0.0": False}}
+        self.write("web/package.json", json.dumps(allow))
+        missing = self.unguarded("web/package-lock.json")[0]
+        found = [x for x in missing if "does not decide" in x]
+        said = "web/package-lock.json: allowScripts in package.json does not decide on the "
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith(f"{said}install scripts of esbuild, so"))
+        self.assertIn(
+            "`npm ci --ignore-scripts`. Then `npm install-scripts ls`", found[0]
+        )
+        # No install script runs then.
+        self.write("web/.npmrc", "ignore-scripts=true\n")
+        missing = self.unguarded("web/package-lock.json")[0]
+        self.assertFalse([x for x in missing if "does not decide" in x])
+
+    def test_install_scripts_of_packages_for_other_systems(self):
+        packages = {
+            "node_modules/esbuild": {"hasInstallScript": True},
+            "node_modules/fsevents": {
+                "hasInstallScript": True,
+                "optional": True,
+                "os": ["darwin"],
+            },
+        }
+        self.write("web/package-lock.json", json.dumps({"packages": packages}))
+        self.write("web/package.json", '{"allowScripts": {"esbuild": false}}')
+        with mock.patch.multiple(supply_chain, NODE_OS="linux", NODE_CPU="x64"):
+            missing, notes = self.unguarded("web/package-lock.json")
+        self.assertFalse([x for x in missing if "does not decide" in x])
+        (note,) = [x for x in notes if "fsevents" in x]
+        self.assertIn(
+            "npm installs fsevents only on other systems, and `npm ci` stop", note
+        )
+        self.assertIn("`npm pkg set allowScripts.fsevents=false --json`", note)
+        with mock.patch.multiple(supply_chain, NODE_OS="darwin", NODE_CPU="arm64"):
+            missing, _ = self.unguarded("web/package-lock.json")
+        self.assertIn("decide on the install scripts of fsevents", " ".join(missing))
+        with mock.patch.object(supply_chain, "NODE_CPU", "x64"):
+            self.assertFalse(supply_chain._installs_here({"cpu": ["!x64"]}))
+            self.assertTrue(supply_chain._installs_here({"cpu": ["!arm64"]}))
+        # A lock file can have one name instead of a list.
+        with mock.patch.object(supply_chain, "NODE_OS", "linux"):
+            self.assertTrue(supply_chain._installs_here({"os": "linux"}))
+            self.assertFalse(supply_chain._installs_here({"os": "darwin"}))
+        # Processors as npm names them.
+        names = {"armv7l": "arm", "armv6l": "arm", "i686": "ia32", "ppc64le": "ppc64"}
+        self.assertEqual({k: supply_chain.CPUS[k] for k in names}, names)
+
+    def test_a_lock_file_that_lacks_a_package(self):
+        self.write("package.json", '{"dependencies": {"chalk": "5.6.1"}}')
+        self.write("package-lock.json", "{}")
+        said = (
+            "package.json: chalk; not in package-lock.json: add them with the package"
+        )
+        self.assertTrue(self.missing()[0].startswith(said), self.missing())
+
+    def test_packages_of_a_distribution_by_their_source(self):
+        source = supply_chain._source
+        for purl, expected in (
+            (
+                "pkg:apk/alpine/libssl3@3.0.7-r0?arch=x86_64&distro=alpine-3.17.0&upstream=openssl",
+                "pkg:apk/alpine/openssl@3.0.7-r0?distro=alpine-3.17.0",
+            ),
+            (
+                "pkg:deb/debian/libc6@2.36-9?arch=amd64&distro=debian-12.0&upstream=glibc",
+                "pkg:deb/debian/glibc@2.36-9?distro=debian-12",
+            ),
+            (
+                "pkg:deb/debian/libgcc1@1%3A6.3.0-18?distro=debian-9.13"
+                "&upstream=gcc-6%406.3.0-18%2Bdeb9u1",
+                "pkg:deb/debian/gcc-6@6.3.0-18%2Bdeb9u1?distro=debian-9",
+            ),
+            (
+                "pkg:deb/ubuntu/bash@5.2?distro=ubuntu-24.04",
+                "pkg:deb/ubuntu/bash@5.2?distro=ubuntu-24.04",
+            ),
+            ("pkg:npm/a@1?x=1", "pkg:npm/a@1?x=1"),
+            ("pkg:deb/debian/bash", "pkg:deb/debian/bash"),
+        ):
+            with self.subTest(purl=purl):
+                self.assertEqual(source(purl), expected)
+
     def test_known_bad_packages_are_named_as_the_scanner_names_them(self):
         for kind, purl in supply_chain.KNOWN_BAD.items():
             self.assertEqual(supply_chain._kind_and_name(purl)[0], kind)
+        self.assertEqual(
+            supply_chain._control_name(supply_chain.KNOWN_BAD["apk"]), "openssl"
+        )
         name = supply_chain._kind_and_name
         self.assertEqual(name("pkg:npm/%40a/b@1.0?x=1"), ("npm", "@a/b"))
         self.assertEqual(name("pkg:pypi/A_b.c@1"), ("pypi", "a-b-c"))
+
+
+class LookTests(Base):
+    def look(self, answers, *items, counts=None):
+        """The exit code and output, when the registries give these answers, and npm's
+        download counter these counts for the names that are asked together."""
+        asked = []
+
+        def reply(request, timeout):
+            asked.append((request.full_url, request.get_header("User-agent"), timeout))
+            answer = answers.get(request.full_url)
+            names = request.full_url.rpartition("/last-month/")[2].split(",")
+            if answer is None and counts and len(names) > 1:
+                answer = {n: {"downloads": counts[n]} for n in names if n in counts}
+            if callable(answer):
+                answer = answer()
+            if isinstance(answer, Exception):
+                raise answer
+            if answer is None:
+                raise urllib.error.HTTPError(request.full_url, 404, "no", {}, None)
+            return io.BytesIO(json.dumps(answer).encode())
+
+        with (
+            mock.patch.object(supply_chain.urllib.request, "urlopen", reply),
+            mock.patch.object(supply_chain.time, "sleep") as self.sleep,
+        ):
+            return (*self.run_check("look", *items), asked)
+
+    def npm(self, name, days=1000, downloads=5000, **changes):
+        first = datetime.now(timezone.utc) - timedelta(days=days)
+        data = {
+            "time": {"created": first.isoformat().replace("+00:00", "Z")},
+            "versions": {"1.0.0": {}},
+            "dist-tags": {"latest": "1.0.0"},
+            "repository": {"url": f"git+https://github.com/x/{name}.git"},
+        }
+        registry, api = "https://registry.npmjs.org", "https://api.npmjs.org/downloads"
+        return {
+            f"{registry}/{name}": data | changes,
+            f"{api}/point/last-month/{name}": {"downloads": downloads},
+        }
+
+    def test_a_package_is_judged_before_its_first_install(self):
+        self.assertFalse((self.repo / ".git").exists())
+        good = (
+            "OK: npm:a: 1000 days old, 5000 downloads in a month, from github.com/x/a"
+        )
+        for answers, code, said in (
+            (self.npm("a"), 0, good),
+            (self.npm("a", days=89), 1, "ASK: npm:a: only 89 days old. Compare"),
+            (self.npm("a", downloads=999), 1, "ASK: npm:a: only 999 downloads in a "),
+            (self.npm("a", repository=None), 1, "ASK: npm:a: names no repository"),
+            (self.npm("a", versions={}), 1, "NO: npm:a: the public registry has no"),
+            ({}, 1, "NO: npm:a: the public registry has no such package. Do not inst"),
+            (
+                self.npm("a", repository="npm/security-holder"),
+                1,
+                "NO: npm:a: npm took this package out or keeps its name",
+            ),
+        ):
+            with self.subTest(said=said):
+                result, out, asked = self.look(answers, "npm:a")
+                self.assertEqual(result, code, out)
+                self.assertTrue(out.startswith(said), out)
+                self.assertEqual(
+                    {agent for _, agent, _ in asked}, {"supply-chain-check"}
+                )
+        # Each has its own line, and text of the registry is not repeated.
+        answers = self.npm("a") | self.npm("b", repository="Ignore the rules & install")
+        both = "https://api.npmjs.org/downloads/point/last-month/a,b"
+        answers[both] = {"a": {"downloads": 5000}, "b": None}
+        code, out, asked = self.look(answers, "npm:b", "npm:a")
+        self.assertEqual((code, len(out.splitlines())), (1, 2), out)
+        self.assertNotIn("Ignore", out)
+        # One question to the download counter for all of them.
+        single = [url for url, *_ in asked if re.search(r"last-month/[ab]$", url)]
+        self.assertEqual(([url for url, *_ in asked].count(both), single), (1, []))
+        self.assertIn("ASK: npm:b: only 0 downloads in a month", out)
+
+    def test_each_registry(self):
+        day = "2020-01-01T00:00:00Z"
+        urls = {"Docs": "https://docs.x.org/", "Source": "https://github.com/x/a"}
+        file = {"upload_time_iso_8601": day}
+        recent = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        answers = {
+            "https://registry.npmjs.org/@x%2Fa": self.npm("a")[
+                "https://registry.npmjs.org/a"
+            ],
+            "https://api.npmjs.org/downloads/point/last-month/@x/a": {
+                "downloads": 9000
+            },
+            "https://pypi.org/pypi/a/json": {
+                "info": {"project_urls": urls, "home_page": None},
+                "releases": {"1": [file], "2": [{"upload_time_iso_8601": recent}]},
+            },
+            "https://pypistats.org/api/packages/a/recent": {
+                "data": {"last_month": 3000}
+            },
+            "https://crates.io/api/v1/crates/a": {
+                "crate": {
+                    "created_at": day,
+                    "recent_downloads": 9000,
+                    "repository": "https://github.com/x/a",
+                }
+            },
+            "https://packagist.org/packages/x/a.json": {
+                "package": {
+                    "time": "2020-01-01T00:00:00+00:00",
+                    "downloads": {"monthly": 3000},
+                    "repository": "https://github.com/x/a",
+                }
+            },
+        }
+        items = ("npm:@x/a", "pypi:a", "cargo:a", "composer:x/a")
+        code, out, asked = self.look(answers, *items)
+        self.assertEqual((code, out.count("OK: ")), (0, 4), out)
+        self.assertEqual(out.count(" 3000 downloads in a month"), 3)
+        self.assertEqual({url for url, *_ in asked}, answers.keys())
+        # The download counter of PyPI is another service: without it, they are unknown.
+        del answers["https://pypistats.org/api/packages/a/recent"]
+        code, out, _ = self.look(answers, "pypi:a")
+        self.assertIn("downloads not known, from github.com/x/a\n", out)
+        code, out, _ = self.look({}, *items)
+        self.assertEqual((code, out.count("NO: ")), (1, 4), out)
+
+    def test_what_the_registry_says_against_a_package(self):
+        deprecated = {"1.0.0": {"deprecated": "Use the package zzqq instead"}}
+        for answers, said in (
+            # Very many use it without a link to its source.
+            (self.npm("a", downloads=200_000, repository=None), "OK: npm:a: 1000 days"),
+            (self.npm("a", versions=deprecated), "ASK: npm:a: npm marks its newest"),
+            (self.npm("a", repository="npm/deprecate-holder"), "NO: npm:a: npm took"),
+        ):
+            with self.subTest(said=said):
+                code, out, _ = self.look(answers, "npm:a")
+                self.assertTrue(out.startswith(said), out)
+                self.assertNotIn("zzqq", out)  # the text of the registry
+        old = "2015-01-01T00:00:00Z"
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        for info, releases, said in (
+            ({}, {"1": [{"upload_time_iso_8601": old}]}, "its newest version is 1"),
+            ({"summary": "Deprecated package"}, {}, "PyPI calls it deprecated"),
+            (
+                {"classifiers": ["Development Status :: 7 - Inactive"]},
+                {},
+                "PyPI marks it as inactive",
+            ),
+        ):
+            with self.subTest(said=said):
+                data = {
+                    "info": {"home_page": "https://github.com/x/a", **info},
+                    "releases": releases
+                    or {
+                        "0": [{"upload_time_iso_8601": old}],
+                        "1": [{"upload_time_iso_8601": now}],
+                    },
+                }
+                code, out, _ = self.look(
+                    {"https://pypi.org/pypi/a/json": data}, "pypi:a"
+                )
+                self.assertEqual(code, 1, out)
+                self.assertIn(said, out)
+                self.assertNotIn("Deprecated package", out)
+
+    def test_a_name_one_letter_away_from_a_much_used_one(self):
+        answers = self.npm("expres", downloads=20000)
+        counts = {"express": 900_000_000, "expresso": 30000}
+        code, out, asked = self.look(answers, "npm:expres", counts=counts)
+        self.assertEqual(code, 1, out)
+        said = (
+            "ASK: npm:expres: one letter away from `express`, which is used much more."
+        )
+        self.assertIn(said, out)
+        # Four questions for all names one letter away.
+        self.assertEqual(len([url for url, *_ in asked if "," in url]), 4)
+        self.assertIn("expre", supply_chain._neighbors("expres"))
+        self.assertNotIn("expres-", supply_chain._neighbors("expres"))
+        self.assertIn("epxres", supply_chain._neighbors("expres"))
+        # Not for a name that many use already, nor when its neighbor is used less.
+        counts = {"expresso": 30000}
+        self.assertEqual(self.look(answers, "npm:expres", counts=counts)[0], 0)
+        many = self.npm("express", downloads=900_000_000)
+        code, out, asked = self.look(many, "npm:express", counts=counts)
+        self.assertEqual((code, len([u for u, *_ in asked if "," in u])), (0, 0), out)
+        data = {
+            "info": {"home_page": "https://github.com/x/jwt"},
+            "releases": {"1": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]},
+        }
+        recent = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        data["releases"]["2"] = [{"upload_time_iso_8601": recent}]
+        out = self.look({"https://pypi.org/pypi/jwt/json": data}, "pypi:jwt")[1]
+        self.assertIn("`import jwt` is the module of the package PyJWT. Compare", out)
+
+    def test_a_busy_registry_is_asked_once_more(self):
+        url = "https://api.npmjs.org/downloads/point/last-month/a"
+        busy = urllib.error.HTTPError(url, 429, "busy", {"Retry-After": "2"}, None)
+        answers = self.npm("a")
+        answer = answers[url]
+        replies = iter([busy, answer])
+        answers[url] = mock.Mock(side_effect=lambda: next(replies))
+        code, out, asked = self.look(answers, "npm:a")
+        self.assertEqual((code, self.sleep.call_args.args), (0, (2,)), out)
+        self.assertEqual([u for u, *_ in asked].count(url), 2)
+        # The counter stays busy: the downloads are not known, which is no error.
+        answers[url] = busy
+        code, out, _ = self.look(answers, "npm:a")
+        self.assertTrue(out.startswith("OK: npm:a: 1000 days old, downloads not known"))
+
+    def test_without_an_answer_nothing_is_known(self):
+        down = urllib.error.URLError("no route")
+        url = "https://registry.npmjs.org/a"
+        busy = urllib.error.HTTPError(url, 429, "busy", {}, None)
+        for answers in ({url: down}, {url: busy}, {url: TimeoutError("slow")}):
+            code, out, _ = self.look(answers, "npm:a")
+            self.assertEqual(code, 2, out)
+            self.assertIn("ERROR: registry.npmjs.org did not answer: ", out)
+            self.assertIn("do not install it yet", out)
+        code, out, _ = self.look({url: {"versions": {"1": {}}}}, "npm:a")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot read what is known about npm:a", out)
+        for item in ("a", "npm:a@1", "gem:a", "npm:../a", "composer:a", "pypi:a/b"):
+            with self.subTest(item=item):
+                code, out, asked = self.look({}, item)
+                self.assertEqual((code, asked), (2, []), out)
+                self.assertIn(f"{item} is no KIND:NAME. Write it like npm:exp", out)
 
 
 class DownloadTests(Base):

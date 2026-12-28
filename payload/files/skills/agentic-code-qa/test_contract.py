@@ -1229,6 +1229,7 @@ class WorktreeAndCliTests(Base):
         super().setUp()
         init_repo(self.repo)
         (self.repo / "README").write_text("x\n", encoding="utf-8")
+        (self.repo / "app.py").write_text("x = 1\n", encoding="utf-8")  # no new project
         commit_all(self.repo, "init")
 
     def test_linked_worktree_uses_its_own_root(self):
@@ -1311,6 +1312,27 @@ class PlanTests(Base):
                 ],
             },
         )
+
+    def test_a_part_that_only_asks_for_the_push_needs_no_criterion(self):
+        plan = {
+            **PLAN,
+            "request": ["A tip calculator", "Commit it and push it to origin"],
+        }
+        plan["criteria"] = [{**PLAN["criteria"][0], "for": "r1"}]
+        code, out, err = self.plan("new", "tip", plan)
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "note: r2 needs no criterion: the commit and the push are later", err
+        )
+        self.assertNotIn("no criterion for r2", err)
+        self.set("tip", "c1", "passed")
+        self.assertNotIn("r2 has no criterion", self.report("tip")["gaps"])
+        plan["request"][1] = "Commit and push it to GitHub when done"
+        code, out, err = self.plan("new", "done", plan)
+        self.assertIn("note: r2 needs no criterion", err)
+        plan["request"][1] = "Push the release notes to the wiki"
+        code, out, err = self.plan("new", "notes", plan)
+        self.assertIn("warning: no criterion for r2", err)
 
     def test_plan_from_a_file(self):
         path = self.tmp / "plan.json"
@@ -1610,6 +1632,16 @@ class GateCriterionTests(Base):
             "(found: scripts/check, make lint, just ci, pnpm run test in web;", texts[0]
         )
 
+    def test_the_test_script_of_npm_init_is_no_check(self):
+        placeholder = 'echo "Error: no test specified" && exit 1'
+        self.write(
+            "server/package.json", json.dumps({"scripts": {"test": placeholder}})
+        )
+        self.write("client/package.json", json.dumps({"scripts": {"lint": "eslint ."}}))
+        texts, _ = self.gate()
+        self.assertIn("(found: npm run lint in client;", texts[0])
+        self.assertNotIn("server", texts[0])
+
     def test_a_check_among_many_names_is_found(self):
         scripts = {f"a{n:02}-step": "" for n in range(30)}
         self.write("package.json", json.dumps({"scripts": {**scripts, "test": ""}}))
@@ -1639,14 +1671,16 @@ class GateCriterionTests(Base):
     def test_is_left_out_when_a_criterion_covers_it(self):
         self.write("scripts/check", "", executable=True)
         self.write("package.json", json.dumps({"scripts": {"test": "x"}}))
-        for text in (
-            "scripts/check passes",
-            "`./scripts/check`: ok",
-            "npm test passes",
-        ):
+        for text in ("scripts/check passes", "`./scripts/check`: ok"):
             with self.subTest(text=text):
                 self.assertEqual(self.gate(text), ([], ""))
-        for text in ("scripts/check-all passes", "npm testing", "behavior works"):
+        # `npm test` is only a part of the checks: lint and types stay a criterion.
+        for text in (
+            "npm test passes",
+            "scripts/check-all passes",
+            "npm testing",
+            "behavior works",
+        ):
             with self.subTest(text=text):
                 self.assertEqual(len(self.gate(text)[0]), 1)
         criterion = {"for": "gate", "text": "all green", "check": "ask CI"}
@@ -1655,7 +1689,10 @@ class GateCriterionTests(Base):
         self.assertEqual(self.report("planned")["criteria_total"], 3)
         plan = {**PLAN, "criteria": [{**PLAN["criteria"][0], "check": "npm run test"}]}
         self.plan("new", "checked", plan)
-        self.assertEqual(self.report("checked")["criteria_total"], 1)
+        self.assertEqual(self.report("checked")["criteria_total"], 2)
+        # When it is the only check of the project, it is enough.
+        (self.repo / "scripts/check").unlink()
+        self.assertEqual(self.gate("npm test passes"), ([], ""))
 
     def test_plan_marks_it_and_test_folders_are_the_fallback(self):
         self.write("tests/test_a.py", "")
@@ -1937,6 +1974,23 @@ class LookTests(Base):
         self.assertEqual(self.gaps(), [])
         (self.repo / "src/New.tsx").unlink()
         self.assertIn("src/New.tsx changed", self.gaps()[0])
+
+    def test_a_change_of_only_comments_needs_no_look(self):
+        self.set("demo", "c2", "passed")
+        self.write("site.css", "#nav { color: red }\n")
+        commit_all(self.repo)
+        self.assertEqual(self.gaps(), [])
+        page = "export const Login = () => <p>Hello</p>\n"
+        self.write(
+            "src/Login.tsx", f"// @ts-nocheck: old code\n\n{page}  {{/* x */}}\n"
+        )
+        self.assertEqual(self.gaps(), [])
+        self.write("site.css", "/* old */\n#nav { color: red }\n")
+        self.assertEqual(self.gaps(), [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.gaps("--staged"), [])
+        self.write("site.css", "#nav { color: blue }\n")
+        self.assertIn("site.css changed, but nobody", self.gaps()[0])
 
     def test_only_a_criterion_that_is_not_open_counts(self):
         self.edit("one")
@@ -2323,6 +2377,436 @@ class DriftTests(Base):
         self.done()
         report = self.report()
         self.assertEqual((report["ok"], report["warnings"]), (True, []))
+
+
+class PipelineTests(Base):
+    """What a new project, a takeover and a change of packages have to show, with the
+    real project_drift.py and stand-ins for the other scripts."""
+
+    CHECK = "#!/bin/sh -e\n: ruff check . , ty check\n# --full\n: $1 --full\n"
+    FILES = {
+        "scripts/check": CHECK,
+        "scripts/supply_chain.py": "KNOWN_BAD = {}  # --worktree\n",
+        ".githooks/pre-push": "#!/bin/sh -e\npython3 scripts/supply_chain.py\n"
+        "./scripts/check --full\n",
+        "ENVIRONMENT.md": "# Environment\n\n## Commands\n\n`scripts/check --full`\n",
+        "tests/test_app.py": "def test_x():\n    assert True\n",
+    }
+    PROOF = "no run proves that the checks of this project stop mistakes yet: "
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(contract, "DRIFT_SCRIPT", REAL_DRIFT_SCRIPT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        init_repo(self.repo)
+        self.pipeline = self.tmp / "pipeline.py"
+        self.pipeline.write_text("import sys\nsys.exit(sys.argv[1:] != ['prove'])\n")
+
+    def start(self, *criteria: str) -> None:
+        """A task that writes the first code of a project."""
+        self.new("demo", *criteria or ("works",))
+        self.write("app.py", "x = 1\n")
+        self.set("demo", "c1", "passed")
+
+    def with_pipeline(self) -> None:
+        for name, text in self.FILES.items():
+            self.write(name, text, executable=True)
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+
+    def gaps(self, *extra: str) -> list[str]:
+        report = self.report("demo", *extra)
+        self.assertNotIn("cannot", "\n".join(report["warnings"]))
+        return report["gaps"]
+
+    def names(self, *extra: str) -> list[str]:
+        return [gap.partition(": ")[0] for gap in self.gaps(*extra)]
+
+    def prove(self) -> None:
+        """`new` added c2 for pipeline.py prove; c3 is the check command."""
+        text = contract.CHECK_CRITERION
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", text)
+        self.run_check("c3", "./scripts/check", "--full")
+        self.run_check("c2", sys.executable, str(self.pipeline), "prove")
+
+    def run_check(self, ids: str, *command: str, expect: int = 0) -> None:
+        code, out, err = self.here("run", "demo", ids, "--", *command)
+        self.assertEqual(code, expect, out + err)
+
+    def test_a_new_project_needs_all_checks_until_the_task_ends(self):
+        self.write("plan.json", "{}")
+        self.write("package.json", "{}")
+        with mock.patch.dict(os.environ):
+            for name in ("GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE"):
+                del os.environ[name]
+            commit_all(self.repo)  # files of today, but no code
+        self.start()
+        names = ["linter for Python", "type checker for Python", "tests", "secret scan"]
+        names += [
+            "vulnerability scan",
+            "scripts/check",
+            ".githooks/pre-push",
+            "ENVIRONMENT.md",
+        ]
+        self.assertEqual(self.names(), names)
+        gaps = self.gaps()
+        self.assertIn("`python3 ~/.prime/agent/skills/delivery-pipeline/", gaps[0])
+        self.assertIn(". Did the user say no to a part? Add to ENVIRONMENT", gaps[-1])
+        # A commit in between does not end it, neither here nor for what is staged.
+        commit_all(self.repo)
+        self.assertEqual(self.names(), names)
+        self.assertEqual(self.report()["of_task"], self.gaps())
+        self.write("app.py", "x = 2\n")
+        git(self.repo, "add", "app.py")
+        self.assertEqual(self.names("--staged"), names)
+
+    def test_only_the_user_and_a_blocker_settle_a_part_of_a_new_project(self):
+        self.start("works", "linter for Python")
+        for status, stays in (("n/a", True), ("passed", True), ("blocked", False)):
+            with self.subTest(status=status):
+                self.set("demo", "c2", status, "no linter for Python: it is small")
+                self.assertEqual("linter for Python" in self.names(), stays)
+        self.set("demo", "c2", "n/a", "the project is small")
+        self.write("ENVIRONMENT.md", "Not wanted: linter for Python, scripts/check\n")
+        names = self.names()
+        self.assertNotIn("linter for Python", names)
+        self.assertNotIn("scripts/check", names)
+        self.assertIn("type checker for Python", names)
+
+    def test_another_project_needs_no_more_than_before(self):
+        self.write("old.py", "x = 1\n")
+        commit_all(self.repo)
+        self.start()
+        self.assertEqual(self.gaps(), [])
+
+    def test_a_new_project_without_git(self):
+        self.repo = self.tmp / "plain"
+        self.repo.mkdir()
+        self.start()
+        names = self.names()
+        self.assertEqual(names[:2], ["Git", "linter for Python"])
+        self.assertIn("scripts/check", names)
+        self.write("ENVIRONMENT.md", "Not wanted: Git\n")
+        names = self.names()
+        self.assertEqual({"Git", "secret scan"} & {*names}, set())
+        self.assertIn("scripts/check", names)
+        # Code that was there before the contract is an older project.
+        os.utime(self.repo / "app.py", (0, 0))
+        self.assertEqual(self.names(), [])
+
+    def test_a_new_project_proves_its_checks(self):
+        self.start()
+        self.with_pipeline()
+        (gap,) = self.gaps()
+        self.assertTrue(gap.startswith(self.PROOF), gap)
+        # `new` added the criterion for the proof as c2.
+        for command in (
+            f'add demo --criterion "{contract.CHECK_CRITERION}"`, then `',
+            "run demo c3 -- ./scripts/check --full` and `",
+            "run demo c2 -- python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py "
+            "prove`",
+        ):
+            self.assertIn(f"contract.py {command}", gap)
+        # A sentence is no proof, and neither is the check without its slow part.
+        self.prove()
+        self.assertEqual(self.gaps(), [])
+        self.set("demo", "c2", "passed", "pipeline.py prove stopped everything")
+        self.assertNotIn("run demo c3", *self.gaps())
+        self.assertIn("run demo c2 -- ", *self.gaps())
+        self.run_check("c2", sys.executable, str(self.pipeline), "prove")
+        self.run_check("c3", "./scripts/check")
+        self.assertIn("run demo c3 -- ./scripts/check --full`. Does", *self.gaps())
+        self.set("demo", "c3", "blocked", "needs a database")
+        self.assertEqual(self.gaps(), [])
+
+    def test_two_gaps_ask_for_different_criteria(self):
+        self.start()
+        self.with_pipeline()
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        self.write("package-lock.json", '{"packages": {}}\n')
+        self.write("index.html", "<p>Shop</p>\n")
+        found = self.gaps()
+        gaps = " ".join(found)
+        self.assertIn("run demo c3 -- python3 scripts/supply_chain.py --worktree", gaps)
+        self.assertIn("run demo c4 -- ./scripts/check --full", gaps)
+        self.assertIn("run demo c2 -- python3 ~/.prime", gaps)
+        # Its own criterion comes after those that the commands above number.
+        self.assertTrue(found[-1].startswith("index.html changed, but nobody"), found)
+
+    def test_what_outdates_the_proof_of_the_checks(self):
+        self.start()
+        self.with_pipeline()
+        self.prove()
+        full, prove = ("./scripts/check", "--full"), (str(self.pipeline), "prove")
+        for path, text, again in (
+            ("app.py", "x = 2\n", {full}),
+            ("ruff.toml", "line-length = 90\n", {full, prove}),
+            ("scripts/check", f"{self.CHECK}:\n", {full, prove}),
+        ):
+            with self.subTest(path=path):
+                self.write(path, text)
+                (gap,) = self.gaps()
+                self.assertIn(f"was before these files changed: {path}; repeat", gap)
+                self.assertTrue(gap.endswith("`contract.py run demo --again`"), gap)
+                out = self.ok("--repo", str(self.repo), "run", "demo", "--again")
+                # A long path of the proof is shortened in the output, so the
+                # criterion names the run: c2 is the proof, c3 the full check.
+                ran = {
+                    c
+                    for c, n in ((full, "c3"), (prove, "c2"))
+                    if f"{n} passed: " in out
+                }
+                self.assertEqual(ran, again, out)
+                self.assertEqual(self.gaps(), [])
+        # After the commit, what others change is no matter of this task.
+        commit_all(self.repo)
+        self.write("ruff.toml", "line-length = 80\n")
+        self.assertEqual(self.gaps(), [])
+
+    def test_a_takeover_proves_its_checks(self):
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        self.new("demo", "python3 ~/x/repo_scan.py --takeover finds nothing", "gate")
+        self.set("demo", "c1", "passed")
+        self.assertTrue(self.gaps()[0].startswith(self.PROOF))
+        self.set("demo", "c1", "n/a")
+        self.assertTrue(self.gaps()[0].startswith(self.PROOF))
+
+    def test_one_criterion_for_the_check_and_its_proof_ends(self):
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        text = (
+            "python3 ~/x/repo_scan.py --takeover finds nothing, scripts/check --full "
+            "passes and pipeline.py prove shows that it stops mistakes"
+        )
+        self.new("demo", text)
+        (gap,) = self.gaps()
+        # The proof gets a criterion of its own, so that the two runs do not take
+        # each other's place.
+        self.assertIn('contract.py add demo --criterion "pipeline.py prove says', gap)
+        self.assertIn("run demo c1 -- ./scripts/check --full` and `", gap)
+        self.assertIn("run demo c2 -- python3 ~/.prime/agent/skills/delivery-", gap)
+        # One command for both is enough.
+        both = f"./scripts/check --full && {sys.executable} {self.pipeline} prove"
+        self.run_check("c1", "sh", "-c", both)
+        self.assertEqual(self.gaps(), [])
+        # The stamp of a checked script outdates nothing, and --again agrees.
+        self.write(".prime/agent/skills/release/.checked", "2026-12-25\n")
+        report = self.report("demo")
+        self.assertEqual(report["gaps"], [])
+        self.assertNotIn("before these files changed", "\n".join(report["warnings"]))
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py; repeat it", *self.gaps())
+        out = self.ok("--repo", str(self.repo), "run", "demo", "--again")
+        self.assertIn("c1 passed", out)
+        self.assertEqual(self.gaps(), [])
+
+    def test_only_the_check_command_meets_the_criterion_for_it(self):
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        self.new("demo", "works")
+        gate = self.read(next((self.repo / contract.CONTRACTS_DIR).iterdir()))
+        self.assertIn("found: scripts/check", gate["criteria"][1]["text"])
+        self.write("app.py", "x = 2\n")
+        self.set("demo", "c1", "passed")  # any other criterion is as before
+        self.set("demo", "c2", "passed", "scripts/check passes")
+        wanted = "no run proves c2, the project's own checks, yet: "
+        (gap,) = self.gaps()
+        self.assertTrue(gap.startswith(wanted), gap)
+        self.assertIn("`contract.py run demo c2 -- ./scripts/check`. ", gap)
+        self.run_check("c2", "test", "-x", "./scripts/check")
+        self.assertTrue(self.gaps()[0].startswith(wanted))
+        self.run_check("c2", "./scripts/check")
+        self.assertEqual(self.gaps(), [])
+        self.write("README.md", "Text\n")
+        self.assertEqual(self.gaps(), [])
+        self.write("app.py", "x = 3\n")
+        self.assertIn("files changed: app.py; repeat it", *self.gaps())
+        self.ok("--repo", str(self.repo), "run", "demo", "--again")
+        self.assertEqual(self.gaps(), [])
+        self.set("demo", "c2", "n/a", "only test_old fails, as before")
+        self.assertEqual(self.gaps(), [])
+
+    def test_a_finished_contract_of_another_clone_needs_no_runs(self):
+        self.start()
+        self.with_pipeline()
+        self.prove()
+        commit_all(self.repo)
+        for folder in (contract.NEXT_DIR, contract.RUNS_DIR):
+            shutil.rmtree(self.repo / ".git" / folder)
+        self.assertTrue(self.report()["ok"])
+
+    def test_changed_packages_are_checked_before_the_commit(self):
+        self.write("app.py", "x = 1\n")
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        script = self.write("scripts/supply_chain.py", "KNOWN_BAD = {}\n")
+        commit_all(self.repo)
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        self.write("app.py", "x = 2\n")
+        self.write("tsconfig.json", "{}\n")
+        self.assertEqual(self.gaps(), [])  # no packages
+        self.write("package-lock.json", '{"packages": {}}\n')
+        self.assertIn("setup --update` replaces it", *self.gaps())  # an old copy
+        script.write_text("KNOWN_BAD = {}  # knows --worktree\n")
+        (gap,) = self.gaps()
+        self.assertIn("the packages of package-lock.json have no known vuln", gap)
+        run = "run demo c2 -- python3 scripts/supply_chain.py --worktree`. Can it not"
+        self.assertIn(run, gap)
+        scan = ("scripts/supply_chain.py", "--worktree")
+        text = contract.PACKAGES_CRITERION
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", text)
+        self.set("demo", "c2", "passed", f"{scan[0]} --worktree found nothing")
+        self.assertIn(run, *self.gaps())
+        self.run_check("c2", "python3", *scan)
+        self.assertEqual(self.gaps(), [])
+        self.write("app.py", "x = 3\n")  # nothing that the scan depends on
+        self.assertEqual(self.gaps(), [])
+        self.write("package-lock.json", '{"packages": {"b": {}}}\n')
+        self.assertIn("changed: package-lock.json; repeat", *self.gaps())
+        self.set("demo", "c2", "blocked", "no network")
+        self.assertEqual(self.gaps(), [])
+        self.set("demo", "c2", "n/a", "not now")
+        self.assertEqual(len(self.gaps()), 1)
+        for line in ("Not wanted: vulnerability scan", f"Kept as it is: {scan[0]}"):
+            self.write("ENVIRONMENT.md", f"{line}\n")
+            self.assertEqual(self.gaps(), [])
+
+    def test_new_adds_the_proofs_in_a_new_project_and_a_takeover(self):
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        code, out, err = self.here(
+            "new", "2026-12-24-shop", "--title", "S", "--criterion", "x"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("the slug takes no date, the file name has it: shop", err)
+        self.assertIn("c2 and c3 come last", out)
+        texts = [
+            c["text"]
+            for c in self.read(self.repo / self.report("shop")["path"])["criteria"]
+        ]
+        self.assertEqual(
+            texts, ["x", contract.PROOF_CRITERION, contract.PACKAGES_CRITERION]
+        )
+        # An existing project gets none, and a takeover no criterion for the old commands.
+        self.write("app.py", "x = 1\n")
+        self.write("Makefile", "check:\n\ttrue\n")
+        commit_all(self.repo)
+        self.new("old", "y")
+        self.assertEqual(
+            len(self.read(self.repo / self.report("old")["path"])["criteria"]), 2
+        )
+        takeover = "python3 ~/x/repo_scan.py --takeover finds nothing"
+        self.new("takeover", takeover)
+        criteria = self.read(self.repo / self.report("takeover")["path"])["criteria"]
+        texts = [c["text"] for c in criteria]
+        self.assertEqual(
+            texts, [takeover, contract.PROOF_CRITERION, contract.PACKAGES_CRITERION]
+        )
+
+    def test_only_a_new_project_or_a_takeover_is_asked_for_an_agents_line(self):
+        def environment(slug: str) -> str:
+            self.assertEqual(self.plan("new", slug, PLAN)[0], 0)
+            criteria = self.read(self.repo / self.report(slug)["path"])["criteria"]
+            return next(c["text"] for c in criteria if c.get("for") == "environment")
+
+        self.assertEqual(environment("first"), contract.ENVIRONMENT_AGENTS_CRITERION)
+        self.assertIn("an AGENTS.md, where there is one, starts", environment("again"))
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)  # older than a day
+        self.assertEqual(environment("second"), contract.ENVIRONMENT_CRITERION)
+        self.assertNotIn("AGENTS.md", contract.ENVIRONMENT_CRITERION)
+
+    def test_only_a_change_of_the_packages_needs_their_scan(self):
+        manifest = (
+            '{"version": "1.4.%s", "scripts": {%s}, "dependencies": {"a": "%s"}}\n'
+        )
+        lock = '{\n  "name": "x",\n  "version": "1.4.%s",\n  "packages": {"node_modules/a": "%s"}\n}\n'
+        self.write("app.py", "x = 1\n")
+        self.write("package.json", manifest % (0, "", "1.0.0"))
+        self.write("package-lock.json", lock % (0, "1.0.0"))
+        self.write("scripts/supply_chain.py", "KNOWN_BAD = {}  # --worktree\n")
+        commit_all(self.repo)
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        # A release and a new script of the project bring no packages.
+        self.write("package.json", manifest % (1, '"fix": "eslint . --fix"', "1.0.0"))
+        self.write("package-lock.json", lock % (1, "1.0.0"))
+        self.assertEqual(self.gaps(), [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.gaps("--staged"), [])
+        self.write("package-lock.json", lock % (1, "1.0.1"))
+        self.assertIn("the packages of package-lock.json have", " ".join(self.gaps()))
+        # Only a criterion about the scan is proven with it, not one whose evidence names it.
+        self.set(
+            "demo", "c1", "passed", "supply_chain.py --artifact dist found nothing"
+        )
+        self.assertIn("contract.py add demo --criterion", " ".join(self.gaps()))
+
+    def test_a_new_copy_of_the_scan_does_not_outdate_the_checks(self):
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        self.new("demo", "works")
+        self.set("demo", "c1", "passed")
+        self.run_check("c2", "./scripts/check")
+        self.assertEqual(self.gaps(), [])
+        self.write("scripts/supply_chain.py", "KNOWN_BAD = {}  # --worktree, newer\n")
+        report = self.report("demo")
+        self.assertEqual((report["gaps"], report["warnings"]), ([], []))
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py; repeat it", *self.gaps())
+
+    def test_a_run_in_a_container_counts(self):
+        for argv in (
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                "$PWD:/app",
+                "composer:2",
+                "sh",
+                "scripts/check",
+            ],
+            ["sh", "-c", "docker compose run app sh scripts/check"],
+            ["podman", "exec", "box", "sh", "./scripts/check"],
+            ["docker", "run", "--rm", "node:22", "scripts/check"],
+            ["sh", "scripts/check"],
+        ):
+            run = {"argv": argv, "exit": 0, "folder": "."}
+            with self.subTest(argv=argv):
+                self.assertTrue(contract.shows(run, "scripts/check", ()))
+        # Inside the container the same rule holds: reading the script is no run.
+        for argv in (
+            ["docker", "build", "scripts/check"],
+            ["docker", "run", "img", "cat", "scripts/check"],
+            ["docker", "run", "img", "bash", "-n", "scripts/check"],
+            ["docker", "run", "img", "shellcheck", "scripts/check"],
+        ):
+            run = {"argv": argv, "exit": 0, "folder": "."}
+            with self.subTest(argv=argv):
+                self.assertFalse(contract.shows(run, "scripts/check", ()))
+
+    def test_npm_run_counts_for_the_script_that_it_starts(self):
+        self.write(
+            "package.json", '{"scripts": {"check": "scripts/check", "t": "x"}}\n'
+        )
+        run = {
+            "argv": ["npm", "run", "check", "--", "--full"],
+            "exit": 0,
+            "folder": ".",
+        }
+        self.assertTrue(contract.shows(run, "scripts/check", ("--full",), self.repo))
+        self.assertFalse(contract.shows(run, "scripts/check", ("--full",)))
+        for argv in (["npm", "run", "t"], ["npm", "check"], ["npm", "run", "check"]):
+            run["argv"] = argv
+            self.assertFalse(
+                contract.shows(run, "scripts/check", ("--full",), self.repo)
+            )
+        self.assertTrue(contract.shows(run, "scripts/check", (), self.repo))
 
 
 class SimilarTaskTests(Base):

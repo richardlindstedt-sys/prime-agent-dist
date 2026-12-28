@@ -33,29 +33,49 @@ official release is downloaded once, checked against the SHA-256 below and kept 
 ~/.cache/supply-chain.
 
 What is checked is the commit, not the working files: its whole history for secrets,
-also the commit messages and binary files, and its lock files for packages. The list
-of vulnerabilities is downloaded and compared here, so nothing about the project leaves
-the computer; `--online` asks osv.dev instead, which is faster and sends the names and
-versions of all packages.
+also the commit messages and binary files, and its lock files for packages. With
+`--worktree` it is the files as they are now, committed or not, and the history; a
+repository without a commit is checked like that by itself. The list of vulnerabilities
+is downloaded and compared here, so nothing about the project leaves the computer;
+`--online` asks osv.dev instead, which is faster and sends the names and versions of
+all packages.
 
 Every package that a project file asks for must have been found in a lock file, so
 that an unreadable or missing one is not taken for a clean result. Maven and many
 Gradle projects have no lock file: check what they build with `--artifact`, and
-accept the project file with `--unlocked-ok`.
+accept the project file with `--unlocked-ok`. Beside a lock file, the settings of the
+package manager have to keep out versions that are only hours old, and install scripts
+where it would run them: that is how malicious packages arrive before they are known.
 
-Each run also plants a random token and a package with known vulnerabilities, and
-fails when a scanner misses them: a scanner that finds nothing may be broken.
+A file or folder that is given with `--artifact` is also searched for secrets. A built
+web page contains the values that the build got, and Git never saw those: also the
+values of the .env files here that look like secrets.
+
+Each run also plants a random token and packages that are known to be vulnerable or
+malicious, and fails when a scanner misses them: a scanner that finds nothing may be
+broken.
+
+`look npm:NAME` asks the registry about a package before its first install: is there one
+of this name, how old is it and how much is it used. A name can be invented.
 
 Exceptions belong in the repository, each for one finding: .betterleaksignore has
 fingerprints, and osv-scanner.toml has [[IgnoredVulns]] entries with id, reason and
 ignoreUntil. An entry without a reason or after its date does not count.
 
-In a pre-push hook, `--commit SHA --outgoing REMOTE` looks only for secrets, and only
-in the commits that the remote does not have yet. A leaked secret has to be stopped
-there. A new vulnerability in an old package does not, so the command that releases or
-deploys runs the full check first and stops when it fails. `setup --github` also writes
-a workflow for GitHub, for a user who wants it. `setup --hook` writes a hook that looks for secrets like this, then runs
-all checks of the project, `scripts/check --full`, and lets Git LFS upload its files.
+In a pre-push hook, `--commit SHA --outgoing REMOTE` looks for secrets, and only in the
+commits that the remote does not have yet. When these commits change a file that names
+packages, it also checks the packages, so that no push brings in one that is known to be
+vulnerable or malicious. A vulnerability then stops the push only in a version that the
+remote does not have yet, and malware in any. `--worktree` compares the same way with
+the last commit. So a new vulnerability in an old package does not stop other work, and
+the command that releases or deploys runs the full check first and stops when it fails.
+A "Not wanted:" line of ENVIRONMENT.md that names the vulnerability scan leaves the
+packages out at a push. What a Linux distribution has not fixed yet does not stop a
+check: no image can avoid it.
+
+`setup --github` also writes a workflow for GitHub, for a user who wants it. `setup
+--hook` writes a hook that does this check, then runs all checks of the project,
+`scripts/check --full`, and lets Git LFS upload its files.
 
 Exit code: 0 nothing found, 1 something to fix, 2 the check could not run.
 To update a scanner, change its version and take the new SHA-256 values from the
@@ -65,32 +85,38 @@ release page.
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
 import hashlib
 import io
 import json
+import mmap
 import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import string
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 GITHUB = "https://github.com"
+HERE = Path(__file__).resolve().parent
 MAX_DOWNLOAD = 200 * 1024 * 1024
 TIMEOUT_SECONDS = 1800
 BINARY_MAX = 20_000_000  # bytes of a binary file that is searched for secrets
@@ -100,7 +126,10 @@ PICTURES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
 PICTURES |= {".eot", ".otf", ".ttf", ".woff", ".woff2"}
 ASK_SECONDS = 60
 FETCH_SECONDS = 600
+PUSH_SECONDS = 300  # for the packages of a push, with the download of the list
+LIST_SECONDS = 7 * 24 * 3600  # how old a kept list of vulnerabilities may be
 LINES_MAX = 60
+LEFT_OUT_MAX = 20
 
 
 @dataclass(frozen=True)
@@ -196,10 +225,30 @@ KNOWN_BAD = {
     "pub": "pkg:pub/http@0.12.0",
     "pypi": "pkg:pypi/jinja2@2.4.1",
     "swift": "pkg:swift/github.com/vapor/vapor@4.0.0",
+    # The scanner names these without the distribution, and only with it in `distro`.
+    "apk": "pkg:apk/alpine/openssl@3.0.7-r0?distro=alpine-3.17",
+    "deb": "pkg:deb/debian/openssl@3.0.11-1~deb12u1?distro=debian-12",
+}
+# Packages of a Linux distribution. The advisories name their source package.
+DISTRIBUTIONS = ("apk", "deb")
+# Malicious versions. One of them is enough: an advisory can be withdrawn.
+KNOWN_MALWARE = {
+    "npm": (
+        "pkg:npm/chalk@5.6.1",
+        "pkg:npm/flatmap-stream@0.1.1",
+        "pkg:npm/plain-crypto-js@4.2.1",
+    ),
+    "pypi": (
+        "pkg:pypi/lightning@2.6.2",
+        "pkg:pypi/litellm@1.82.7",
+        "pkg:pypi/num2words@0.5.15",
+    ),
 }
 # Where the exact versions of the packages come from that a project file asks for.
 LOCKS = {
-    "package.json": "package-lock.json, yarn.lock, pnpm-lock.yaml or bun.lock",
+    "package.json": (
+        "package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml or bun.lock"
+    ),
     "composer.json": "composer.lock",
     "Cargo.toml": "Cargo.lock",
     "pyproject.toml": "uv.lock, poetry.lock, pdm.lock or requirements.txt with `==`",
@@ -242,6 +291,138 @@ ASKS = {
     ".csproj": r"<PackageReference\b",
     ".fsproj": r"<PackageReference\b",
     ".vbproj": r"<PackageReference\b",
+}
+# Names of other files that decide which packages a project gets.
+NAMES_PACKAGES = r"(?i)(.*[.-])?lock(file|\.json|\.yaml)?|go\.(mod|sum)|pom\.xml"
+NAMES_PACKAGES += r"|Package\.resolved|npm-shrinkwrap\.json"
+# How a package with an install script gets into a project with strict-allow-scripts.
+DECIDE_SCRIPTS = (
+    "Add packages with `npm install --ignore-scripts <name>`, or install those of the "
+    "lock file with `npm ci --ignore-scripts`. Then `npm install-scripts ls` lists the "
+    "install scripts that are not decided yet: `npm install-scripts deny <name>` for "
+    "each, or `approve <name>` and `npm rebuild <name>` when the package does not work "
+    "without it. Never use --dangerously-allow-all-scripts"
+)
+# What an install needs, by lock file: the file that holds a setting, the setting, its
+# value, and what to do. Malicious versions are mostly found within hours, so a version
+# has to be some days old. npm and Yarn 4 also run the install scripts of all packages,
+# or did so until lately. pnpm and Yarn wait one day in new versions, but the lock file
+# does not tell the version, and pnpm then still takes a package that has only newer ones.
+GUARDS = {
+    "package-lock.json": (
+        (
+            ".npmrc",
+            "min-release-age",
+            "[1-9]",
+            "set `min-release-age=3` in {}.npmrc (needs npm 11.10)",
+        ),
+        (
+            ".npmrc",
+            "(strict-allow-scripts|ignore-scripts)",
+            "true",
+            "set `strict-allow-scripts=true` in {}.npmrc (needs npm 11.16). "
+            f"{DECIDE_SCRIPTS}",
+        ),
+        # Without these, an older npm ignores the two settings above without a word.
+        (
+            ".npmrc",
+            "engine-strict",
+            "true",
+            "set `engine-strict=true` in {}.npmrc",
+        ),
+        (
+            "package.json",
+            r"engines\.npm",
+            r">=\s*(1[1-9]\.(1[6-9]|[2-9]\d)|(1[2-9]|[2-9]\d))",
+            'set `"engines": {{"npm": ">=11.16"}}` in {}package.json. An older npm '
+            "then stops; `npm install -g npm@11` updates it",
+        ),
+    ),
+    "pnpm-lock.yaml": (
+        (
+            "pnpm-workspace.yaml",
+            "minimumReleaseAge",
+            "[1-9]",
+            "set `minimumReleaseAge: 4320` in {}pnpm-workspace.yaml (needs pnpm 10.16)",
+        ),
+        # An older pnpm ignores that setting without a word.
+        (
+            "package.json",
+            r"engines\.pnpm",
+            r">=\s*(10\.(1[6-9]|[2-9]\d)|(1[1-9]|[2-9]\d))",
+            'set `"engines": {{"pnpm": ">=10.16"}}` in {}package.json. An older pnpm '
+            "then stops",
+        ),
+    ),
+    "yarn.lock": (
+        (
+            ".yarnrc.yml",
+            "npmMinimalAgeGate",
+            "[1-9]",
+            "set `npmMinimalAgeGate: 3d` in {}.yarnrc.yml (needs Yarn 4.10)",
+        ),
+        (
+            ".yarnrc.yml",
+            "enableScripts",
+            "false",
+            "set `enableScripts: false` in {}.yarnrc.yml",
+        ),
+    ),
+    "bun.lock": (
+        (
+            "bunfig.toml",
+            r"install\.minimumReleaseAge",
+            "[1-9]",
+            "set `minimumReleaseAge = 259200` below `[install]` in {}bunfig.toml "
+            "(needs Bun 1.3)",
+        ),
+    ),
+    # uv writes the setting into the lock file, wherever it stands.
+    "uv.lock": (
+        (
+            "uv.lock",
+            "exclude-newer(-span)?",
+            r"(P\D*)?[1-9]",
+            'set `exclude-newer = "3 days"` below `[tool.uv]` in {}pyproject.toml, '
+            "then run `uv lock` (needs uv 0.9.17). Does it fail for a package whose "
+            "version is younger than three days? Then `uv remove <name> && uv add "
+            "<name>` takes the one before: keep its extras, such as `'<name>[<extra>]'`, "
+            "and its `--dev` or `--group`, but no version",
+        ),
+    ),
+    "poetry.lock": (
+        (
+            "poetry.toml",
+            r"solver\.min-release-age",
+            "[1-9]",
+            "set `min-release-age = 3` below `[solver]` in {}poetry.toml "
+            "(needs Poetry 2.4)",
+        ),
+    ),
+    "Cargo.lock": (
+        (
+            ".cargo/config.toml",
+            r"registry\.global-min-publish-age",
+            "[1-9]",
+            'set `global-min-publish-age = "3 days"` below `[registry]` in '
+            "{}.cargo/config.toml (needs Cargo 1.100)",
+        ),
+    ),
+    "composer.lock": (
+        (
+            "composer.json",
+            r"config\.policy\.cooldown\.period",
+            "[1-9]",
+            'set `"policy": {{"cooldown": {{"period": "3 days"}}}}` below "config" in '
+            "{}composer.json (needs Composer 2.11)",
+        ),
+    ),
+}
+# These also count in a folder above the lock file, when this is in them.
+ABOVE = {
+    ".yarnrc.yml": ".",
+    ".cargo/config.toml": ".",
+    "pnpm-workspace.yaml": "packages:",
 }
 # One lock file in the folder of the workspace also covers these projects below it.
 SHARED_LOCK = ("pubspec.yaml", "mix.exs")
@@ -292,11 +473,17 @@ EXTENDS = re.compile(
 WORKFLOW_FILE = ".github/workflows/supply-chain.yml"
 HOOK_FILE = ".githooks/pre-push"
 HOOK_ON = "git config --local core.hooksPath .githooks"
+# SHA-256 of the hooks that released versions wrote, with CHECK for the command, so that
+# `setup --update` replaces them: v0.9.0 to v0.10.2. When HOOK changes, add the released
+# one here.
+OLD_HOOKS = {"42f66d5205cdc65d9d9ef457bb0ac840d1730275a16dca2613540cd152146d14"}
 HOOK = """\
 #!/bin/sh
 # Before a push: look for secrets in the commits that the remote does not have yet, and
-# run all checks of the project. Each clone turns this on once with
-# git config --local core.hooksPath .githooks
+# run all checks of the project. When these commits change a file that names packages,
+# the packages are also checked for known vulnerabilities and malware. That takes some
+# seconds, and minutes when their list has to be downloaded over a slow connection. Each
+# clone turns this hook on once with git config --local core.hooksPath .githooks
 exec >&2
 
 stop() {
@@ -377,6 +564,16 @@ CHECKS = {
     "scripts/check.mjs": "node scripts/check.mjs --full",
     "scripts/check.js": "node scripts/check.js --full",
 }
+# A script of such a name is a helper, not the command for all checks, unless it runs
+# checks, knows --full, or the hook names it. scripts/check itself is always one.
+RUNS_CHECKS = re.compile(
+    r"(?<![\w-])(?:ruff|eslint|biome|oxlint|prettier|v?tsc|svelte-check|mypy|pyright"
+    r"|pylint|flake8|black|pytest|unittest|tox|nox|vitest|jest|mocha|playwright|cypress"
+    r"|gofmt|golangci-lint|go\s+(?:test|vet)|cargo|clippy|make|just|gradlew?|mvnw?"
+    r"|dotnet\s+test|phpunit|phpstan|rspec|rubocop|shellcheck|lint\w*|tests"
+    r"|(?:npm|pnpm|yarn|bun|composer)\s+(?:run\s+)?(?:test|check|typecheck)\w*"
+    r"|scripts/[\w.-]+|--full|-Full)(?![\w-])"
+)
 
 
 class CheckError(Exception):
@@ -459,6 +656,13 @@ def _git(
     return result.stdout
 
 
+def _users_own(env: dict[str, str]) -> dict[str, str]:
+    """The environment with the user's own settings, such as a credential helper."""
+    kept = ("GIT_ASKPASS", "GIT_CONFIG", "GIT_SSH", "GIT_SSL")
+    own = {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG")}
+    return own | {k: v for k, v in os.environ.items() if k.startswith(kept)}
+
+
 def _cache() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or ""
     root = Path(base) if os.path.isabs(base) else Path.home() / ".cache"
@@ -523,6 +727,48 @@ IF_NONE = (
     "If it is none, add its fingerprint to .betterleaksignore, with the reason in a "
     "comment above it."
 )
+# Where a finding of a generic rule with low or medium confidence is left out: test data,
+# the words of a translation, and samples. A finding of another rule, such as a token,
+# counts everywhere.
+LEFT_OUT = re.compile(
+    r"(?i)(^|/)(tests?|__tests__|specs?|e2e|cypress|playwright|testdata|fixtures"
+    r"|__fixtures__|__mocks__)/"
+    r"|(^|/)(test_[^/]*|[^/]*_test\.\w+|[^/]*\.(test|spec|cy)\.\w+|tests\.py"
+    r"|conftest\.py)$"
+    r"|(^|/)(locales?|i18n|l10n|lang|translations|messages)/([^/]+/)*[^/]+\."
+    r"(json|po|pot|ya?ml|properties|xlf|xliff|arb|ftl|strings|resx|toml)$"
+    # In these folders, a program in code form too; messages/ can hold any code.
+    r"|(^|/)(locales?|i18n|l10n|lang|translations)/([^/]+/)*[^/]+\.([cm]?[jt]s|php)$"
+    r"|\.(example|sample|template|dist)$|\.(example|sample)\.\w+$"
+    r"|(^|/)(example|sample)\.env$"
+)
+# A value of an .env file in an artifact: a variable of such a name can hold a secret.
+MAY_BE_SECRET = re.compile(
+    r"(?i)secret|passw|pwd|token|key|private|credential|auth|dsn"
+)
+# It holds one when it is an address with a password, or a random value whose name says
+# secret. A value of a form that only public keys have never does. Otherwise the name
+# decides: a public one, or one that does not say secret, holds none.
+STRONG_NAME = re.compile(r"(?i)secret|private|passw|pwd|credential|token")
+SECRET_NAME = re.compile(
+    r"(?i)secret|passw|pwd|token|private|credential|auth_?(token|key|secret)"
+    r"|(?<!public_)(?<!site_)(?<!anon_)(?<!publishable_)key"
+)
+PUBLIC_NAME = re.compile(
+    r"(?i)(anon|publishable|public|site)_?key|_url$|_dsn$|_domain$|_id$"
+)
+WITH_PASSWORD = re.compile(r"://[^/@\s:]*:[^/@\s]+@")
+PUBLIC_VALUES = {
+    r"https://[0-9a-f]{32}@[\w.-]+\.sentry\.io/\d+": "a Sentry DSN, which is public",
+    r"phc_\w{20,}": "a PostHog project key, which is public",
+    r"(pk_(live|test)|sb_publishable)_\w+": "a publishable key",
+    r"pk\.eyJ[\w.-]+": "a Mapbox public token",
+}
+# A Google API key is public only for the browser: Gemini and server keys look the same.
+GOOGLE_KEY = r"AIza[\w-]{35}"
+# Not "public": frameworks put it into the name of every variable for the browser.
+FOR_BROWSERS = re.compile(r"(?i)firebase|maps|places|recaptcha")
+ENV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*$")
 
 
 def _leaks(
@@ -531,29 +777,57 @@ def _leaks(
     revision: str | None,
     options: list[str],
     env: dict[str, str],
+    only: str = ".",
 ) -> list[dict[str, Any]]:
-    """What the scanner finds in commits of a repository, or in a folder."""
+    """What the scanner finds in commits of a repository, or in (a part of) a folder."""
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as folder:
         output = Path(folder) / "leaks.json"
         # From inside a folder, no exception for a path can match the one above it.
-        command = [tool, "git", str(place)] if revision else [tool, "fs", "."]
+        command = [tool, "git", str(place)] if revision else [tool, "fs", only]
         command += options
         if revision:
             command += ["--revision", revision, "--include", "merges,commit-messages"]
             # A linked worktree keeps its Git storage in the main one.
             command += ["--allow-external-objects"]
-        command += ["--redact", "--no-allow-signatures", "--no-banner", "--no-color"]
+        # Not --redact: it also changes names that contain the value. Nothing here shows
+        # a value, and --silent keeps the scanner from showing it.
+        command += ["--silent", "--no-allow-signatures", "--no-banner", "--no-color"]
         cwd = Path(folder) if revision else place
         result = _run([*command, "--output", str(output)], cwd, env)
         try:
             data = json.loads(output.read_text(encoding="utf-8"))
             complete = data["scan"]["state"] == "complete"
-            findings = data["findings"] or []
-        except (OSError, ValueError, KeyError, TypeError):
+            findings = [_without_value(item) for item in data["findings"] or []]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             complete, findings = False, []
         if not complete or result.returncode not in (0, 1):
             raise CheckError(f"the secret scan failed: {result.stderr.strip()[-600:]}")
         return findings
+
+
+def _without_value(item: dict[str, Any]) -> dict[str, Any]:
+    """A finding without the secret: only what is shown and compared is kept."""
+    names = ("rule_id", "confidence", "location", "attributes")
+    kept = {name: item[name] for name in names if name in item}
+    match = item.get("match") or {}
+    kept["match"] = (
+        {"fingerprint": match["fingerprint"]} if "fingerprint" in match else {}
+    )
+    value = str(match.get("value") or "")
+    kept["public"] = _public_value(value)
+    if item.get("rule_id") == "jwt":
+        kept["role"] = _jwt_role(value)
+    return kept
+
+
+def _jwt_role(token: str) -> str:
+    """The role in a JSON Web Token: Supabase gives the browser one with `anon`."""
+    try:
+        body = token.split(".")[1]
+        data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except (IndexError, ValueError):
+        return ""
+    return str(data.get("role") or "") if isinstance(data, dict) else ""
 
 
 def _present(root: Path, env: dict[str, str], shas: list[str]) -> set[str]:
@@ -568,10 +842,7 @@ def _known(root: Path, env: dict[str, str], remote: str) -> tuple[list[str], str
     """Commits that the remote has, as far as they are here, and a note."""
     fetched = f"refs/remotes/{remote}/"
     refs = _git(root, env, "for-each-ref", "--format=%(refname)", fetched).split("\n")
-    # Asking the remote needs the user's own settings, such as a credential helper.
-    kept = ("GIT_ASKPASS", "GIT_CONFIG", "GIT_SSH", "GIT_SSL")
-    own = {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG")}
-    own |= {k: v for k, v in os.environ.items() if k.startswith(kept)}
+    own = _users_own(env)
     address = remote
     try:
         url = ("remote", "get-url", "--", remote)
@@ -612,18 +883,19 @@ def _known(root: Path, env: dict[str, str], remote: str) -> tuple[list[str], str
 
 def _outgoing(
     root: Path, env: dict[str, str], commit: str, known: list[str]
-) -> tuple[str, set[str]]:
-    """What to scan before a push, and the commits in it that the remote lacks."""
+) -> tuple[str, set[str], list[str]]:
+    """What to scan before a push, the commits in it that the remote lacks, and those
+    that the remote has where they begin."""
     without = "".join(f"^{name}\n" for name in known)
     newer = ("rev-list", "--boundary", "--stdin", commit)
     lines = _git(root, env, *newer, stdin=without).split()
     new = {line for line in lines if not line.startswith("-")}
     edge = [line[1:] for line in lines if line.startswith("-")]
     if not edge:
-        return commit, new
+        return commit, new, edge
     # The scanner takes one range. It can hold commits that the remote has.
     newest = ("rev-list", "--no-walk=sorted", "--max-count=1")
-    return f"{_git(root, env, *newest, *edge).strip()}..{commit}", new
+    return f"{_git(root, env, *newest, *edge).strip()}..{commit}", new, edge
 
 
 def _only_merged(root: Path, env: dict[str, str], item: dict[str, Any]) -> bool:
@@ -797,22 +1069,244 @@ def _accepted(path: Path) -> set[str]:
     return {line.split()[0] for line in lines if line.strip() and line[0] != "#"}
 
 
+def _public_value(value: str) -> str:
+    """Why a value is given to every browser, or nothing."""
+    found = (why for form, why in PUBLIC_VALUES.items() if re.fullmatch(form, value))
+    return next(found, "")
+
+
+def _verdict(variable: str, value: str) -> tuple[str, bool]:
+    """Why a value of an .env file is no secret ("": it is one), and whether that is so
+    whatever the scanner says: a public key by its form."""
+    if WITH_PASSWORD.search(value):
+        return "", False
+    if why := _public_value(value):
+        return why, True
+    # A word such as `password` is in many pages by chance; a password has more.
+    random = bool(re.search(r"[A-Za-z]", value)) and (
+        len(value) >= 16 or bool(re.search(r"[\d\W_]", value))
+    )
+    if STRONG_NAME.search(variable):
+        return ("" if random else "a word, not a random value"), False
+    if re.fullmatch(GOOGLE_KEY, value):
+        if not FOR_BROWSERS.search(variable):
+            return "", False
+        return (
+            "a Google API key for the browser, public when it is limited to your web "
+            "site"
+        ), True
+    if PUBLIC_NAME.search(variable):
+        return "its name says that it is public", False
+    if not SECRET_NAME.search(variable):
+        return "its name does not say that it is a secret", False
+    return ("" if random else "a word, not a random value"), False
+
+
+def _env_secrets(root: Path) -> dict[str, tuple[str, str, bool]]:
+    """The values in the .env files of the project that can be secrets: what they are,
+    with name and file, why one is no secret, and whether that is so whatever the
+    scanner says. A build reads these files also when Git ignores them."""
+    found = {}
+    for path in _files(root):
+        name = path.relative_to(root).as_posix()
+        if not re.fullmatch(r"\.env(\.[\w.-]+)?", path.name) or LEFT_OUT.search(name):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for variable, value in ENV_LINE.findall(text):
+            value = value.strip("'\"")
+            if len(value) < 8 or not (
+                MAY_BE_SECRET.search(variable) or WITH_PASSWORD.search(value)
+            ):
+                continue
+            found.setdefault(
+                value, (f"{variable} of {name}", *_verdict(variable, value))
+            )
+    return found
+
+
+def _env_leaks(root: Path, folder: Path, only: str) -> list[dict[str, Any]]:
+    """Findings for the values of the .env files that are in these files, which the
+    scanner can miss: it does not know the name of the variable."""
+    values = _env_secrets(root)
+    if not values:
+        return []
+    place = folder / only
+    files = [place] if place.is_file() else [p for p in _files(place) if p.is_file()]
+    findings = []
+    for path in files:
+        if not path.stat().st_size:
+            continue
+        with (
+            path.open("rb") as data,
+            mmap.mmap(data.fileno(), 0, access=mmap.ACCESS_READ) as text,
+        ):
+            for value, (what, why, surely) in values.items():
+                if text.find(value.encode()) >= 0:
+                    fingerprint = hashlib.sha256(value.encode()).hexdigest()
+                    findings.append(
+                        {
+                            "rule_id": what,
+                            "location": {"path": path.relative_to(folder).as_posix()},
+                            "match": {"fingerprint": fingerprint},
+                            "public": why,
+                            "surely": surely,
+                            "google": bool(re.fullmatch(GOOGLE_KEY, value)),
+                        }
+                    )
+    return findings
+
+
+def _artifact_leaks(
+    tool: str,
+    root: Path,
+    artifact: str,
+    options: list[str],
+    accepted: set[str],
+    env: dict[str, str],
+) -> Report:
+    """Secrets in what is delivered, such as a value that the build put into a page."""
+    if not Path(artifact).exists():
+        return Report(
+            [f"  {artifact} is no file or folder, so not searched for secrets"]
+        )
+    place = Path(artifact).resolve()
+    # From inside a folder, as above. A build can repeat one secret in many files.
+    folder, only = (place, ".") if place.is_dir() else (place.parent, f"./{place.name}")
+    places: dict[str, list[str]] = {}
+    # A build makes new keys for its own use, and a program contains text that looks like
+    # one, so only what is surely a secret counts here, and the values of the .env files.
+    options = [*options, "--confidence=high"]
+    scanned = _leaks(tool, folder, None, options, env, only)
+    values = _env_leaks(root, folder, only)
+    # A value of an .env file is named by its variable. A public key by its form is no
+    # secret, also when the scanner finds it; otherwise the scanner's finding counts.
+    by_value = {_fingerprint(item): item for item in values}
+    found = []
+    for item in scanned:
+        mine = by_value.get(_fingerprint(item), {})
+        if mine.get("surely"):
+            item["public"] = mine["public"]
+        elif mine and not mine["public"]:
+            continue
+        found.append(item)
+    seen = {_fingerprint(item) for item in scanned}
+    found += [x for x in values if not (x["public"] and _fingerprint(x) in seen)]
+    # A web server gives such a file to everyone who asks for it.
+    place = folder / only
+    inside = [place] if place.is_file() else [p for p in _files(place) if p.is_file()]
+    found += [
+        {
+            "rule_id": "an .env file",
+            "location": {"path": path.relative_to(folder).as_posix()},
+        }
+        for path in inside
+        if re.fullmatch(r"\.env(\.[\w.-]+)?", path.name)
+        and not LEFT_OUT.search(path.name)
+    ]
+    left: dict[tuple[str, str], str] = {}
+    google = False
+    for item in found:
+        where = item.get("location", {})
+        file = str(where.get("path", "?")).removeprefix("./")
+        on_disk = folder / file
+        rule = item.get("rule_id")
+        line = f":{where['start_line']}" if where.get("start_line") else ""
+        if item.get("public"):
+            # Two keys in one line are two lines here.
+            key = (f"{rule} in {file}{line}", _fingerprint(item))
+            left.setdefault(key, item["public"])
+            continue
+        if rule == "jwt" and item.get("role") == "anon":
+            continue  # Supabase gives this key to every browser.
+        if rule == "jwt" and item.get("role") == "service_role":
+            rule = "jwt (a Supabase service_role key: it must never reach the browser)"
+        if not on_disk.is_file():
+            on_disk = folder / file.partition("!")[0]  # an archive
+        elif rule == "private-key":
+            with on_disk.open("rb") as data:
+                # A program that can read keys contains the lines around a key.
+                if b"\0" in data.read(8000):
+                    continue
+        known = _fingerprint(item)
+        if not known:
+            known = _git(root, env, "hash-object", "--no-filters", str(on_disk)).strip()
+        places.setdefault(known, []).append(f"{rule} in {file}{line}")
+        if known not in accepted:
+            google |= rule == "gcp-api-key" or bool(item.get("google"))
+    report = Report()
+    for known in places.keys() - accepted:
+        first, *others = places[known]
+        more = f" and {len(others)} more places" if others else ""
+        report.failures.append(
+            f"secret in the artifact: {first}{more}, fingerprint {known}"
+        )
+    report.failures.sort()
+    report.lines.append(f"Secrets in {artifact}: {len(report.failures)} found")
+    report.lines += [
+        f"  left out: {place}: {why}"
+        for (place, _), why in list(left.items())[:LEFT_OUT_MAX]
+    ]
+    if len(left) > LEFT_OUT_MAX:
+        report.lines.append(f"  ... {len(left) - LEFT_OUT_MAX} more left out")
+    if report.failures:
+        report.lines.append(
+            "  Everyone who gets this artifact can read them. A secret stays on the "
+            "server: take it out of what the build gets, such as a variable that begins "
+            "with VITE_ or NEXT_PUBLIC_, and build again. Was it delivered before? Then "
+            "also replace it where it was issued. Is it meant to be public, such as a "
+            "publishable key? Then add its fingerprint to .betterleaksignore, with the "
+            "reason in a comment above it. That counts for the value, also when the next "
+            "build gives the file another name."
+        )
+    if google:
+        report.lines.append(
+            "  A Google key for Firebase or Maps that is limited to your web site is "
+            "public: add its fingerprint with that reason. A Gemini key never belongs "
+            "in the browser."
+        )
+    return report
+
+
+def _where(item: dict[str, Any]) -> str:
+    place = item.get("location", {})
+    if not place.get("path"):
+        return "the commit message"
+    line = place.get("start_line")
+    return f"{place['path']}:{line}" if line else str(place["path"])
+
+
+def _left_out(item: dict[str, Any]) -> bool:
+    """A finding of a generic rule, which is not sure, in a test, translation or sample.
+    A saved login, such as Playwright's .auth folder, has real tokens."""
+    path = str(item.get("location", {}).get("path") or "")
+    return (
+        str(item.get("rule_id")).startswith("generic-")
+        and item.get("confidence") in ("low", "medium")
+        and bool(LEFT_OUT.search(path))
+        and "/.auth/" not in f"/{path}"
+    )
+
+
 def check_secrets(
     root: Path,
     tree: Path,
     commit: str,
+    known: tuple[list[str], str],
     options: argparse.Namespace,
     scratch: Path,
     env: dict[str, str],
+    uncommitted: tuple[str, ...] = (),
 ) -> Report:
+    """`known`: commits that the remote has, and a note about them, before a push.
+    `uncommitted`: the commits that stand for the files as they are, and for what is
+    staged if that differs."""
     report = Report()
     revision = f"{options.since}..{commit}" if options.since else commit
     new, wanted = None, [revision]
     if options.outgoing is not None:
-        known, note = _known(root, env, options.outgoing)
-        wanted = [commit, *(f"^{name}" for name in known)]
-        report.lines += [note] if note else []
-        revision, new = _outgoing(root, env, commit, known)
+        wanted = [commit, *(f"^{name}" for name in known[0])]
+        report.lines += [known[1]] if known[1] else []
+        revision, new, _ = _outgoing(root, env, commit, known[0])
     shallow = _git(root, env, "rev-parse", "--is-shallow-repository").strip()
     if shallow == "true" and (new is None or (new and revision == commit)):
         raise CheckError(
@@ -848,6 +1342,7 @@ def check_secrets(
         commits = int(_git(root, env, "rev-list", "--count", revision))
     else:
         commits = len(new)
+    accepted = _accepted(tree / ".betterleaksignore")
     findings = _leaks(tool, root, revision, exceptions, env) if commits else []
     if new is not None:
         findings = [
@@ -866,22 +1361,25 @@ def check_secrets(
                 raise
             report.failures.append(str(exc))  # with what the first scan found
         findings += [item for item in binary if _fingerprint(item) not in found]
-        accepted = _accepted(tree / ".betterleaksignore")
         findings = [item for item in findings if _fingerprint(item) not in accepted]
         if large:
             report.lines.append(
                 f"  {large} files over {BINARY_MAX // 1_000_000} MB were searched only "
                 "if they are text"
             )
+    left = [item for item in findings if _left_out(item)]
+    findings = [item for item in findings if not _left_out(item)]
+    here, staged = 0, 0
     for item in findings:
-        place = item.get("location", {})
-        where = "the commit message"
-        if place.get("path"):
-            line = place.get("start_line")
-            where = f"{place['path']}:{line}" if line else str(place["path"])
-        sha = str(item.get("attributes", {}).get("git.sha", ""))[:12]
+        sha = str(item.get("attributes", {}).get("git.sha", ""))
+        when = f"commit {sha[:12]}"
+        if sha in uncommitted[1:]:
+            when, staged = "staged with `git add`, not committed", staged + 1
+        elif sha in uncommitted:
+            when = "not committed"
+        here += sha in uncommitted
         report.failures.append(
-            f"secret: {item.get('rule_id')} in {where}, commit {sha}, "
+            f"secret: {item.get('rule_id')} in {_where(item)}, {when}, "
             f"fingerprint {_fingerprint(item)}"
         )
     if marked := sum(_marked(root, env, item) for item in findings):
@@ -889,29 +1387,61 @@ def check_secrets(
             f"  {marked} of these have a comment such as `betterleaks:allow` in their "
             "line. That does not count here."
         )
-    report.lines.insert(0, f"Secrets: {len(findings)} found in {commits} commits")
+    searched = f"{commits} commits"
+    if options.worktree:
+        searched = f"{commits - len(uncommitted)} commits and the files as they are now"
+    report.lines.insert(0, f"Secrets: {len(findings)} found in {searched}")
+    if left:
+        report.lines.append(
+            f"  {len(left)} left out: findings of a general rule that are not sure, in "
+            "tests, translations and samples"
+        )
+        report.lines += [
+            f"  left out: {item.get('rule_id')} in {_where(item)}, fingerprint "
+            f"{_fingerprint(item)}"
+            for item in left[:LEFT_OUT_MAX]
+        ]
+        if len(left) > LEFT_OUT_MAX:
+            report.lines.append(f"  ... {len(left) - LEFT_OUT_MAX} more")
+    if here:
+        report.lines.append(
+            "  Take a secret that is not committed out of the file before you commit, "
+            f"for example into a file that .gitignore names. {IF_NONE}"
+        )
+    if staged:
+        report.lines.append(
+            "  A commit takes what `git add` staged, also when the file changed since. "
+            "So stage the file again with `git add <file>`, or unstage it with "
+            "`git restore --staged <file>`."
+        )
     if findings and new is not None:
         report.lines.append(
             "  Do not push these commits. Removing a secret in one more commit is not "
             "enough: it has to leave the commits that have it, or be replaced where it "
             f"was issued. {IF_NONE}"
         )
-    elif findings:
+    elif len(findings) > here:
         report.lines.append(
             "  A secret in the history is leaked, also when a later commit removes "
             "it: replace it where it was issued, then add its fingerprint to "
             f".betterleaksignore. {IF_NONE}"
         )
+    if options.artifact:
+        built = _artifact_leaks(tool, root, options.artifact, exceptions, accepted, env)
+        report.lines += built.lines
+        report.failures += built.failures
     return report
 
 
 # Packages
 
 
+OF_OTHERS = {"node_modules", "vendor", ".venv"}  # folders with installed packages
+
+
 def _files(tree: Path) -> Iterator[Path]:
-    skipped = {"node_modules", "vendor", ".venv"}
     for folder, folders, names in os.walk(tree):
-        folders[:] = sorted(set(folders) - skipped)
+        folders[:] = sorted(set(folders) - OF_OTHERS - {".git"})
         for name in sorted(names):
             path = Path(folder) / name
             if not path.is_symlink():
@@ -921,7 +1451,8 @@ def _files(tree: Path) -> Iterator[Path]:
 def _load(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
-        data = json.loads(text) if path.suffix == ".json" else tomllib.loads(text)
+        is_json = path.suffix == ".json" or path.name == "composer.lock"
+        data = json.loads(text) if is_json else tomllib.loads(text)
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -938,13 +1469,19 @@ def _python_name(text: str) -> str:
     return re.sub(r"[-_.]+", "-", match.group(1)).lower() if match else ""
 
 
-def _python_names(data: dict[str, Any]) -> set[str]:
-    project, poetry = _table(data, "project"), _table(data, "tool", "poetry")
+def _python_rows(data: dict[str, Any]) -> list[str]:
+    """The requirements in [project] and [dependency-groups] of a pyproject.toml."""
+    project = _table(data, "project")
     lists = [project.get("dependencies")]
     lists += _table(project, "optional-dependencies").values()
     lists += _table(data, "dependency-groups").values()
     rows = [row for rows in lists if isinstance(rows, list) for row in rows]
-    names = {_python_name(row) for row in rows if isinstance(row, str)}
+    return [row for row in rows if isinstance(row, str)]
+
+
+def _python_names(data: dict[str, Any]) -> set[str]:
+    project, poetry = _table(data, "project"), _table(data, "tool", "poetry")
+    names = {_python_name(row) for row in _python_rows(data)}
     tables = [_table(poetry, "dependencies"), _table(poetry, "dev-dependencies")]
     tables += [
         _table(poetry, "group", g, "dependencies") for g in _table(poetry, "group")
@@ -1019,6 +1556,8 @@ def _own_packages(tree: Path) -> set[tuple[str, str, str]]:
 
 
 def _is_own(part: Part, own: set[tuple[str, str, str]]) -> bool:
+    if part.version == "0.0.0-use.local":  # Yarn, for each package of the workspace
+        return True
     name = part.name.rsplit("/", 1)[-1] if part.kind == "maven" else part.name
     versions = {v for kind, n, v in own if (kind, n) == (part.kind, name)}
     return bool(versions) and (not part.version or bool(versions & {part.version, "*"}))
@@ -1030,9 +1569,17 @@ def _is_requirements(path: Path) -> bool:
 
 
 def make_readable(tree: Path) -> None:
+    """Give the files of this copy of the project names that Syft reads."""
     for path in list(_files(tree)):
         if _is_requirements(path) and "requirements" not in path.name:
             path.rename(path.with_name(path.name + RENAMED))
+        # npm takes this one instead of package-lock.json, which has the same form.
+        if path.name == "npm-shrinkwrap.json":
+            shutil.copyfile(path, path.with_name("package-lock.json"))
+        # Syft reads only "packages", not those for the development.
+        if path.name == "composer.lock" and (data := _load(path)).get("packages-dev"):
+            data["packages"] = [*(data.get("packages") or []), *data["packages-dev"]]
+            path.write_text(json.dumps(data), encoding="utf-8")
 
 
 def not_checked(
@@ -1051,10 +1598,16 @@ def not_checked(
             text = path.read_text(encoding="utf-8", errors="replace")
             rows = text.replace("\\\n", " ").splitlines()
             wanted: set[str] | None = {_python_name(row) for row in rows} - {""}
-            kind, folders, need = "pypi", [], "an exact version (`==`)"
+            kind, folders, need = "pypi", [], "needs an exact version (`==`)"
         elif key in LOCKS:
-            wanted, need = _wanted(path), LOCKS[key]
+            wanted, need = _wanted(path), f"needs {LOCKS[key]}"
             kind, folders = KINDS.get(key, "pypi"), [name.parent]
+            beside = re.findall(r"[\w-]+\.[\w.]+", LOCKS[key])
+            if lock := next((x for x in beside if (path.parent / x).is_file()), ""):
+                need = (
+                    f"not in {lock}: add them with the package manager, so that "
+                    f"{lock} has them"
+                )
             if wanted is not None or key in SHARED_LOCK:
                 folders = list(name.parents)
             folders.append(name.parent / "requirements")
@@ -1073,7 +1626,7 @@ def not_checked(
             missing = sorted(n for n in wanted - read if (kind, n) not in own_names)
         if missing:
             more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
-            found.append(f"{name}: {', '.join(missing[:5])}{more}; needs {need}")
+            found.append(f"{name}: {', '.join(missing[:5])}{more}; {need}")
     # Maven takes versions from a parent that is not in the repository. Elsewhere a
     # missing version is normal: a Go module in another folder, or a Gradle wrapper.
     files = {part.files[0] for part in parts if part.files}
@@ -1087,6 +1640,193 @@ def not_checked(
             text = ", ".join(sorted(names)[:5])
             found.append(f"{file}: {len(names)} without a version, such as {text}")
     return found
+
+
+def _settings(path: Path) -> str:
+    """The settings in a file, one in each line; of TOML and JSON with their tables."""
+    if path.suffix not in {".json", ".toml"}:
+        return path.read_text("utf-8", errors="replace") if path.is_file() else ""
+    lines, left = [], [("", _load(path))]
+    while left:
+        before, table = left.pop()
+        for name, value in table.items():
+            if isinstance(value, dict):
+                left.append((f"{before}{name}.", value))
+            else:
+                lines.append(f"{before}{name} = {value}")
+    return "\n".join(lines)
+
+
+def unguarded(
+    tree: Path, parts: Iterable[Part], accepted: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """The settings for safe installs that are missing beside the lock files with these
+    packages, and a note for each package manager that has no such setting."""
+    own = _own_packages(tree)
+    locks = {file for part in parts if not _is_own(part, own) for file in part.files}
+    return _missing_settings(tree, map(Path, locks), accepted)
+
+
+def _undecided_builds(root: Path, locks: Iterable[Path]) -> list[str]:
+    """Installed packages that npm builds from their binding.gyp at `npm ci`, also with
+    strict-allow-scripts, while allowScripts in package.json does not decide on them."""
+    found = []
+    for lock in sorted(lock for lock in locks if lock.name == "package-lock.json"):
+        folder = root / lock.parent
+        decided = _decided(folder / "package.json")
+        for key in sorted(_table(_load(root / lock), "packages")):
+            name = key.rpartition("node_modules/")[2]
+            if (
+                not name
+                or name in decided
+                or not (folder / key / "binding.gyp").is_file()
+            ):
+                continue
+            # npm runs an install script instead, and strict-allow-scripts stops that.
+            scripts = _table(_load(folder / key / "package.json"), "scripts")
+            if not {"install", "preinstall"} & scripts.keys():
+                shown = shlex.quote(name)
+                found.append(
+                    f"{lock}: {name} builds native code at `npm ci` without asking, "
+                    "also with strict-allow-scripts: `npm install-scripts deny "
+                    f"{shown}`, or `approve {shown}` and `npm rebuild {shown}` when it "
+                    "does not work without it"
+                )
+    return found
+
+
+def _missing_settings(
+    tree: Path, locks: Iterable[Path], accepted: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """The settings for safe installs that these lock files lack, and notes."""
+    allowed = [Path(path) for path in accepted]
+    missing, notes = [], []
+    for name in sorted(locks):
+        if any(name.is_relative_to(prefix) for prefix in allowed):
+            continue
+        if OF_OTHERS & set(name.parts):
+            continue
+        if name.name == "yarn.lock" and "\n__metadata:" not in _settings(tree / name):
+            notes.append(
+                f"  {name}: Yarn 1 has no setting that keeps out versions which are only "
+                "hours old; Yarn 4, npm and pnpm have one"
+            )
+            continue
+        for file, setting, value, todo in GUARDS.get(name.name, ()):
+            texts = {name.parent: _settings(tree / name.parent / file)}
+            for folder in name.parents if file in ABOVE else ():
+                text = _settings(tree / folder / file)
+                if re.search(f"^{ABOVE[file]}", text, re.M):
+                    texts[folder] = text
+            line = rf"^{setting}\s*[=:]\s*[\"']?{value}"
+            if not any(re.search(line, text, re.M) for text in texts.values()):
+                place = next((f for f, text in texts.items() if text), name.parent)
+                before = "" if place == Path() else f"{place}/"
+                missing.append(f"{name}: {todo.format(before)}")
+        here, elsewhere = (
+            _undecided(tree, name) if name.name == "package-lock.json" else ([], [])
+        )
+        if here:
+            missing.append(
+                f"{name}: allowScripts in package.json does not decide on the install "
+                f"scripts of {', '.join(here[:5])}, so `npm ci` stops. {DECIDE_SCRIPTS}"
+            )
+        if elsewhere:
+            commands = (shlex.quote(f"allowScripts.{x}=false") for x in elsewhere)
+            notes.append(
+                f"  {name}: npm installs {', '.join(elsewhere[:5])} only on other "
+                "systems, and `npm ci` stops there until allowScripts decides on them: "
+                + ", ".join(f"`npm pkg set {x} --json`" for x in commands)
+            )
+    return missing, notes
+
+
+def _undecided(tree: Path, lock: Path) -> tuple[list[str], list[str]]:
+    """The packages of this lock file with install scripts that allowScripts in the
+    package.json beside it does not name: those that npm installs here, and those only
+    for other systems, such as fsevents. With ignore-scripts, none run."""
+    folder = tree / lock.parent
+    if re.search(r"(?m)^ignore-scripts\s*=\s*true", _settings(folder / ".npmrc")):
+        return [], []
+    decided = _decided(folder / "package.json")
+    found: tuple[set[str], set[str]] = (set(), set())
+    for key, entry in _table(_load(tree / lock), "packages").items():
+        name = key.rpartition("node_modules/")[2]
+        if isinstance(entry, dict) and entry.get("hasInstallScript") and name:
+            found[not _installs_here(entry)].add(name)
+    return sorted(found[0] - decided), sorted(found[1] - decided)
+
+
+# The system and processor as npm names them, for the "os" and "cpu" of a package.
+NODE_OS = {"win32": "win32", "cygwin": "win32"}.get(sys.platform, sys.platform)
+NODE_OS = re.sub(r"\d+$", "", NODE_OS)  # freebsd14
+CPUS = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "i386": "ia32"}
+CPUS |= {"i686": "ia32", "armv7l": "arm", "armv6l": "arm", "ppc64le": "ppc64"}
+NODE_CPU = CPUS.get(platform.machine().lower(), platform.machine().lower())
+
+
+def _installs_here(entry: dict[str, Any]) -> bool:
+    """Whether npm installs a package of the lock file on this computer."""
+    for key, here in (("os", NODE_OS), ("cpu", NODE_CPU)):
+        values = entry.get(key) or []
+        values = [
+            str(value) for value in ([values] if isinstance(values, str) else values)
+        ]
+        allowed = [value for value in values if not value.startswith("!")]
+        if f"!{here}" in values or (allowed and here not in allowed):
+            return False
+    return True
+
+
+def _decided(manifest: Path) -> set[str]:
+    """The names in allowScripts of a package.json, without their versions."""
+    return {
+        "@" * key.startswith("@") + key.removeprefix("@").partition("@")[0]
+        for key in _table(_load(manifest), "allowScripts")
+    }
+
+
+def _package_files(
+    root: Path, env: dict[str, str], commit: str, known: list[str]
+) -> list[str]:
+    """Files that name packages, if the commits that the remote lacks change them."""
+    without = "".join(f"^{name}\n" for name in known)
+    changed = ("log", "--format=", "--name-only", "--no-renames", "-z")
+    changed += ("--diff-merges=combined", "--stdin", commit)
+    names = {Path(x) for x in _git(root, env, *changed, stdin=without).split("\0") if x}
+    return sorted(
+        str(path)
+        for path in names
+        if {path.name, path.suffix} & LOCKS.keys()
+        or _is_requirements(path)
+        or re.fullmatch(NAMES_PACKAGES, path.name)
+    )
+
+
+def _source(purl: str) -> str:
+    """For a package of a Linux distribution, the source package, which the advisories
+    name: openssl for libssl3. Debian names no point release there: debian-12."""
+    kind = purl.removeprefix("pkg:").partition("/")[0]
+    head, _, rest = purl.partition("?")
+    if kind not in DISTRIBUTIONS or not rest or "@" not in head:
+        return purl
+    query, hash_mark, subpath = rest.partition("#")
+    pairs = [pair.partition("=") for pair in query.split("&")]
+    qualifiers = {key: value for key, _, value in pairs}
+    upstream = unquote(qualifiers.pop("upstream", ""))
+    qualifiers.pop("arch", None)  # The binary packages of one source can differ in it.
+    distro = qualifiers.get("distro", "")
+    qualifiers["distro"] = re.sub(r"^(debian-\d+)\.\d+$", r"\1", distro)
+    if not distro:
+        del qualifiers["distro"]
+    path, _, version = head.rpartition("@")
+    if upstream:
+        name, _, own = upstream.partition("@")
+        namespace = path.rpartition("/")[0]
+        path = f"{namespace}/{quote(name, safe='')}"
+        version = quote(own, safe="") if own else version
+    query = "&".join(f"{key}={value}" for key, value in qualifiers.items())
+    return f"{path}@{version}{'?' * bool(query)}{query}{hash_mark}{subpath}"
 
 
 def _kind_and_name(purl: str) -> tuple[str, str]:
@@ -1140,69 +1880,210 @@ def _write_bom(path: Path, purls: Iterable[str]) -> None:
     path.write_text(json.dumps({**bom, "components": parts}), encoding="utf-8")
 
 
-def _fixed_in(package: dict[str, Any], ids: list[str]) -> str:
+NO_FIX = "no fix yet"
+MALWARE = "malware: "
+# What a Linux distribution has not fixed yet, no image of it can avoid.
+DISTRIBUTION_LISTS = ("Alpine", "Chainguard", "Debian", "Ubuntu", "Wolfi")
+
+
+@dataclass(frozen=True)
+class Vulnerability:
+    severity: float | None  # None: unknown
+    ids: frozenset[str]
+    text: str
+    old: bool  # A package of this name had it before.
+    system: bool  # Its package is of a Linux distribution,
+    waits: bool  # which has no fix for it yet.
+    package: tuple[str, str, str] = ("", "", "")  # ecosystem, name and version
+    fixes: tuple[str, ...] = ()  # versions with a fix
+
+
+def _fixed_in(package: dict[str, Any], ids: list[str]) -> list[str]:
+    """The versions with a fix. Only those of the package's own ecosystem count: for a
+    Linux distribution that is its release, such as Debian:12."""
+    own = (package["package"]["name"].lower(), package["package"]["ecosystem"].lower())
     versions = {
         event["fixed"]
         for item in package.get("vulnerabilities", [])
         if item.get("id") in ids
         for affected in item.get("affected", [])
-        if affected.get("package", {}).get("name", "").lower()
-        == package["package"]["name"].lower()
+        if (
+            str(affected.get("package", {}).get("name", "")).lower(),
+            str(affected.get("package", {}).get("ecosystem", "")).lower(),
+        )
+        == own
         for part in affected.get("ranges", [])
         if part.get("type") != "GIT"
         for event in part.get("events", [])
         if "fixed" in event
     }
-    return f"fixed in {' / '.join(sorted(versions)[:4])}" if versions else "no fix yet"
+    return sorted(versions)
+
+
+def _control_name(purl: str) -> str:
+    """The name of a planted package as the scanner gives it."""
+    kind, name = _kind_and_name(purl)
+    return name.rsplit("/", 1)[-1] if kind in DISTRIBUTIONS else name
+
+
+def _osv(
+    command: list[str], scratch: Path, env: dict[str, str], limit: int
+) -> subprocess.CompletedProcess[str] | None:
+    """The run of the vulnerability scanner, or None when it took too long."""
+    try:
+        return _run(command, scratch, env, timeout=limit)
+    except CheckError as exc:
+        if "timed out" not in str(exc):
+            raise
+        return None
 
 
 def _vulnerabilities(
-    purls: list[str], scratch: Path, env: dict[str, str], online: bool
-) -> list[tuple[float | None, set[str], str]]:
-    """Severity (None: unknown), IDs and description of each known vulnerability."""
+    purls: list[str],
+    before: set[str],
+    scratch: Path,
+    env: dict[str, str],
+    online: bool,
+    push: bool,
+) -> tuple[list[Vulnerability], str]:
+    """Each known vulnerability, and a note about the list of vulnerabilities.
+    `before`: the packages that were there before. A vulnerability counts as old when
+    a package of the same name had it then, also in another version."""
     tool = find_tool("osv-scanner", scratch, env)
-    checked, planted = scratch / "packages.cdx.json", scratch / "planted.cdx.json"
+    planted = scratch / "planted.cdx.json"
     kinds = {_kind_and_name(purl)[0] for purl in purls}
-    _write_bom(checked, purls)
-    _write_bom(planted, (KNOWN_BAD[kind] for kind in sorted(kinds & set(KNOWN_BAD))))
     command = [tool, "scan", "source", "--format", "json"]
-    command += ["--lockfile", str(checked), "--lockfile", str(planted)]
-    if not online:
-        command += ["--offline-vulnerabilities", "--download-offline-databases"]
+    # By file: the packages in it, and whether they were there before.
+    sources = {
+        "packages.cdx.json": [purl for purl in purls if purl not in before],
+        "before.cdx.json": [purl for purl in purls if purl in before],
+        "gone.cdx.json": sorted(before - set(purls)),  # only for what they had
+    }
+    for name, wanted in sources.items():
+        if wanted:
+            _write_bom(scratch / name, wanted)
+            command += ["--lockfile", str(scratch / name)]
+    bad = [KNOWN_BAD[kind] for kind in sorted(kinds & set(KNOWN_BAD))]
+    malware = {purl for kind in kinds for purl in KNOWN_MALWARE.get(kind, ())}
+    _write_bom(planted, [*bad, *sorted(malware)])
+    command += ["--lockfile", str(planted)]
+    limit, note = PUSH_SECONDS if push else TIMEOUT_SECONDS, ""
+    if online:
+        result = _osv(command, scratch, env, limit)
+    else:
         (_cache() / "osv").mkdir(parents=True, exist_ok=True)
-    result = _run(command, scratch, env)
+        command += ["--offline-vulnerabilities"]
+        result = _osv([*command, "--download-offline-databases"], scratch, env, limit)
+        if result is None or "unable to fetch OSV database" in result.stderr:
+            # The network can reach the remote but not the list: the last one can do.
+            kept = _osv(command, scratch, env, limit)
+            used = (
+                re.findall(r"Loaded .+? local db from (.+?all\.zip)", kept.stderr)
+                if kept
+                else []
+            )
+            if kept and kept.returncode in (0, 1) and used:
+                saved = min(Path(path).stat().st_mtime for path in used)
+                if time.time() - saved < LIST_SECONDS:
+                    result = kept
+                    day = time.strftime("%Y-%m-%d %H:%M", time.localtime(saved))
+                    note = (
+                        f"  the list of vulnerabilities is from {day}; it could not be "
+                        "updated"
+                    )
+    if result is None:
+        hint = "Repeat this with a better connection to the network"
+        if push:
+            hint = (
+                "Run this check once without `--outgoing`: it waits longer for the list "
+                "of vulnerabilities and keeps it. Then push again"
+            )
+        raise CheckError(
+            f"the packages were not checked after {limit // 60} minutes. {hint}"
+        )
     try:
         results = json.loads(result.stdout)["results"] or []
         if result.returncode not in (0, 1):
             raise ValueError
     except (ValueError, KeyError, TypeError):
         lines = [x for x in result.stderr.splitlines() if "Neither CPE" not in x]
+        text, hint = " ".join(lines), ""
+        if "could not load db" in text or "unable to fetch OSV database" in text:
+            text = lines[-1]
+            hint = (
+                ". The list of vulnerabilities could not be loaded: see that this "
+                "computer reaches osv-vulnerabilities.storage.googleapis.com, then "
+                "repeat this"
+            )
         raise CheckError(
-            "the vulnerability check failed: " + " ".join(lines)[-600:]
+            f"the vulnerability check failed: {text[-600:]}{hint}"
         ) from None
-    found, proven = [], set()
+    pending, proven, had = [], set(), set()
     for source in results:
-        control = Path(source["source"]["path"]).name == planted.name
+        file = Path(source["source"]["path"]).name
+        control = file == planted.name
         for package in source["packages"]:
             info = package["package"]
             if control:
-                proven.add(info["name"].lower().replace(":", "/"))
+                name = info["name"].lower().replace(":", "/")
+                proven.add(name)
+                ids = [i for group in package.get("groups", []) for i in group["ids"]]
+                if any(i.startswith("MAL-") for i in ids):
+                    proven.add(f"malware {name}")
                 continue
             for group in package.get("groups", []):
                 ids = group["ids"]
+                aliases = frozenset({*ids, *(group.get("aliases") or [])})
+                where = (info["ecosystem"], info["name"].lower())
+                if file != "packages.cdx.json":
+                    had |= {(*where, name) for name in aliases}
+                if file == "gone.cdx.json":
+                    continue
                 score = group.get("max_severity") or ""
                 severity = float(score) if re.fullmatch(r"[\d.]+", score) else None
+                shown = "unknown severity" if severity is None else f"{severity}"
+                fixes = _fixed_in(package, ids)
+                fixed = f"fixed in {' / '.join(fixes[:4])}" if fixes else NO_FIX
+                text = f"{info['name']} {info['version']} ({info['ecosystem']}): "
                 if any(name.startswith("MAL-") for name in ids):
                     severity = 10.0
-                shown = "unknown severity" if severity is None else f"{severity}"
-                text = f"{info['name']} {info['version']} ({info['ecosystem']}): "
-                text += f"{shown}, {', '.join(ids)}, {_fixed_in(package, ids)}"
-                found.append((severity, {*ids, *(group.get("aliases") or [])}, text))
+                    known = [*ids, *([fixed] if fixed != NO_FIX else [])]
+                    text = (
+                        f"{MALWARE}{text}{', '.join(known)}. Remove it. Was it installed "
+                        "on a computer? Then replace every secret that this computer "
+                        "could read"
+                    )
+                else:
+                    text += f"{shown}, {', '.join(ids)}, {fixed}"
+                system = info["ecosystem"].split(":")[0] in DISTRIBUTION_LISTS
+                waits = system and fixed == NO_FIX
+                item = Vulnerability(
+                    severity,
+                    aliases,
+                    text,
+                    False,
+                    system,
+                    waits,
+                    package=(info["ecosystem"], info["name"], info["version"]),
+                    fixes=tuple(fixes),
+                )
+                pending.append((where, item))
+    found = [
+        replace(item, old=any((*where, name) in had for name in item.ids))
+        for where, item in pending
+    ]
     for kind in sorted(kinds & set(KNOWN_BAD)):
-        if _kind_and_name(KNOWN_BAD[kind])[1] not in proven:
+        if _control_name(KNOWN_BAD[kind]) not in proven:
             raise CheckError(f"the vulnerability check missed {KNOWN_BAD[kind]}")
-    found.sort(key=lambda item: (item[0] is not None, -(item[0] or 0), item[2]))
-    return found
+    for kind in sorted(kinds & set(KNOWN_MALWARE)):
+        names = {f"malware {_kind_and_name(p)[1]}" for p in KNOWN_MALWARE[kind]}
+        if not names & proven:
+            raise CheckError(
+                f"the vulnerability check missed known malware ({kind}): "
+                + ", ".join(KNOWN_MALWARE[kind])
+            )
+    found.sort(key=lambda x: (x.severity is not None, -(x.severity or 0), x.text))
+    return found, note
 
 
 def _exceptions(tree: Path) -> tuple[dict[str, str], list[str]]:
@@ -1231,6 +2112,170 @@ def _exceptions(tree: Path) -> tuple[dict[str, str], list[str]]:
     return accepted, unused
 
 
+# How to give a package that another one brings the version with a fix, by lock file.
+OVERRIDES = {
+    "package-lock.json": '"overrides": {{"{0}": "^{1}"}} in package.json, then `npm install`',
+    "pnpm-lock.yaml": (
+        '"pnpm": {{"overrides": {{"{0}": "^{1}"}}}} in package.json, then `pnpm install`'
+    ),
+    "yarn.lock": '"resolutions": {{"{0}": "^{1}"}} in package.json, then `yarn install`',
+    "bun.lock": '"overrides": {{"{0}": "^{1}"}} in package.json, then `bun install`',
+    "uv.lock": (
+        'override-dependencies = ["{0}>={1}"] below `[tool.uv]` in pyproject.toml, then '
+        "`uv lock`"
+    ),
+}
+
+
+def _override(
+    tree: Path, item: Vulnerability, lock_files: dict[tuple[str, str], set[str]]
+) -> list[str]:
+    """How to give a vulnerable package that another one brings a version with a fix."""
+    kind = {"npm": "npm", "PyPI": "pypi"}.get(item.package[0])
+    if not kind or not item.fixes:
+        return []
+    name = item.package[1].lower()
+    if kind == "pypi":
+        name = re.sub(r"[-_.]+", "-", name)
+    asked = set()
+    for path in _files(tree):
+        if path.name in ("package.json", "pyproject.toml"):
+            asked |= _wanted(path) or set()
+    if name in asked:
+        return []  # The project asks for it itself.
+
+    def number(version: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in re.findall(r"\d+", version))
+
+    newer = [v for v in item.fixes if number(v) > number(item.package[2])]
+    fix = min(newer or item.fixes, key=number)
+    lines = []
+    for lock in sorted(lock_files.get((kind, name), ())):
+        if Path(lock).name not in OVERRIDES:
+            continue
+        parent, chain = "another package", _brought_by(tree / lock, name)
+        if chain:
+            parent = chain[-1]
+            if len(chain) > 1:
+                parent += f" (from {' > '.join(chain[:-1])})"
+        that = chain[-1] if chain else "that one"
+        lines.append(
+            f"  {name} comes with {parent}. Does a newer version of {that} not bring "
+            f"the fix? Then add {OVERRIDES[Path(lock).name].format(name, fix)}, and "
+            f"run the checks again ({lock})."
+        )
+    return lines
+
+
+def _brought_by(lock: Path, name: str) -> list[str]:
+    """The packages from one that the project asks for down to the one that brings
+    this package, by package-lock.json or uv.lock; empty when they do not say."""
+    data = _load(lock)
+    edges: dict[str, set[str]] = {}
+    if lock.name == "package-lock.json":
+        for key, entry in _table(data, "packages").items():
+            if not isinstance(entry, dict):
+                continue
+            kinds = ("dependencies", "optionalDependencies")
+            kinds += ("devDependencies",) * (key == "")
+            here = edges.setdefault(key.rpartition("node_modules/")[2], set())
+            here.update(n for kind in kinds for n in _table(entry, kind))
+    elif lock.name == "uv.lock":
+        for entry in _rows(data.get("package")):
+            if not isinstance(entry, dict):
+                continue
+            source = _table(entry, "source")
+            key = "" if {"editable", "virtual"} & source.keys() else entry.get("name")
+            groups = _table(entry, "dev-dependencies").values()
+            rows = [*_rows(entry.get("dependencies"))]
+            rows += [row for group in groups for row in _rows(group)]
+            edges.setdefault(_python_name(str(key or "")), set()).update(
+                _python_name(str(row.get("name", "")))
+                for row in rows
+                if isinstance(row, dict)
+            )
+    # The shortest way from the project to the package.
+    paths = deque([child] for child in sorted(edges.get("", ())))
+    seen: set[str] = set()
+    while paths:
+        path = paths.popleft()
+        if path[-1] in seen:
+            continue
+        seen.add(path[-1])
+        if name in edges.get(path[-1], ()):
+            return path
+        paths.extend([*path, child] for child in sorted(edges.get(path[-1], ())))
+    return []
+
+
+def _rows(value: Any) -> list[Any]:
+    """A list from a file of others, or an empty one when it is something else."""
+    return value if isinstance(value, list) else []
+
+
+def _named_only(tree: Path) -> list[str]:
+    """A note for each requirements file that may not name all packages."""
+    lines = []
+    for path in _files(tree):
+        if not _is_requirements(path):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        # pip-compile and `uv export` write these into a file of all packages.
+        if "--hash" not in text and "# via" not in text:
+            name = str(path.relative_to(tree)).removesuffix(RENAMED)
+            lines.append(
+                f"  {name}: only the packages that it names were checked, not those "
+                "that they bring along"
+            )
+    return lines
+
+
+def _checked_before(
+    root: Path, before: list[Path], scratch: Path, env: dict[str, str]
+) -> set[str]:
+    """The packages in these copies of earlier commits."""
+    known = set()
+    for number, folder in enumerate(before):
+        make_readable(folder)
+        output = scratch / f"before-{number}.cdx.json"
+        own = _own_packages(folder)
+        parts = make_sbom(f"dir:{folder}", root.name, "before", output, env)
+        known |= {_source(p.purl) for p in parts if p.version and not _is_own(p, own)}
+        known |= _pins(folder, parts)
+    return known
+
+
+def _pins(tree: Path, parts: Iterable[Part]) -> set[str]:
+    """Exact versions that package.json and pyproject.toml files name, of packages that
+    no lock file gave. So a known bad version is found without a lock file too."""
+    read = {(part.kind, part.name) for part in parts if part.version}
+    read |= {(kind, name) for kind, name, _ in _own_packages(tree)}
+    found = set()
+    for path in _files(tree):
+        if path.name == "package.json":
+            data = _load(path)
+            for kind in ("dependencies", "devDependencies", "optionalDependencies"):
+                for name, version in _table(data, kind).items():
+                    exact = re.fullmatch(r"=?v?(\d+\.\d+\.\d+(-[\w.]+)?)", str(version))
+                    if exact and ("npm", name.lower()) not in read:
+                        found.add(f"pkg:npm/{quote(name.lower())}@{exact[1]}")
+        elif path.name == "pyproject.toml":
+            for row in _python_rows(_load(path)):
+                exact = re.fullmatch(
+                    r"\s*([\w.-]+)\s*(\[[^]]*\])?\s*==\s*([\w.+!]+)\s*", row
+                )
+                name = _python_name(exact[1]) if exact else ""
+                if exact and ("pypi", name) not in read:
+                    found.add(f"pkg:pypi/{name}@{exact[3]}")
+    return found
+
+
+SETUP_HINT = (
+    "`python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup` adds this "
+    "check to the project, when the user wants it."
+)
+
+
 def check_packages(
     root: Path,
     tree: Path,
@@ -1238,8 +2283,16 @@ def check_packages(
     scratch: Path,
     env: dict[str, str],
     options: argparse.Namespace,
+    before: list[Path] | None = None,
+    changed: Iterable[str] = (),
+    malware_only: bool = False,
 ) -> Report:
-    report = Report()
+    """`before`: copies of the commits whose packages are known. A vulnerability then
+    fails only in the others, and malware in any. `changed`: the files that a push
+    changes. `malware_only`: the project does not want the vulnerability scan."""
+    report, push = Report(), options.outgoing is not None
+    # A project without this check gets no lines about what only this check does.
+    pipeline_here = (tree / "scripts/supply_chain.py").is_file()
     make_readable(tree)
     sources = [f"dir:{tree}"]
     if options.artifact:
@@ -1259,15 +2312,44 @@ def check_packages(
     purls: set[str] = set()
     for number, source in enumerate(sources):
         output = scratch / f"sbom-{number}.cdx.json"
-        parts = make_sbom(source, root.name, commit, output, env)
-        what = "the artifact" if number else "the commit"
+        version = "not committed" if options.worktree else commit
+        parts = make_sbom(source, root.name, version, output, env)
+        what = "the files" if options.worktree else "the commit"
+        what = "the artifact" if number else what
         kinds = Counter(kind for kind, _ in {(p.kind, p.purl) for p in parts})
         text = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items()))
         report.lines.append(f"SBOM of {what}: {text or 'no packages'}")
-        purls |= {p.purl for p in parts if p.version and not _is_own(p, own)}
+        purls |= {_source(p.purl) for p in parts if p.version and not _is_own(p, own)}
         if number == 0:
+            lock_files = {(p.kind, p.name): set(p.files) for p in parts}
             missing = not_checked(tree, parts, options.unlocked_ok)
-            report.failures += [f"packages not checked: {line}" for line in missing]
+            unsafe, without = unguarded(tree, parts, options.unlocked_ok)
+            if options.worktree:  # what is installed here
+                locks = {Path(file) for part in parts for file in part.files}
+                unsafe += _undecided_builds(root, locks)
+            report.lines += without + _named_only(tree)
+            problems = [f"packages not checked: {line}" for line in missing]
+            problems += [f"unsafe installs: {line}" for line in unsafe]
+            if not push:
+                report.failures += problems
+            # Only a known bad package stops a push: a project can have no lock file,
+            # and the exact versions in its project files are checked then.
+            elif pipeline_here:
+                report.lines += [
+                    f"  the check without --outgoing stops on this: {x}"
+                    for x in problems
+                ]
+            elif problems:
+                report.lines.append(
+                    "  Lock files or settings for safe installs are missing; "
+                    f"{SETUP_HINT}"
+                )
+            purls |= _pins(tree, parts)
+            if unsafe and not push:
+                report.lines.append(
+                    "  Unsafe installs: without these settings, a version gets here "
+                    "before anybody can know that it is malicious, or runs its scripts."
+                )
         unknown = {p.name for p in parts if not p.version and not _is_own(p, own)}
         if unknown:
             text = ", ".join(sorted(unknown)[:5])
@@ -1281,26 +2363,68 @@ def check_packages(
     if not purls:
         report.lines += ["Vulnerabilities: no packages to check", *notes]
         return report
-    blocking, others, used = [], [], set()
-    for score, ids, text in _vulnerabilities(
-        sorted(purls), scratch, env, options.online
-    ):
-        if match := sorted(ids & accepted.keys()):
+    known = _checked_before(root, before or [], scratch, env)
+    found, note = _vulnerabilities(
+        sorted(purls), known, scratch, env, options.online, push
+    )
+    notes += [note] if note else []
+    if malware_only:
+        vulnerabilities = [item for item in found if not item.text.startswith(MALWARE)]
+        found = [item for item in found if item.text.startswith(MALWARE)]
+        notes.append(f"  {len(vulnerabilities)} known vulnerabilities are not shown")
+    blocking, others, older, waiting, used = [], [], [], [], set()
+    system, hints = False, []
+    for item in found:
+        if match := sorted(item.ids & accepted.keys()):
             used.update(match)
-            notes.append(f"  accepted: {text}: {accepted[match[0]]}")
+            notes.append(f"  accepted: {item.text}: {accepted[match[0]]}")
         # An unknown severity may be a high one.
-        elif score is None or score >= options.fail_on:
-            blocking.append(text)
+        elif item.severity is not None and item.severity < options.fail_on:
+            others.append(item.text)
+        elif item.text.startswith(MALWARE):
+            blocking.append(item.text)
+        elif item.waits:
+            waiting.append(item.text)
         else:
-            others.append(text)
+            (older if item.old else blocking).append(f"vulnerable: {item.text}")
+            system |= item.system and not item.old
+            if not item.old:
+                hints += _override(tree, item, lock_files)
     notes += [
         f"  osv-scanner.toml: {name} is no longer needed"
         for name in sorted(accepted.keys() - used)
+        if not malware_only
     ]
     report.lines.append(
         f"Vulnerabilities: {len(blocking)} to fix and {len(others)} below "
         f"{options.fail_on:g} in {len(purls)} packages"
     )
+    where, option = ("the remote", "--outgoing") if push else ("HEAD", "--worktree")
+    if push and older and not pipeline_here:
+        report.lines.append(
+            f"  {len(older)} more that the remote has already. They do not stop the "
+            "push."
+        )
+        if not any(SETUP_HINT in line for line in report.lines):
+            report.lines.append(f"  {SETUP_HINT[0].upper()}{SETUP_HINT[1:]}")
+        older = []
+    for some, said in (
+        (
+            older,
+            f"more that {where} has already. They do not stop this. The check "
+            f"without {option} stops on them:",
+        ),
+        (
+            waiting,
+            "more in packages of a Linux distribution that has no fix for them yet. "
+            "They do not stop this. A newer image takes the fix when there is one:",
+        ),
+    ):
+        if some:
+            report.lines.append(f"  {len(some)} {said}")
+            report.lines += [f"    {text}" for text in some[:LINES_MAX]]
+            if len(some) > LINES_MAX:
+                report.lines.append(f"    ... {len(some) - LINES_MAX} more")
     unproven = {_kind_and_name(purl)[0] for purl in purls} - set(KNOWN_BAD)
     if unproven:
         kinds_text = ", ".join(sorted(unproven))
@@ -1308,30 +2432,174 @@ def check_packages(
     report.lines += [*notes, *(f"  {text}" for text in others[:LINES_MAX])]
     if len(others) > LINES_MAX:
         report.lines.append(f"  ... {len(others) - LINES_MAX} more")
-    report.failures += [f"vulnerable: {text}" for text in blocking]
+    report.failures += sorted(blocking, key=lambda text: not text.startswith(MALWARE))
+    if any(not text.startswith(MALWARE) for text in blocking):
+        report.lines.append(
+            "  Update what is vulnerable. Is there no fix, or can it not be used now? "
+            "Then ask the user about an exception for that one ID: an [[IgnoredVulns]] "
+            "entry with id, reason and ignoreUntil in osv-scanner.toml."
+        )
+    report.lines += sorted(set(hints))
+    if system:
+        report.lines.append(
+            "  The Linux distribution of the image has these fixes: build on the newest "
+            "image of its release, or update its packages in the Dockerfile, such as "
+            "`apk upgrade --no-cache` or `apt-get update && apt-get upgrade -y`."
+        )
     return report
 
 
 def _root(env: dict[str, str]) -> Path:
-    return Path(_git(Path.cwd(), env, "rev-parse", "--show-toplevel").rstrip("\n"))
+    try:
+        top = _git(Path.cwd(), env, "rev-parse", "--show-toplevel")
+    except CheckError as exc:
+        if "not a git repository" not in str(exc):
+            raise
+        raise CheckError(
+            f"{Path.cwd()} is in no Git repository. Go to the folder of the project, or "
+            "make it a repository with `git init`, then repeat this"
+        ) from None
+    return Path(top.rstrip("\n"))
+
+
+def _commit(root: Path, env: dict[str, str], name: str) -> str:
+    resolve = ("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
+    try:
+        return _git(root, env, *resolve).strip()
+    except CheckError:
+        raise CheckError(
+            f"this repository has no commit {name}; `git log --all --oneline` lists the "
+            "commits that it has"
+        ) from None
+
+
+def _no_commit_yet(root: Path, env: dict[str, str]) -> bool:
+    try:
+        return not _git(root, env, "rev-parse", "--verify", "HEAD")
+    except CheckError:
+        return True
+
+
+def _snapshot(
+    root: Path, env: dict[str, str], folder: Path, parents: list[str]
+) -> tuple[list[str], dict[str, str]]:
+    """Commits with what is staged, if that differs from the last commit, and with the
+    files as they are now, the last one first; and the environment in which Git finds
+    them. The index is a copy and new objects go to `folder`, so nothing changes here."""
+
+    def place(name: str) -> str:
+        where = ("rev-parse", "--path-format=absolute", "--git-path", name)
+        return _git(root, env, *where).rstrip("\n")
+
+    (folder / "objects").mkdir(parents=True)
+    index, copy = Path(place("index")), folder / "index"
+    if index.is_file():
+        # With the time stamp, which Git compares with those of the files.
+        shutil.copy2(index, copy)
+    # Quoted, because Git splits this list at colons.
+    env = env | {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": json.dumps(
+            place("objects"), ensure_ascii=False
+        ),
+        "GIT_OBJECT_DIRECTORY": str(folder / "objects"),
+    }
+    # What the user lets Git ignore everywhere is no file of this project.
+    ignored = ("config", "--type=path", "--default=", "core.excludesFile")
+    file = _git(root, _users_own(env), *ignored).rstrip("\n")
+    options = ("-c", f"core.excludesFile={file}") if file else ()
+    temporary = env | {"GIT_INDEX_FILE": str(copy)}
+    options += ("-c", "core.splitIndex=false")
+    author = ("-c", "user.name=check", "-c", "user.email=check@example.invalid")
+    made = []
+    try:
+        # A plain `git commit` takes what is staged, also when the file changed since.
+        staged = _git(root, temporary, *options, "write-tree").strip()
+    except CheckError:
+        staged = ""  # The index has a conflict; adding the files below resolves it.
+    if parents:
+        last = _git(root, env, "rev-parse", f"{parents[0]}^{{tree}}").strip()
+    else:
+        last = _git(root, env, "mktree", stdin="").strip()  # the empty tree
+    if staged and staged != last:
+        before = [word for parent in parents for word in ("-p", parent)]
+        message = ("-m", "Staged files")
+        made.append(
+            _git(root, env, *author, "commit-tree", staged, *before, *message).strip()
+        )
+        parents = made[:]
+    try:
+        _git(root, temporary, *options, "add", "--all")
+    except CheckError as exc:
+        text = str(exc).partition(" failed: ")[2]
+        raise CheckError(
+            f"Git cannot read the files as they are now: {text}. Correct that, or name "
+            "what is no part of the project in .gitignore, then repeat this"
+        ) from None
+    tree = _git(root, temporary, "write-tree").strip()
+    message = ("-m", "Files that are not committed")
+    before = [word for parent in parents for word in ("-p", parent)]
+    made.append(
+        _git(root, env, *author, "commit-tree", tree, *before, *message).strip()
+    )
+    return made[::-1], env
+
+
+def _copy(root: Path, env: dict[str, str], commit: str, target: Path) -> None:
+    """Write the files of a commit into an empty folder."""
+    index = env | {"GIT_INDEX_FILE": f"{target}.index"}
+    target.mkdir()
+    _git(root, index, "read-tree", commit)
+    _git(root, index, "checkout-index", f"--prefix={target}/", "--all")
+
+
+def _declined(tree: Path, name: str) -> bool:
+    """Whether a "Not wanted:" line of ENVIRONMENT.md names this check. A reason in
+    parentheses does not count."""
+    path = tree / "ENVIRONMENT.md"
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    lines = re.findall(r"(?im)^[^\w\n]*not wanted\b(.*)$", text)
+    said = re.sub(r"\([^()]*\)", "", " ".join(lines))
+    return bool(re.search(rf"(?i)(?<!\w){re.escape(name)}s?(?!\w| for | in )", said))
 
 
 def check(options: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="prime-supply-chain-") as folder:
         scratch = Path(folder).resolve()
         env = _environment(scratch)
-        root = _root(env)
-        resolve = ("rev-parse", "--verify", "--end-of-options")
-        commit = _git(root, env, *resolve, f"{options.commit}^{{commit}}").strip()
+        root, push = _root(env), options.outgoing is not None
+        parents = []
+        if options.commit == "HEAD" and _no_commit_yet(root, env):
+            if push:
+                raise CheckError(
+                    "there is no commit yet, so nothing to push: commit first"
+                )
+            said = "There is no commit yet, so this checks the files as they are now."
+            print(said, flush=True)
+            options.worktree = True
+        else:
+            parents = [_commit(root, env, options.commit)]
         if options.since:
-            since = f"{options.since}^{{commit}}"
-            options.since = _git(root, env, *resolve, since).strip()
+            options.since = _commit(root, env, options.since)
+        uncommitted: tuple[str, ...] = ()
+        # The commits with the packages that are known already: none for the full check.
+        before: list[str] | None = None
+        if options.worktree:
+            made, env = _snapshot(root, env, scratch / "now", parents)
+            commit, uncommitted, before = made[0], tuple(made), parents
+        else:
+            commit = parents[0]
+        known: tuple[list[str], str] = ([], "")
+        changed: list[str] = []
+        if push:
+            known = _known(root, env, options.outgoing)
+            changed = _package_files(root, env, commit, known[0])
+            before = _outgoing(root, env, commit, known[0])[2]
         tree = scratch / "tree"
         tree.mkdir()
         index = env | {"GIT_INDEX_FILE": str(scratch / "index")}
         _git(root, index, "read-tree", commit)
         files = ["--all"]
-        if options.outgoing is not None:  # it needs only the exceptions
+        if push and not changed:  # it needs only the exceptions
             listed = _git(root, index, "ls-files", "-sz", "--", *EXCEPTIONS.values())
             settings = EXCEPTIONS["--config"]
             text = (
@@ -1342,18 +2610,36 @@ def check(options: argparse.Namespace) -> int:
                 entries = filter(None, listed.split("\0"))
                 files = ["--", *(entry.partition("\t")[2] for entry in entries)]
         _git(root, index, "checkout-index", f"--prefix={tree}/", *files)
+        # A project can decline the vulnerability scan, but not the one for malware.
+        malware_only = bool(changed) and _declined(tree, "vulnerability scan")
+        if changed:
+            more = f" and {len(changed) - 3} more files" if len(changed) > 3 else ""
+            what = "checked too"
+            if malware_only:
+                what = (
+                    "checked for malware, not for vulnerabilities: ENVIRONMENT.md says "
+                    "Not wanted: vulnerability scan"
+                )
+            print(
+                f"These commits change {', '.join(changed[:3])}{more}, so the packages "
+                f"are {what}. This can take some minutes.",
+                flush=True,
+            )
+        copies = None
+        if before is not None and (changed or not push):
+            copies = [scratch / f"before-{n}" for n in range(len(before))]
+            for sha, copy in zip(before, copies, strict=True):
+                _copy(root, env, sha, copy)
         folders = [scratch / "secrets", scratch / "packages"]
         for path in folders:
             path.mkdir()
         with ThreadPoolExecutor(2) as pool:
-            jobs = [
-                pool.submit(check_secrets, root, tree, commit, options, folders[0], env)
-            ]
-            if options.outgoing is None:
+            secret = (root, tree, commit, known, options, folders[0], env, uncommitted)
+            jobs = [pool.submit(check_secrets, *secret)]
+            if changed or not push:
+                package = (root, tree, commit, folders[1], env, options, copies)
                 jobs.append(
-                    pool.submit(
-                        check_packages, root, tree, commit, folders[1], env, options
-                    )
+                    pool.submit(check_packages, *package, changed, malware_only)
                 )
             failures, broken = [], []
             for job in jobs:
@@ -1371,10 +2657,251 @@ def check(options: argparse.Namespace) -> int:
             print(f"FAILED: {text}")
         for text in broken:
             print(f"ERROR: {text}")
-        if broken:
+        # A finding counts first: after 2, "could not look", some pushes go on.
+        if broken and not failures:
             return 2
-        print(f"{'NOT OK' if failures else 'OK'}: commit {commit}")
+        what = "the files as they are now" if options.worktree else f"commit {commit}"
+        print(f"{'NOT OK' if failures else 'OK'}: {what}")
         return 1 if failures else 0
+
+
+# The form of a name in each registry.
+REGISTRIES = {
+    "npm": r"(@[\w.~-]+/)?[\w.~-]+",
+    "pypi": r"[\w.-]+",
+    "cargo": r"[\w-]+",
+    "composer": r"[\w.-]+/[\w.-]+",
+}
+YOUNG_DAYS = 90
+FEW_DOWNLOADS = 1000  # in a month
+# A package that so many use is known without a link to its source.
+MANY_DOWNLOADS = 100_000
+OLD_DAYS = 3 * 365  # since the newest version of a package on PyPI
+HOLDERS = ("npm/security-holder", "npm/deprecate-holder")
+# A name one letter away from a package with this many times the downloads is a doubt.
+TYPO_FACTOR = 100
+# On PyPI, the module names of these packages are the names of other packages.
+IMPORT_NAMES = {
+    "bs4": "beautifulsoup4",
+    "cv2": "opencv-python",
+    "dotenv": "python-dotenv",
+    "jwt": "PyJWT",
+    "pil": "Pillow",
+    "sklearn": "scikit-learn",
+    "yaml": "PyYAML",
+}
+
+
+def _ask(url: str) -> dict[str, Any]:
+    """The answer of a registry, empty when it does not know the package. It is asked
+    once more after it says that there were too many questions."""
+    request = urllib.request.Request(  # noqa: S310 - only the addresses in _facts
+        url, headers={"User-Agent": "supply-chain-check"}
+    )
+    for again in (True, False):
+        try:
+            with urllib.request.urlopen(request, timeout=ASK_SECONDS) as reply:  # noqa: S310
+                data = json.loads(reply.read(MAX_DOWNLOAD))
+            break
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+                if exc.code == 404:
+                    return {}
+                if exc.code == 429 and again:
+                    wait = (
+                        str(exc.headers.get("Retry-After", "")) if exc.headers else ""
+                    )
+                    time.sleep(min(int(wait) if wait.isdigit() else 5, ASK_SECONDS))
+                    continue
+            host = url.split("/")[2]
+            raise CheckError(
+                f"{host} did not answer: {exc}. Nothing is known about this package, so "
+                "do not install it yet: look at the network connection and repeat this "
+                "later"
+            ) from None
+    return data if isinstance(data, dict) else {}
+
+
+def _downloads(url: str, names: list[str]) -> dict[str, int | None]:
+    """Downloads in the last month by name, from one question for all of them. None:
+    not known, which a busy counter is no reason to stop for."""
+    try:
+        data = _ask(f"{url}{','.join(names)}")
+    except CheckError:
+        return dict.fromkeys(names)
+    if len(names) == 1:
+        data = {names[0]: data}
+    found: dict[str, int | None] = {}
+    for name in names:
+        entry = data.get(name)  # nothing for a package without downloads
+        found[name] = entry.get("downloads", 0) if isinstance(entry, dict) else 0
+    return found
+
+
+@dataclass
+class Facts:
+    first: str  # the first release
+    downloads: int | None  # in a month; None: not known
+    source: str  # the address of the source, as the registry gives it
+    doubts: list[str] = field(default_factory=list)
+
+
+def _facts(kind: str, name: str, downloads: dict[str, int | None]) -> Facts | None:
+    """What a registry says about a package, or None when it has none of this name.
+    `downloads`: of npm packages, asked for before."""
+    if kind == "npm":
+        data = _ask(f"https://registry.npmjs.org/{quote(name, safe='@')}")
+        if not data.get("versions"):
+            return None
+        source = data.get("repository")
+        source = source.get("url") if isinstance(source, dict) else source
+        if name not in downloads:
+            api = "https://api.npmjs.org/downloads/point/last-month/"
+            downloads |= _downloads(api, [name])
+        facts = Facts(data["time"]["created"], downloads[name], source or "")
+        latest = data["versions"].get(data.get("dist-tags", {}).get("latest"), {})
+        if latest.get("deprecated"):
+            # Its text is not shown: anybody can write it.
+            facts.doubts.append(
+                "npm marks its newest version as deprecated; its page on npmjs.com "
+                "often names the package to take instead"
+            )
+        return facts
+    if kind == "pypi":
+        data = _ask(f"https://pypi.org/pypi/{name}/json")
+        releases = data.get("releases", {}).values()
+        days = [file["upload_time_iso_8601"] for files in releases for file in files]
+        if not days:
+            return None
+        info = data["info"]
+        links = info.get("project_urls") or {}
+        links = [f"{name} {link}" for name, link in links.items()]
+        links.sort(key=lambda text: not re.search("(?i)source|repo|git(hub|lab)", text))
+        source = links[0].split()[-1] if links else info.get("home_page")
+        api = f"https://pypistats.org/api/packages/{name.lower()}/recent"
+        try:
+            month = _ask(api).get("data", {}).get("last_month")
+        except CheckError:
+            month = None
+        facts = Facts(
+            min(days), month if isinstance(month, int) else None, source or ""
+        )
+        newest = datetime.now(timezone.utc) - datetime.fromisoformat(max(days))
+        if newest.days > OLD_DAYS:
+            facts.doubts.append(f"its newest version is {newest.days // 365} years old")
+        if re.search(r"(?i)deprecated|do not use", str(info.get("summary") or "")):
+            facts.doubts.append("PyPI calls it deprecated")
+        if "Development Status :: 7 - Inactive" in (info.get("classifiers") or []):
+            facts.doubts.append("PyPI marks it as inactive")
+        if other := IMPORT_NAMES.get(name.lower()):
+            facts.doubts.append(f"`import {name}` is the module of the package {other}")
+        return facts
+    if kind == "cargo":
+        data = _ask(f"https://crates.io/api/v1/crates/{name}").get("crate")
+        if not data:
+            return None
+        recent = data.get("recent_downloads") or 0  # in 90 days
+        return Facts(data["created_at"], recent // 3, data.get("repository") or "")
+    data = _ask(f"https://packagist.org/packages/{name}.json").get("package")
+    if not data:
+        return None
+    facts = Facts(
+        data["time"], data["downloads"]["monthly"], data.get("repository") or ""
+    )
+    if data.get("abandoned"):
+        facts.doubts.append("Packagist marks it as abandoned")
+    return facts
+
+
+def _neighbors(name: str) -> list[str]:
+    """npm names one letter away: one left out, added, changed or swapped."""
+    letters, found = "abcdefghijklmnopqrstuvwxyz0123456789-", set()
+    for n in range(len(name) + 1):
+        start, end = name[:n], name[n:]
+        found |= {start + letter + end for letter in letters}
+        if end:
+            found.add(start + end[1:])
+            found |= {start + letter + end[1:] for letter in letters}
+        if len(end) > 1:
+            found.add(start + end[1] + end[0] + end[2:])
+    return sorted(x for x in found - {name} if x and x[0] not in "-." and x[-1] != "-")
+
+
+def _mistaken(name: str, downloads: int | None) -> str:
+    """A much more used npm package whose name is one letter away, or nothing."""
+    if "/" in name or downloads is None or downloads >= MANY_DOWNLOADS * 10:
+        return ""
+    api, names = "https://api.npmjs.org/downloads/point/last-month/", _neighbors(name)
+    counts: dict[str, int | None] = {}
+    for start in range(0, len(names), 128):
+        counts |= _downloads(api, names[start : start + 128])
+    other, most = max(counts.items(), key=lambda x: x[1] or 0, default=("", 0))
+    return other if (most or 0) >= TYPO_FACTOR * max(downloads, 1) else ""
+
+
+def look(options: argparse.Namespace) -> int:
+    """Ask the registries about packages before their first install."""
+    code = 0
+    for item in options.packages:
+        kind, _, name = item.partition(":")
+        if not re.fullmatch(REGISTRIES.get(kind, "(?!)"), name, re.ASCII):
+            raise CheckError(
+                f"{item} is no KIND:NAME. Write it like npm:express, pypi:requests, "
+                "cargo:serde or composer:symfony/yaml, without a version"
+            )
+    # The download counter of npm answers for many names at once, and only so often.
+    plain = [item[4:] for item in options.packages if re.fullmatch(r"npm:[^@]+", item)]
+    downloads: dict[str, int | None] = {}
+    api = "https://api.npmjs.org/downloads/point/last-month/"
+    for start in range(0, len(plain), 128):
+        downloads |= _downloads(api, sorted(set(plain))[start : start + 128])
+    for item in options.packages:
+        kind, _, name = item.partition(":")
+        try:
+            facts = _facts(kind, name, downloads)
+            if not facts:
+                code = 1
+                print(
+                    f"NO: {item}: the public registry has no such package. Do not install "
+                    "it: take the name from the documentation of the library."
+                )
+                continue
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(facts.first)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise CheckError(f"cannot read what is known about {item}: {exc}") from None
+        if any(holder in facts.source for holder in HOLDERS):
+            code = 1
+            print(
+                f"NO: {item}: npm took this package out or keeps its name, because it was "
+                "malicious or could be mistaken for another. Do not install it: take the "
+                "name from the documentation of the library."
+            )
+            continue
+        downloads_now = facts.downloads
+        used = f"{downloads_now} downloads in a month"
+        if downloads_now is None:
+            used = "downloads not known"
+        # The registry shows any text there. Only an address is shown to an agent.
+        link = re.search(r"[\w-]+[./][\w.~/-]{1,80}", facts.source, re.ASCII)
+        doubts = [f"only {age.days} days old"] if age.days < YOUNG_DAYS else []
+        if downloads_now is not None and downloads_now < FEW_DOWNLOADS:
+            doubts.append(f"only {used}")
+        if not link and (downloads_now or 0) < MANY_DOWNLOADS:
+            doubts.append("names no repository or home page")
+        doubts += facts.doubts
+        if kind == "npm" and (other := _mistaken(name, downloads_now)):
+            doubts.append(f"one letter away from `{other}`, which is used much more")
+        if doubts:
+            code = 1
+            print(
+                f"ASK: {item}: {', '.join(doubts)}. Compare the name with the "
+                "documentation of the library, and ask the user before you install it."
+            )
+        else:
+            where = f"from {link[0]}" if link else "names no repository"
+            print(f"OK: {item}: {age.days} days old, {used}, {where}")
+    return code
 
 
 def _default_branch(root: Path, env: dict[str, str]) -> str:
@@ -1400,9 +2927,35 @@ def _shell(script: Path) -> str:
     return match[1].rstrip() if match else ""
 
 
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _check_files(root: Path) -> list[str]:
+    """The files of CHECKS here that hold the project's command for all checks. A helper
+    of such a name does not, and this script runs on Linux and macOS, so check.ps1 only
+    counts alone."""
+    hook = _read(root / HOOK_FILE)
+    found = [
+        name
+        for name in CHECKS
+        if (root / name).is_file()
+        and (
+            name == "scripts/check"
+            or re.search(rf"{re.escape(name)}(?![\w.-])", hook)
+            # A command can be a list in a program: ["go", "vet"].
+            or RUNS_CHECKS.search(re.sub(r"[\"',\s]+", " ", _read(root / name)))
+        )
+    ]
+    return [name for name in found if name != "scripts/check.ps1"] or found
+
+
 def _check_command(root: Path) -> tuple[str, str]:
     """The project's command for all checks, or else what is missing for it."""
-    found = [name for name in CHECKS if (root / name).is_file()]
+    found = _check_files(root)
     if not found:
         return "", (
             "there is no command for all checks. Write scripts/check, or the same with "
@@ -1450,19 +3003,45 @@ def _for_clones(root: Path, env: dict[str, str]) -> tuple[dict[str, str], str]:
     return files, hint
 
 
+def _ours(name: str, text: str) -> bool:
+    """Whether `setup --update` may replace this file: the script, or a hook exactly as
+    this script or an earlier version wrote it. A hook with lines of the project stays."""
+    if name.endswith(".py"):
+        return True
+    command = re.compile(r'(?m)^    (.+)\n\) </dev/null \|\| stop "\1 failed"$')
+    template = command.sub(
+        lambda _: '    CHECK\n) </dev/null || stop "CHECK failed"', text
+    )
+    digest = hashlib.sha256(template.encode()).hexdigest()
+    return name == HOOK_FILE and (template == HOOK or digest in OLD_HOOKS)
+
+
 def setup(options: argparse.Namespace) -> int:
-    """Put this check into the repository. Never overwrites a different file."""
+    """Put this check into the repository. Never overwrites a different file, except an
+    older version of its own with `--update`."""
     env = _environment(Path(tempfile.gettempdir()))
     root = _root(env)
     files = {"scripts/supply_chain.py": Path(__file__).read_text(encoding="utf-8")}
     if options.github or (root / WORKFLOW_FILE).exists():
         branch = _default_branch(root, env)
         files[WORKFLOW_FILE] = WORKFLOW.replace("BRANCH", branch)
-    if options.hook:
-        command, missing = _check_command(root)
-        if missing:
-            print(f"nothing written: {missing}, then repeat this")
-            return 1
+    old_hook = _read(root / HOOK_FILE)
+    # --update also renews a hook that runs this check, unless the project changed it.
+    renew = options.update and "scripts/supply_chain.py" in old_hook
+    command, missing = _check_command(root) if options.hook or renew else ("", "")
+    if options.hook and missing:
+        if "there is no command" in missing and (HERE / "pipeline.py").is_file():
+            missing += (
+                ", then repeat this. Or run `python3 ~/.prime/agent/skills/"
+                "delivery-pipeline/pipeline.py setup`: it writes scripts/check, this "
+                "hook and the settings of the project"
+            )
+        else:
+            missing += ", then repeat this"
+        print(f"nothing written: {missing}")
+        return 1
+    hint = ""
+    if command:
         files[HOOK_FILE] = HOOK.replace("CHECK", command)
         rules, hint = _for_clones(root, env)
         files |= rules
@@ -1471,14 +3050,17 @@ def setup(options: argparse.Namespace) -> int:
         path = root / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise CheckError(f"{name} is not a normal file")
-        same = (
-            path.is_file()
-            and path.read_text(encoding="utf-8", errors="replace") == content
-        )
+        text = _read(path) if path.is_file() else None
         # Git leaves out a hook that is not executable.
-        if same and (name != HOOK_FILE or os.access(path, os.X_OK)):
+        if text == content and (name != HOOK_FILE or os.access(path, os.X_OK)):
             print(f"unchanged: {name}")
-        elif path.is_file() and not (same or (options.update and name.endswith(".py"))):
+        elif text not in (None, content) and not (options.update and _ours(name, text)):
+            if name == HOOK_FILE and not options.hook:
+                print(
+                    f"kept: {name} has lines of this project. It works with this "
+                    "version as it is."
+                )
+                continue
             how = "compare it with this version yourself"
             if name == HOOK_FILE:
                 how = "to get this version, remove yours and repeat this"
@@ -1497,21 +3079,37 @@ def setup(options: argparse.Namespace) -> int:
             written = True
     if not written:
         return code
+    if options.no_next:
+        print(hint.strip()) if hint else None
+        return code
     hook = (
-        "In the pre-push hook of this repository, only look for secrets: `python3 "
-        "scripts/supply_chain.py --commit <pushed commit> --outgoing <remote>`."
+        "In the pre-push hook of this repository, use `python3 scripts/supply_chain.py "
+        "--commit <pushed commit> --outgoing <remote>`, which looks for secrets and for "
+        "bad packages that the push brings in. "
     )
-    if options.hook:
+    if "--outgoing" in old_hook:
+        hook = hint and f"{hint.strip()} "
+    elif HOOK_FILE in files:
         hook = (
             f"Each clone, also this one, turns the hook on with `{HOOK_ON}`; write that "
-            f"into ENVIRONMENT.md as `Once after cloning: {HOOK_ON}`.{hint}"
+            f"into ENVIRONMENT.md as `Once after cloning: {HOOK_ON}`.{hint} "
         )
     print(
         "Next: leave scripts/supply_chain.py out of the formatter, linter and type "
         "checker of the project (ruff: `extend-exclude`), so that `setup --update` can "
-        "replace it. Commit these files and run `python3 scripts/supply_chain.py` once. "
-        f"{hook} Run the full check when dependencies change, and let the command that "
+        "replace it. These files belong to the project. "
+        f"{hook}Run the full check when dependencies change, and let the command that "
         "releases or deploys run it first and stop when it fails."
+    )
+    locks = [path.relative_to(root) for path in _files(root) if path.name in GUARDS]
+    if settings := _missing_settings(root, locks, [])[0]:
+        print(
+            "This version also checks the settings for safe installs. Correct these:\n"
+            + "\n".join(f"  {line}" for line in settings)
+        )
+    print(
+        "Then run `python3 scripts/supply_chain.py --worktree`, which checks the files "
+        "as they are now."
     )
     return code
 
@@ -1534,7 +3132,16 @@ def main(argv: list[str] | None = None) -> int:
     into.add_argument(
         "--hook",
         action="store_true",
-        help=f"Also write {HOOK_FILE}: a look for secrets and scripts/check --full",
+        help=f"Also write {HOOK_FILE}: the check with --outgoing and scripts/check --full",
+    )
+    # For pipeline.py, which gives the steps after it in its own list.
+    into.add_argument("--no-next", action="store_true", help=argparse.SUPPRESS)
+    ask = sub.add_parser("look", help="Ask about packages before their first install")
+    ask.add_argument(
+        "packages",
+        nargs="+",
+        metavar="KIND:NAME",
+        help="KIND is npm, pypi, cargo or composer. Only that registry is asked",
     )
     parser.add_argument("--commit", default="HEAD", help="What to check (HEAD)")
     part = parser.add_mutually_exclusive_group()
@@ -1542,11 +3149,21 @@ def main(argv: list[str] | None = None) -> int:
     part.add_argument(
         "--outgoing",
         metavar="REMOTE",
-        help="Only look for secrets, in the commits that this remote does not have",
+        help="Look for secrets in the commits that this remote does not have, and check "
+        "the packages if these commits change a file that names packages. A "
+        "vulnerability fails only in a version that the remote does not have yet",
+    )
+    parser.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Check the files as they are now, committed or not, and the history. A "
+        "vulnerability fails only in a package version that HEAD does not have",
     )
     parser.add_argument("--sbom", type=Path, help="Write the CycloneDX SBOM here")
     parser.add_argument(
-        "--artifact", help="Also check this file, folder or image (docker:NAME)"
+        "--artifact",
+        help="Also check this file, folder or image (docker:NAME); a file or folder, such "
+        "as a built web page, also for secrets",
     )
     parser.add_argument(
         "--fail-on", type=float, default=7.0, help="Lowest severity that fails (7.0)"
@@ -1559,11 +3176,16 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="PATH",
-        help="Accept a project file or folder without exact versions; repeatable",
+        help="Accept a file or folder, such as samples, without exact versions and "
+        "without the settings for safe installs; repeatable",
     )
     options = parser.parse_args(argv)
+    if options.worktree and (options.commit != "HEAD" or options.outgoing is not None):
+        parser.error(
+            "--worktree is about the files here; --commit and --outgoing are not"
+        )
     try:
-        return setup(options) if options.command == "setup" else check(options)
+        return {"setup": setup, "look": look}.get(options.command, check)(options)
     except (CheckError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

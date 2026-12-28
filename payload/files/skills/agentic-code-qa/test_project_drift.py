@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -419,7 +420,7 @@ class NeedTests(Base):
             (None, True),
             ({"README.md": "# A\n", "LICENSE": "x\n", ".github/a.yml": ""}, True),
             (python, True),
-            ({"docs/a.md": "# A\n"}, False),
+            ({"docs/a.md": "# A\n", "package.json": "{}\n"}, True),
             ({"main.tf": ""}, False),
             ({"app.py": "x = 1\n", "test_app.py": ""}, False),
             ({"app.py": "x = 1\n", **declined}, False),
@@ -428,9 +429,21 @@ class NeedTests(Base):
                 self.start(files)
                 before = project_drift.snapshot(self.repo)
                 self.write(go)
-                named = {words[0] for _, words in self.gaps(before)}
+                new = project_drift.new_project(self.repo, False, before, None)
+                self.assertEqual(new is not None, needed and files != python)
+                named = {words[0] for _, words in [*(new or []), *self.gaps(before)]}
                 self.assertEqual("linter for Go" in named, needed)
                 self.assertEqual("vulnerability scan" in named, needed)
+
+    def test_the_security_scans_come_with_their_command(self):
+        self.start({"app.py": "x = 1\n", "ruff.toml": ""})
+        before = project_drift.snapshot(self.repo)
+        self.write({"requirements.txt": "flask==3\n"})
+        self.write({"app.py": "x = 2\n"})
+        found = {words[0]: message for message, words in self.gaps(before)}
+        self.assertIn(
+            "supply_chain.py setup` adds it. After", found["vulnerability scan"]
+        )
 
     def test_a_package_can_bring_an_interface(self):
         page = "<html><body><p>{{ text }}</p></body></html>\n"
@@ -447,7 +460,8 @@ class NeedTests(Base):
         self.write({"scripts/check": "#!/bin/sh\ntrue\n"})
         self.assertIn(["linter for Python"], [words for _, words in self.gaps(before)])
         # Also in a project that has no linter.
-        self.start({"app.py": "x = 1\n", "test_app.py": "", "a.yml": "gitleaks\n"})
+        test = "def test_app():\n    pass\n"
+        self.start({"app.py": "x = 1\n", "test_app.py": test, "a.yml": "gitleaks\n"})
         before = project_drift.snapshot(self.repo)
         (self.repo / "test_app.py").unlink()
         self.assertEqual([words for _, words in self.gaps(before)], [["tests"]])
@@ -482,6 +496,268 @@ class NeedTests(Base):
         before = project_drift.snapshot(self.repo)
         self.assertEqual(json.loads(json.dumps(before)), before)
         self.assertEqual(self.gaps(json.loads(json.dumps(before))), [])
+
+
+class NewProjectTests(Base):
+    """What a project gets from its start."""
+
+    GO = {"go.mod": "module a\n", "main.go": "package main\n"}
+    PIPELINE = ["scripts/check", ".githooks/pre-push", "ENVIRONMENT.md"]
+
+    def lacks(self, before=None, staged=False, begun=None) -> dict[str, str] | None:
+        found = project_drift.new_project(self.repo, staged, before, begun)
+        return None if found is None else {words[0]: text for text, words in found}
+
+    def test_it_is_new_until_the_task_ends(self):
+        scaffold = {"SPEC.md": "# A\n", "plan.json": "{}", "package.json": "{}\n"}
+        scaffold["vite.config.ts"] = ""
+        checks = ["linter for Go", "tests", "secret scan", "vulnerability scan"]
+        for name, files in (("no commit", None), ("a scaffold", scaffold)):
+            with self.subTest(name):
+                self.start(files)
+                before = project_drift.snapshot(self.repo)
+                self.assertTrue(before["new"])
+                self.assertIsNone(self.lacks(before))  # no code, nothing to check
+                self.write(self.GO)
+                self.assertEqual(list(self.lacks(before)), [*checks, *self.PIPELINE])
+                self.assertEqual(self.lacks(None).keys(), self.lacks(before).keys())
+                # Code that came before the contract, and a commit in between.
+                self.assertTrue(project_drift.snapshot(self.repo)["new"])
+                self.commit()
+                self.assertEqual(list(self.lacks(before)), [*checks, *self.PIPELINE])
+                self.assertIsNone(self.lacks(project_drift.snapshot(self.repo)))
+                self.assertIsNone(self.lacks(None))
+                # `gaps` does not name the same again.
+                self.write({"b.go": "package main\n"})
+                self.assertEqual(self.gaps(before), [])
+
+    def commit_at(self, files: dict[str, str], message: str, days_ago: int = 0) -> None:
+        self.write(files)
+        git(self.repo, "add", "-A")
+        date = f"@{int(time.time()) - days_ago * 24 * 60 * 60} +0000"
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": date}):
+            git(self.repo, "commit", "-q", "-m", message)
+
+    def test_the_first_commit_of_a_scaffold_command_keeps_it_new(self):
+        app = {"package.json": '{"dependencies": {"next": "16"}}\n'}
+        app["app/page.tsx"] = "export default function Page() { return null }\n"
+        cases = [
+            ("Initial commit from Create Next App", 0, app, True),
+            ("Initial commit from Create Next App", 2, app, False),  # its own history
+            ("Initial commit", 0, {**app, "scripts/check": "#!/bin/sh\n"}, False),
+            ("Add adder", 0, {"adder.py": "def add(a, b): ...\n"}, False),
+            ("Plan", 0, {"SPEC.md": "# Shop\n", "plan.json": "{}"}, True),
+            ("Start", 400, {"README.md": "# A\n", "LICENSE": "MIT\n"}, True),
+        ]
+        for message, days, files, new in cases:
+            with self.subTest(message=message, days=days):
+                self.start()
+                self.commit_at(files, message, days)
+                self.assertIs(project_drift.is_new(self.repo), new)
+        self.start()
+        self.commit_at(app, "Initial commit", 0)
+        self.commit_at({"app/b.tsx": "export {}\n"}, "Initial commit", 0)
+        self.assertFalse(project_drift.is_new(self.repo))
+
+    def test_old_code_without_a_commit_of_it_is_an_existing_project(self):
+        code = {"app/calc.py": "def add(a, b):\n    return a + b\n"}
+        code["pyproject.toml"] = '[project]\nname = "calc"\n'
+        old = time.time() - 30 * 24 * 60 * 60
+        # Copied into a repository whose first commit is 10 days old.
+        self.start()
+        self.commit_at({"README.md": "# calc\n"}, "Initial commit", 10)
+        self.write(code)
+        # What npm installs carries old dates and is no code of the project.
+        self.write({"node_modules/a/index.js": "module.exports = 1\n"})
+        os.utime(self.repo / "node_modules/a/index.js", (0, 0))
+        self.assertTrue(project_drift.is_new(self.repo))  # written just now
+        os.utime(self.repo / "app/calc.py", (old, old))
+        self.assertFalse(project_drift.is_new(self.repo))
+        # In a repository without a commit that is older than a day.
+        self.start()
+        self.write(code)
+        os.utime(self.repo / "app/calc.py", (old, old))
+        for name in ("description", "HEAD", "config"):
+            if (self.repo / ".git" / name).exists():
+                os.utime(self.repo / ".git" / name, (old, old))
+        self.assertFalse(project_drift.is_new(self.repo))
+
+    def test_a_template_with_old_times_in_a_new_repository_is_new(self):
+        # create-astro unpacks its template with the times of the archive.
+        self.start()
+        self.write({"src/pages/index.astro": "---\n---\n", "src/env.ts": "export {}\n"})
+        old = time.time() - 13 * 24 * 60 * 60
+        for name in ("src/pages/index.astro", "src/env.ts"):
+            os.utime(self.repo / name, (old, old))
+        self.assertTrue(project_drift.is_new(self.repo))
+
+    def test_pages_and_documents_with_a_history_are_an_existing_project(self):
+        site = {"index.html": "<h1>A</h1>\n", "css/site.css": "h1 {}\n"}
+        documents = {"README.md": "# Runbooks\n", "runbooks/oncall.md": "# On call\n"}
+        documents["alerts.yaml"] = "a: 1\n"
+        for files in (site, documents):
+            with self.subTest(next(iter(files))):
+                self.start()
+                for number, (name, text) in enumerate(files.items()):
+                    self.commit_at({name: text}, f"Part {number}", 0)
+                self.assertFalse(project_drift.is_new(self.repo))
+                self.assertIsNone(self.lacks(project_drift.snapshot(self.repo)))
+                self.write({"menu.js": "export const a = 1\n"})
+                self.assertIsNone(self.lacks(project_drift.snapshot(self.repo)))
+
+    def test_the_messages_name_the_command_that_repairs(self):
+        self.write({**self.GO, "ENVIRONMENT.md": f"{TOOLS}| git | any | x |\n"})
+        found = self.lacks()
+        self.assertEqual(
+            found["linter for Go"],
+            "linter for Go: no check runs one; `python3 ~/.prime/agent/skills/"
+            "delivery-pipeline/pipeline.py setup` sets it up",
+        )
+        self.assertIn("supply_chain.py setup` adds it", found["secret scan"])
+        self.assertIn("pipeline.py setup` writes it", found[".githooks/pre-push"])
+        self.assertIn("go.mod needs go, which the Tools table", found["Tools table"])
+        self.write(
+            {"ENVIRONMENT.md": "Not wanted: linter for Go, tests, scripts/check\n"}
+        )
+        left = ["secret scan", "vulnerability scan", ".githooks/pre-push"]
+        self.assertEqual(list(self.lacks()), left)
+
+    def test_setup_is_named_only_for_a_language_that_it_knows(self):
+        self.write({"check-links.sh": "#!/bin/sh\necho links\n"})
+        found = self.lacks()
+        self.assertIn("knows no tool for Shell: add one", found["linter for Shell"])
+        self.assertNotIn("sets it up", found["linter for Shell"])
+
+    def test_only_what_is_staged_counts_for_a_commit(self):
+        self.write(self.GO)
+        self.assertIsNone(self.lacks(staged=True))
+        git(self.repo, "add", "main.go")
+        self.assertNotIn("vulnerability scan", self.lacks(staged=True))
+        self.assertIn("linter for Go", self.lacks(staged=True))
+
+    def test_without_git(self):
+        shutil.rmtree(self.repo / ".git")
+        self.write(self.GO)
+        now = os.stat(self.repo / "main.go").st_mtime
+        checks = ["linter for Go", "tests", "secret scan", "vulnerability scan"]
+        found = self.lacks(begun=now)
+        self.assertEqual(
+            list(found), ["Git", *checks, "scripts/check", "ENVIRONMENT.md"]
+        )
+        self.assertIn("needs no question for that: run `git init`.", found["Git"])
+        self.write({"ENVIRONMENT.md": "Not wanted: Git\n"})
+        left = ["linter for Go", "tests", "scripts/check"]
+        self.assertEqual(list(self.lacks(begun=now)), left)
+        # An old folder with programs is no new project.
+        self.write({"old.go": "package main\n"})
+        os.utime(self.repo / "old.go", (now, now - 3 * 24 * 60 * 60))
+        self.assertIsNone(self.lacks(begun=now))
+        self.assertIsNone(self.lacks())
+
+
+class WeakenedTests(Base):
+    def test_the_places_where_a_check_can_be_weaker_now(self):
+        self.start(
+            {
+                "tests/test_a.py": "def test_a():\n    pass\n",
+                "tests/test_b.py": "x = 1\n",
+                "src/a.ts": "a\n",
+                "ruff.toml": "",
+                "tsconfig.json": "{}\n",
+                "pyproject.toml": "[tool.mypy]\n",
+                "README.md": "a\n",
+            }
+        )
+        (self.repo / "tests/test_b.py").unlink()
+        (self.repo / "ruff.toml").unlink()
+        self.write(
+            {
+                "tests/test_a.py": "@pytest.mark.skip\ndef test_a():\n    model.fit(1)\n",
+                "test/a.test.ts": "it('a', b)\nit.only('b', c)\n",
+                "src/a.ts": "// @ts-ignore\na\nskip.only()\n// eslint-disable-next-line x\n",
+                "src/b.py": "import os  # noqa: F401\nx = 1  # type: ignore[assignment]\n",
+                "src/c.go": "f() //nolint\n",
+                "src/d.rs": "#[allow(dead_code)]\nfn a() {}\n",
+                "tsconfig.json": '{"strict": false}\n',
+                "pyproject.toml": "[tool.mypy]\nignore_errors = true\n",
+                "README.md": "`# noqa` and it.skip\n",
+                "scripts/supply_chain.py": "x = 1  # noqa\n",
+                "biome.json": "{}\n",
+            }
+        )
+        git(self.repo, "add", "-A")
+        tree = git(self.repo, "write-tree").strip()
+        self.assertEqual(
+            sorted(project_drift.weakened(self.repo, "HEAD", tree)),
+            [
+                "pyproject.toml:2 ignore_errors",
+                "ruff.toml is gone",
+                "src/a.ts:1 @ts-ignore",
+                "src/a.ts:4 eslint-disable-next-line",
+                "src/b.py:1 # noqa",
+                "src/b.py:2 type: ignore[assignment]",
+                "src/c.go:1 nolint",
+                "src/d.rs:1 #[allow(",
+                "test/a.test.ts:2 it.only",
+                "tests/test_a.py:1 pytest.mark.skip",
+                "tests/test_b.py is gone",
+                "tsconfig.json changed",
+            ],
+        )
+        self.commit()
+        self.write({"src/a.ts": "a\n", "tests/test_c.py": "x = 1\n"})
+        git(self.repo, "mv", "tests/test_a.py", "tests/test_d.py")
+        git(self.repo, "add", "-A")
+        tree = git(self.repo, "write-tree").strip()
+        self.assertEqual(project_drift.weakened(self.repo, "HEAD", tree), [])
+
+    def test_what_setup_writes_is_no_weaker_check(self):
+        self.start({"app.py": "x = 1\n"})
+        self.write({"scripts/check": "#!/bin/sh\nruff check .\n"})
+        (self.repo / "scripts/check").chmod(0o755)
+        self.commit()
+        scan = project_drift.runpy.run_path(str(project_drift.SCAN_SCRIPT))
+        hook = scan["_chain"]()["HOOK"].replace(
+            "CHECK", scan["check_command"](self.repo)[0]
+        )
+        self.write(
+            {
+                ".githooks/pre-push": hook,
+                "uv.lock": 'exclude-newer = "2026-12-25T00:00:00Z"\n',
+                "pyproject.toml": '[tool.ruff]\nextend-exclude = ["scripts/supply_chain.py"]\n'
+                '[tool.uv]\nexclude-newer = "3 days"\n[tool.mypy]\nexclude = ["gen"]\n'
+                '[tool.ruff.lint]\nignore = ["S603", "S607"]\n',
+                "package.json": '{\n  "allowScripts": {\n    "esbuild": false\n  }\n}\n',
+                ".npmrc": "strict-allow-scripts=true\n",
+            }
+        )
+        git(self.repo, "add", "-A")
+        tree = git(self.repo, "write-tree").strip()
+        found = project_drift.weakened(self.repo, "HEAD", tree)
+        self.assertEqual(found, ["pyproject.toml:6 exclude"])
+        # In a file that was there before, a line of setup is judged too, and so is
+        # an install script that is allowed.
+        self.write({"pyproject.toml": "[tool.pylint]\n", "package.json": "{}\n"})
+        self.commit()
+        self.write(
+            {
+                "pyproject.toml": '[tool.pylint]\nignore = ["S603", "S607"]\n',
+                "package.json": '{\n  "allowScripts": {\n    "esbuild": true\n  }\n}\n',
+            }
+        )
+        git(self.repo, "add", "-A")
+        tree = git(self.repo, "write-tree").strip()
+        found = project_drift.weakened(self.repo, "HEAD", tree)
+        self.assertIn("pyproject.toml:2 ignore", found)
+        self.assertIn('package.json:2 "allowScripts"', found)
+        # A hook that is no longer the one of setup is judged.
+        self.write({".githooks/pre-push": f"{hook}# shellcheck disable=SC2086\n"})
+        git(self.repo, "add", "-A")
+        tree = git(self.repo, "write-tree").strip()
+        self.assertIn(
+            ".githooks/pre-push",
+            " ".join(project_drift.weakened(self.repo, "HEAD", tree)),
+        )
 
 
 class LeftoverTests(Base):

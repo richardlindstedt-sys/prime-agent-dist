@@ -1,7 +1,9 @@
 Required Notice: Copyright 2026 richardlindstedt-sys (https://github.com/richardlindstedt-sys)
 
 One file has another license: `payload/files/skills/delivery-pipeline/supply_chain.py`
-is under the MIT License, whose text is in that file. Everything else is under this one:
+is under the MIT License, whose text is in that file. The files that
+`payload/files/skills/delivery-pipeline/pipeline.py` writes into a project are under the
+MIT License too. Everything else is under this one:
 
 # PolyForm Noncommercial License 1.0.0
 

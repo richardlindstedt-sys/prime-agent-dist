@@ -44,6 +44,8 @@ PAYLOAD_FILES = (
     "skills/delivery-pipeline/SKILL.md",
     "skills/delivery-pipeline/supply_chain.py",
     "skills/delivery-pipeline/test_supply_chain.py",
+    "skills/delivery-pipeline/pipeline.py",
+    "skills/delivery-pipeline/test_pipeline.py",
     "skills/delivery-pipeline/EVIDENCE.md",
     "skills/code-navigation/SKILL.md",
     "skills/code-navigation/start_serena.py",

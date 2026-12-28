@@ -1,12 +1,13 @@
 ---
 name: delivery-pipeline
-description: Establish or improve a project-adaptive QA or delivery pipeline when the user requests it. Covers local or hosted gates, toolchain and supply-chain verification, independent pre-commit review, safe automation and evidence.
+description: Write and prove the checks of a project. Use at the start of every new project, in a takeover, after a yes to missing checks, and when the user asks for QA, local CI, a check gate, a pipeline, a release or a deployment.
 ---
 
-# Requested QA and delivery pipelines
+# QA and delivery pipelines
 
-Use when a user asks to set up, improve or verify QA, local CI, a delivery
-pipeline or a repository check gate. Follow global `AGENTS.md`, `project-docs`,
+Use when a project starts, in a takeover, after a yes to missing checks, and when
+a user asks to set up, improve or verify QA, local CI, a delivery pipeline or a
+repository check gate. Follow global `AGENTS.md`, `project-docs`,
 `agentic-code-qa`, project instructions and the user's explicit scope. A
 read-only review stays read-only. Do not assume a language, Git host, model,
 cloud provider, container or hosted CI. Is the request to use Prime Agent in an
@@ -16,15 +17,43 @@ existing project, or to align or convert one? Then follow
 ## The pipeline of a project
 
 A new project gets this form from the start, and a takeover replaces the old
-pipeline with it. In other projects improve what is there and do not add a second one.
+pipeline with it. In other projects improve what is there and do not add a second one;
+after a yes to their missing checks, setup adds what is missing. Two scripts do the
+work, so do not write these files by hand:
+
+1. `python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py setup`. In a new project:
+   `git init` first, so that the scaffold command of the framework makes no commit of its
+   own; then that command; then this, before you add packages. In a folder without a
+   framework: `--language TypeScript` (or another language). Does the scaffold command
+   refuse a folder with files? Run it in an empty temporary folder and move its files
+   here. Setup writes what is missing: `scripts/check` with the checks for the languages
+   here, strict settings for their tools, the browser tests of a web page, settings that
+   keep out versions younger than three days, the scan and the hook. It keeps the tools
+   that the project has. It changes no file that exists, except that it adds its settings
+   at the end of a `pyproject.toml` that has none for these tools. It leaves out what a
+   `Not wanted:` line in `ENVIRONMENT.md` names, and prints what is left to do, in order.
+   The packages that it names need no `look` and no lock file first. It knows JavaScript,
+   TypeScript, Python, Go and Rust; for another language add its formatter, linter and
+   tests to the table in `scripts/check` yourself.
+2. `python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py prove`. It plants typical
+   mistakes in a copy of the project, one at a time: a wrong type, a swallowed error, a
+   forgotten promise, a failing test. The check has to fail for each. Repair what lets one
+   through and repeat it, also after a later change of `scripts/check` or of the settings.
+   Is a port fixed in the tests, or a container name or host port in a compose file? Then
+   stop your own server or containers first. A database outside the project, such as one
+   that `.env` names, is used by each run of prove too, and so is a Docker volume with a
+   fixed `name:`, which the copy shares by that name. At the end prove removes only the
+   containers, networks and volumes of its own copy.
+
+`contract.py report` of a new project or a takeover stays open until both are done.
 
 | Part | What it does |
 | --- | --- |
-| `scripts/check` | The one command for all checks, in the language that the project uses for scripts (`scripts/check.py`, `scripts/check.ps1`). Without an option it is fast enough to run after every change: format, lint, types and the quick tests. `--full` (`-Full` in PowerShell) adds the slow tests and builds, among them the browser or terminal tests of a project with an interface: without a visible window, and with the browser of the computer (`ui-testing` skill). It only calls the tools of the project, side by side where they do not depend on each other, and ends with exit code 0 only when all of them ran and passed; a missing tool is a failure. No records of what passed before, no more levels, no switches that skip a check |
+| `scripts/check` | The one command for all checks. It can be in the language that the project uses for scripts (`scripts/check.sh`, `scripts/check.ps1`). Without an option it is fast enough to run after every change: format, lint, types and the quick tests. `--full` (`-Full` in PowerShell) adds the slow tests and builds, among them the browser or terminal tests of a project with an interface: without a visible window, and with the browser of the computer (`ui-testing` skill). It only calls the tools of the project, side by side where they do not depend on each other, and ends with exit code 0 only when all of them ran and passed; a missing tool is a failure. No records of what passed before, no more levels, no switches that skip a check |
 | `scripts/supply_chain.py` | Secrets, vulnerable packages and the SBOM, from `supply_chain.py setup` (below) |
-| `.githooks/pre-push` | Written by `supply_chain.py setup --hook`: a look for secrets in the outgoing commits, then `scripts/check --full` on the files as they are here. It stops when a file that the pushed commits have changed is changed again and not committed, and only names other differences. Each clone turns it on with `git config --local core.hooksPath .githooks`, the "Once after cloning" command in `ENVIRONMENT.md`. That turns off every hook in the folder that `git config core.hooksPath` names now, or else in `.git/hooks`, so look there first: what has to go on needs a place in ours. The upload of Git LFS is part of it already. The hook reads Git's list of pushed commits once, into `$refs`: give that to a command that wants it on standard input. A branch or worktree from before this commit has no hook at all: merge the new commit into it before you push it. Write `scripts/check` before you run `setup --hook`, which also adds a small `.gitattributes` beside each of the two so that they work in a clone with Windows line ends. It replaces a hook manager |
+| `.githooks/pre-push` | Written by `pipeline.py setup`: a look for secrets in the outgoing commits and, when these change a lock file or a manifest, for malicious packages and vulnerabilities that they bring in, then `scripts/check --full` on the files as they are here. It stops when a file that the pushed commits have changed is changed again and not committed, and only names other differences. Each clone turns it on with `git config --local core.hooksPath .githooks`, the "Once after cloning" command in `ENVIRONMENT.md`. That turns off every hook in the folder that `git config core.hooksPath` names now, or else in `.git/hooks`, so look there first: what has to go on needs a place in ours. The upload of Git LFS is part of it already. The hook reads Git's list of pushed commits once, into `$refs`: give that to a command that wants it on standard input. A branch or worktree from before this commit has no hook at all: merge the new commit into it before you push it. A small `.gitattributes` beside each of the two lets them work in a clone with Windows line ends. It replaces a hook manager |
 | Hosted CI, such as GitHub Actions | Only where the project has one already or the user asks for it. It runs `scripts/check --full` and `scripts/supply_chain.py` once more, nothing that only exists there, and never replaces the run on this computer. `supply_chain.py setup --github` writes a workflow for the second one |
-| Release or deployment | The command that delivers runs `scripts/supply_chain.py` first, with `--artifact` for a file or an image, and stops when it fails or cannot run. This is what stops a vulnerable package |
+| Release or deployment | The command that delivers runs `scripts/supply_chain.py` first, with `--artifact` for what is delivered (a folder with a built web page, a file, an image), and stops when it fails or cannot run. This finds vulnerabilities that became known since the last change, and secrets that the build put into the pages |
 
 `ENVIRONMENT.md` names these commands below "Commands".
 
@@ -64,43 +93,77 @@ pipeline with it. In other projects improve what is there and do not add a secon
    follow [ENGINEERING.md](../../ENGINEERING.md) for worker lifecycle and concurrency.
    Do not disable Prime Agent subagents or impose global memory limits unless
    the user explicitly requests them.
-2. Put the security and supply-chain check into every pipeline you set up, unless
-   the repository already has an equivalent one or the user does not want it. In
-   the repository, run
+2. Put the security and supply-chain check into every pipeline you set up, unless the
+   repository already has an equivalent one or the user does not want it.
+   `pipeline.py setup` adds it. Is only this part missing? In the repository, run
    `python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup`. It adds
-   `scripts/supply_chain.py`. Does the user want hosted CI on GitHub? Then
-   `--github` also adds a workflow, which runs each week too, because new
+   `scripts/supply_chain.py`. A copy from an older version stays until `setup --update`
+   replaces it, together with a hook that an older version of it wrote, and lists the
+   settings for safe installs that the project still lacks. When a script names that
+   step, do it and add those settings, without a question. Does the user want hosted CI
+   on GitHub? Then `--github` also adds a workflow, which runs each week too, because new
    vulnerabilities become known without a change. Then
-   - in the pre-push hook, look only for secrets:
-     `python3 scripts/supply_chain.py --commit <pushed sha> --outgoing <remote>`. A new
-     vulnerability in an old package must not stop the push of other work. `setup
-     --hook` writes such a hook. Found the full check in an older hook? Change it to
-     this, once the CI or the command that releases or deploys stops on a
-     vulnerability; ask first, because it changes what stops a release;
+   - in the pre-push hook, use
+     `python3 scripts/supply_chain.py --commit <pushed sha> --outgoing <remote>`. It
+     looks for secrets, and at the packages only when the pushed commits change them.
+     Then only known bad packages stop the push: malware in any package, and a
+     vulnerability that the packages of the remote did not have yet. A known
+     vulnerability of an old package, a missing lock file or a missing setting must not
+     stop the push of other work. `Not wanted: vulnerability scan` in `ENVIRONMENT.md`
+     leaves the vulnerabilities out, not the malware. `setup --hook` writes such a hook.
+     Found the full check in an older hook? Change it to this, once the CI or the command
+     that releases or deploys stops on a vulnerability; ask first, because it changes
+     what stops a release;
    - for another CI system, add `python3 scripts/supply_chain.py` as a job on a full
      clone;
-   - run it when dependencies change, and let the command that releases or deploys
-     run it first and stop when it fails or cannot run;
-   - run it, and fix what it reports: update vulnerable packages, create missing
-     lock files, and tell the user about a leaked secret, which only they can
-     replace. For what cannot be fixed now, add an exception for that one finding,
-     with a reason and an end date, and name it in the final answer;
-   - for a Maven project, or a Gradle one without lock files, check what it builds
-     with `--artifact` and accept its project file with `--unlocked-ok <path>`;
-   - for software that is delivered as a file or an image, run it after the build
-     with `--artifact <path or docker:image> --sbom <file>` and ship that SBOM.
+   - when packages change, before their code runs here: (1) for a new name,
+     `python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py look npm:<name>`
+     (`pypi:`, `cargo:`, `composer:`), because a remembered name can be invented, one
+     letter off, or only the name of a module of another package; (2) add it without
+     running its code: `npm install --ignore-scripts <name>`, `uv add --no-sync <name>`;
+     (3) `python3 scripts/supply_chain.py --worktree`, which checks the files as they are
+     now. Of the known vulnerabilities, it stops only on those that the packages of HEAD
+     did not have. It also stops on install scripts that nobody decided on yet:
+     `npm install-scripts ls` lists them, then `npm install-scripts deny <name>`, or
+     `approve <name>` and `npm rebuild <name>` when the package does not work without it;
+     (4) then `uv sync`. Never use `--force`, `--legacy-peer-deps` or
+     `--dangerously-allow-all-scripts`: raise the package that npm names;
+   - let the command that releases or deploys run it first and stop when it fails or
+     cannot run;
+   - run it, and fix what it reports: update vulnerable packages, create missing lock
+     files, add the missing settings for safe installs, and tell the user about a leaked
+     secret, which only they can replace. For what cannot be fixed now, add an exception
+     for that one finding, with a reason and an end date, and name it in the final
+     answer. Is a security fix too new for the age limit? Exempt only that package, never
+     lower the limit: `minimumReleaseAgeExclude` (pnpm) and `npmPreapprovedPackages`
+     (Yarn) take `<name>@<version>`, `exclude-newer-package` (uv) a name with a date.
+     `min-release-age-exclude` (npm) takes only a name: remove the line once the lock
+     file has the version;
+   - for a Maven project, or a Gradle one without lock files, check what it builds with
+     `--artifact` and accept its project file with `--unlocked-ok <path>`;
+   - for software that is delivered as a file or an image, run it after the build with
+     `--artifact <path or docker:image> --sbom <file>` and ship that SBOM. A path is also
+     searched for secrets, and for the values of the project's `.env` files; a value that
+     is public by design, such as an anon key or a Google API key for the browser, is
+     only named. An image is not searched for secrets. Has the release of its Linux
+     distribution fixes that the image lacks? Build on the newest image of that release,
+     or update its packages in the Dockerfile, such as `apk upgrade --no-cache` or
+     `apt-get update && apt-get upgrade -y`.
 
-   It scans the commit and its history for secrets, writes a CycloneDX SBOM and
-   fails on known vulnerabilities from severity 7 (`--fail-on`). A comment such as
-   `betterleaks:allow` in a line does not count, only `.betterleaksignore` does.
-   Pictures, fonts, binary files over 20 MB, the files that Git LFS keeps and the
-   message of a tag are not searched. A path in
-   `.betterleaks.toml` begins with `(?:^|/)`, not `^`, because binary files are
-   scanned below another folder. It downloads pinned scanners and
-   the vulnerability list, and sends nothing about the project; `--online` is faster
-   but sends package names, so use it only when the user agrees. It runs on Linux
-   and macOS. It does not analyze the project's own code: add the ecosystem's
-   scanner for that when the risk calls for it.
+   It scans the commit and its history for secrets, writes a CycloneDX SBOM and fails on
+   known vulnerabilities from severity 7 (`--fail-on`). In an image, a vulnerability that
+   the release of its Linux distribution has not fixed yet is only named. A comment such
+   as `betterleaks:allow` in a line does not count, only `.betterleaksignore` does. A
+   finding of a general rule that is not sure, in tests and their data, translations and
+   samples, is named but does not fail; a token fails everywhere. Pictures, fonts, binary
+   files over 20 MB, the files that Git LFS keeps and the message of a tag are not
+   searched. A path in `.betterleaks.toml` begins with `(?:^|/)`, not `^`, because binary
+   files are scanned below another folder. It downloads pinned scanners and the
+   vulnerability list, and sends nothing about the project; `--online` is faster but
+   sends package names, so use it only when the user agrees. It runs on Linux and macOS.
+   It does not analyze the project's own code: add the ecosystem's scanner for that when
+   the risk calls for it.
+
 3. In a pipeline with its own tools, cover the same. Does it keep results for a
    state of the files? Leave `.prime/agent/contracts/` out of the key. Use redacted secret scans of the current
    tree and the exact authorized outgoing content when a push is possible,
@@ -126,8 +189,8 @@ pipeline with it. In other projects improve what is there and do not add a secon
    release, unless the user says something else. Hosted CI is an addition. Never leave
    a check to it because the check is slow, or cannot run here: solve that, for
    example in a container, or report the check as blocked. A versioned per-repository
-   pre-push hook may run the full local gate when authorized, without the check of
-   all packages for vulnerabilities (step 2); preserve any
+   pre-push hook may run the full local gate when authorized, with the check of the
+   packages only when they change (step 2); preserve any
    existing hook configuration and never change global Git configuration.
    Prefer impact-based pre-commit checks and one full pre-push gate with a
    single owner. Avoid an identical full run immediately beforehand when the
@@ -145,8 +208,8 @@ pipeline with it. In other projects improve what is there and do not add a secon
    check cannot pass; a full workflow pass requires every applicable required
    check to succeed. The optional [EVIDENCE.md](EVIDENCE.md) is a form for
    recording the evidence, not a gate or proof.
-6. Did you set up the project or its pipeline here, and the library has no starter
-   for this language or toolchain? Save the setup as one, so that the next project
+6. Did you set up a pipeline for a language that `pipeline.py` does not know, and the
+   library has no starter for it? Save the setup as one, so that the next project
    begins with it: `script-library` skill, Save a starter for new projects.
 7. Report exact checks and outcomes, remaining risks, resource and network
    effects, changed paths, and local setup still needed. Tests, scans, model

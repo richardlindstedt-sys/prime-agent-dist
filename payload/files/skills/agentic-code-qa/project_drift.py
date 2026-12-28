@@ -10,18 +10,22 @@ right ones, so everywhere below it rather misses something.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import runpy
 import subprocess
+import time
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from functools import cache
 from pathlib import Path, PurePosixPath
 from posixpath import basename, dirname, join, normpath, splitext
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 SCAN_SCRIPT = Path(__file__).resolve().parent / "repo_scan.py"
+PIPELINE_SCRIPT = SCAN_SCRIPT.parents[1] / "delivery-pipeline" / "pipeline.py"
 ENVIRONMENT_FILE = "ENVIRONMENT.md"
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true")
 GIT += ("-c", "diff.autoRefreshIndex=false")  # it would write
@@ -184,6 +188,42 @@ COMMENT_RE = re.compile(r"\s*(?:#|//|;|REM\b|::)")
 COMMON_NAME_RE = re.compile(
     r"(?:index|main|mod|lib|app|setup|config|conftest|settings|utils?|types|__\w+__)\.\w+"
     r"|\.\w+|[^.]+"
+)
+
+DAY = 24 * 60 * 60
+NO_GIT = (
+    "Git: this folder has no repository. A new project in its own folder needs no "
+    "question for that: run `git init`. Did the user say no to Git? Then add to "
+    f"{ENVIRONMENT_FILE}: Not wanted: Git"
+)
+# What a repository can have before its project starts.
+STARTER_FILE_RE = re.compile(
+    r"(?i)(?:readme|licen[cs]e|copying|notice|authors|changelog|contributing|"
+    r"code_of_conduct|security)(?:[.-][\w.-]*)?|\.git(?:ignore|attributes)|\.editorconfig"
+    r"|(?:agents|claude|environment|tasks)\.md|\.prime/.*"
+)
+# The first commit of scaffold commands such as create-next-app, create-astro and ng new.
+SCAFFOLD_COMMIT_RE = re.compile(r"(?i)initial commit\b")
+# What leaves out a test, or runs only one of them.
+SKIP_RE = re.compile(
+    r"\b(?:it|test|describe|context|suite)(?:\.\w+)?\.(?:skip|only|fixme|todo)\w*"
+    r"|(?<![\w.])(?:xit|xtest|xdescribe|fit|fdescribe)(?=\()|\b(?:pytest|unittest)\.(?:mark\.)?"
+    r"(?:skip\w*|xfail|expectedFailure)|\bskipTest\b|@(?:Ignore|Disabled)\b"
+    r"|\bt\.Skip\w*|#\[ignore\b|\bSkip ?= ?\"|\bmarkTestSkipped\b"
+)
+# What switches a rule of a check off for a line or a file.
+SWITCH_OFF_RE = re.compile(
+    r"#\s*noqa\b|\b(?:type|pyright|ty|mypy):\s*ignore\S*|@ts-(?:ignore|expect-error|nocheck)"
+    r"|(?:eslint|oxlint|stylelint)-disable[\w-]*|(?:biome|prettier|phpstan|v8|istanbul)"
+    r"[ -]ignore[\w-]*|\bnolint\b|#!?\[allow\(|(?:pylint|rubocop|swiftlint|credo):\s*disable"
+    r"|shellcheck disable|@Suppress(?:Warnings)?\b|#pragma warning disable|\bnosec\b"
+    r"|pragma: no cover"
+)
+# The same in the part of a manifest that has settings. `exclude-newer` of uv makes it
+# safer: it leaves out new versions of packages.
+LEAVES_OUT_RE = re.compile(
+    r"^\s*\"?(?:[\w-]+[_-])?(?:ignore|exclude(?!-newer)|disable|omit|allow)[\w-]*\"?"
+    r"(?=\s*[=:])"
 )
 
 Item = tuple[str, list[str]]  # a message, and the words that settle it
@@ -762,25 +802,25 @@ def _stale_documents(scan: dict[str, Any], state: State) -> list[Item]:
 
 # --- The project before and now ----------------------------------------------------------
 
-# What a repository has before somebody works in it.
-STARTER_RE = re.compile(
-    r"\..*|(?:readme|licen[cs]e|copying|notice|contributing|code_of_conduct|security"
-    r"|changelog|agents|claude|environment|tasks)(?:[-.].*)?",
-    re.I,
-)
 
-
-def _look(scan: dict[str, Any], state: State) -> dict[str, Any]:
-    """The project as it is now. Without new files that are not staged, if only those
+def _files(scan: dict[str, Any], state: State) -> list[PurePosixPath]:
+    """The files of the project now. Without new ones that are not staged, if only those
     that are count; what the others say is read in the worktree."""
-    root = state.root
-    _, is_git = scan["find_root"](root)
-    files, _ = scan["list_files"](root, is_git)
+    _, is_git = scan["find_root"](state.root)
+    files, _ = scan["list_files"](state.root, is_git)
     if state.staged:
         index = state.files()
-        files = [name for name in files if name.as_posix() in index]
-    else:  # Git also lists the deleted ones
-        files = [name for name in files if os.path.lexists(root / name)]
+        return [name for name in files if name.as_posix() in index]
+    # Git also lists the deleted ones.
+    return [name for name in files if os.path.lexists(state.root / name)]
+
+
+def _look(
+    scan: dict[str, Any], state: State, files: list[PurePosixPath]
+) -> dict[str, Any]:
+    """The project as it is with these files."""
+    root = state.root
+    _, is_git = scan["find_root"](root)
     found = scan["manifests"](root, files)
     hooks = scan["_hooks"](root)["enabled"] if is_git else []
     places = [*scan["ci_files"](root), *(hook["path"] for hook in hooks)]
@@ -801,8 +841,7 @@ def _look(scan: dict[str, Any], state: State) -> dict[str, Any]:
         "interfaces": seen,
         "missing_checks": missing,
         # A project without checks is only asked about them, by other scripts.
-        "wants_checks": all(STARTER_RE.fullmatch(name.parts[0]) for name in files)
-        or not all(scan["is_declined"](root, name) for name in linters),
+        "wants_checks": not all(scan["is_declined"](root, name) for name in linters),
         "tools": needs,
         "unlisted_tools": unlisted if listed is not None else [],
     }
@@ -845,6 +884,16 @@ def _touched(state: State) -> set[str]:
     return {*listed.split("\0"), *(state.files() - {*known.split("\0")})}
 
 
+def _needs_row(need: str, path: str) -> Item:
+    return _item(
+        f"{path} needs {need}, which the Tools table of {ENVIRONMENT_FILE} does not "
+        "list: add a row, with the version n/a and the reason when nobody has to "
+        "install it",
+        "Tools table",
+        need.partition(" or ")[0],
+    )
+
+
 def _new_needs(
     scan: dict[str, Any], state: State, before: dict[str, Any], now: dict[str, Any]
 ) -> list[Item]:
@@ -866,27 +915,20 @@ def _new_needs(
         # A language can also get a larger share because files of another one went.
         new = before["wants_checks"] and grew
         if new or _was_wanted(before, name):
+            add = "Add it and let the project's check command run it."
+            if name in scan["SCANS"]:
+                add = f"`{scan['SECURITY_SETUP']}` adds it."
             items.append(
                 _item(
-                    f"{name}: the project lacks it since this change. Add it and let the "
-                    "project's check command run it. After a no from the user, add to "
-                    f"{ENVIRONMENT_FILE}: Not wanted: {name}. Nobody can answer? Close a "
-                    "criterion whose evidence names it and the reason",
+                    f"{name}: the project lacks it since this change. {add} After a no "
+                    f"from the user, add to {ENVIRONMENT_FILE}: Not wanted: {name}. Nobody "
+                    "can answer? Close a criterion whose evidence names it and the reason",
                     name,
                 )
             )
     for need in now["unlisted_tools"]:
         if need not in before["tools"] and now["tools"][need] in touched:
-            tool, path = need.partition(" or ")[0], now["tools"][need]
-            items.append(
-                _item(
-                    f"{path} needs {need}, which the Tools table of {ENVIRONMENT_FILE} "
-                    "does not list: add a row, with the version n/a and the reason when "
-                    "nobody has to install it",
-                    "Tools table",
-                    tool,
-                )
-            )
+            items.append(_needs_row(need, now["tools"][need]))
     return items
 
 
@@ -1066,9 +1108,78 @@ def _leftovers(
 # --- For contract.py and next_step.py ------------------------------------------------------
 
 
+def is_new(root: Path) -> bool:
+    """Whether this repository has no project yet, so that a task can start one.
+
+    It is new without a commit, and when HEAD has only starter files such as README,
+    as long as the source code in the work tree is younger than a day. It is also new
+    when its history is one commit of the last day, and no check command is there, and
+    that commit has no source code or comes from a scaffold command, such as "Initial
+    commit from Create Next App". Older code, pages and documents, or more than one
+    commit, belong to an existing project.
+    """
+    scan = runpy.run_path(str(SCAN_SCRIPT))
+    if _git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}") is None:
+        return _young_code(scan, root)
+    known = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if known is None:  # too many files for a new project
+        return False
+    names = [PurePosixPath(n) for n in known.split("\0") if n]
+    if all(STARTER_FILE_RE.fullmatch(name.as_posix()) for name in names):
+        return _young_code(scan, root)
+    if any(scan["CHECK_COMMAND_RE"].fullmatch(name.as_posix()) for name in names):
+        return False
+    commits = (_git(root, "log", "-2", "--format=%ct %s", "HEAD") or "").splitlines()
+    shallow = _git(root, "rev-parse", "--is-shallow-repository") != "false\n"
+    if len(commits) != 1 or shallow:
+        return False
+    stamp, _, subject = commits[0].partition(" ")
+    if not stamp.isdigit() or time.time() - int(stamp) > DAY:
+        return False
+    return not scan["_languages"](names) or bool(SCAFFOLD_COMMIT_RE.match(subject))
+
+
+def _young_code(scan: dict[str, Any], root: Path) -> bool:
+    """Whether the source files in the work tree are younger than a day: what this task,
+    a scaffold or a template wrote, and not a project that was copied in."""
+    files = scan["list_files"](root, True)[0]  # without node_modules and the like
+    code = [n for n in files if scan["_languages"]([n]) and (root / n).is_file()]
+    # A scaffold that unpacks a template keeps its old times; in a repository that was
+    # made today, the time when a file came to this disk counts too.
+    since = _came_at if _young_repository(root) else _changed_at
+    return all(since(root / n) > time.time() - DAY for n in code)
+
+
+def _young_repository(root: Path) -> bool:
+    """Whether the repository was made in the last day and has no older commit."""
+    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    folder = Path(common.strip()) if common else None
+    made = (
+        [_changed_at(folder / name) for name in ("description", "HEAD", "config")]
+        if folder
+        else []
+    )
+    if not made or time.time() - min(made) > DAY:
+        return False
+    until = f"--until=@{int(time.time() - DAY)}"
+    return not _git(root, "log", "-1", "--format=%ct", until, "HEAD")
+
+
+def _came_at(path: Path) -> float:
+    """The later of the last change and the time the file came to this disk."""
+    try:
+        found = path.stat()
+    except OSError:
+        return 0
+    return max(found.st_mtime, found.st_ctime)
+
+
 def snapshot(root: Path) -> dict[str, Any]:
     """JSON data about the project now, for the `before` of a later `gaps`."""
-    return _look(runpy.run_path(str(SCAN_SCRIPT)), State(root, False))
+    scan, state = runpy.run_path(str(SCAN_SCRIPT)), State(root, False)
+    now = _look(scan, state, _files(scan, state))
+    said = scan["decisions"](scan["_environment_text"](root))
+    return now | {"new": is_new(root), "decisions": said}
 
 
 def gaps(root: Path, staged: bool, before: dict[str, Any] | None) -> list[Item]:
@@ -1080,12 +1191,194 @@ def gaps(root: Path, staged: bool, before: dict[str, Any] | None) -> list[Item]:
     items: list[Item] = []
     # In a merge nearly all of it is the work of others.
     merging = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
-    now = _look(scan, state) if before and not merging else {}
+    now = _look(scan, state, _files(scan, state)) if before and not merging else {}
     if now and before and before.keys() >= now.keys():  # it is from this version
-        items += _new_needs(scan, state, before, now)
+        if not before.get("new"):  # else `new_project` names everything
+            items += _new_needs(scan, state, before, now)
         items += _leftovers(scan, state, before, now)
     items += _stale_documents(scan, state)
     return items
+
+
+def new_project(
+    root: Path, staged: bool, before: dict[str, Any] | None, begun: float | None
+) -> list[Item] | None:
+    """What a project lacks that this task starts: None when it was there before.
+
+    It was new when the task began (`before`) or, when nobody noted that, when no commit
+    has source code yet. That holds until the task ends, also after a commit. Without Git
+    it is new unless code is a day older than the time `begun`.
+    """
+    scan = runpy.run_path(str(SCAN_SCRIPT))
+    state = State(root, staged)
+    _, is_git = scan["find_root"](root)
+    if is_git and _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
+        return None
+    files = _files(scan, state)
+    code = [name for name in files if scan["_languages"]([name])]
+    if is_git:
+        new = (before or {}).get("new")
+        new = is_new(root) if new is None else new
+    else:
+        new = begun and all(_changed_at(root / name) > begun - DAY for name in code)
+    if not code or not new:
+        return None
+    now = _look(scan, state, files)
+    items, without_git = [], not is_git and scan["is_declined"](root, "Git")
+    if not is_git and not without_git:
+        items.append(_item(NO_GIT, "Git"))
+    checks = [
+        n for n in now["missing_checks"] if not (without_git and n in scan["SCANS"])
+    ]
+    items += [_item(f"{name}: {_new_check(scan, name)}", name) for name in checks]
+    lacks = scan["pipeline_gaps"](root, files)
+    if without_git or "secret scan" in checks:  # it needs Git; one command adds both
+        lacks.pop(scan["CHAIN"], None)
+    items += [_item(f"{name}: {text}", name) for name, text in lacks.items()]
+    return items + [_needs_row(n, now["tools"][n]) for n in now["unlisted_tools"]]
+
+
+def _changed_at(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def _new_check(scan: dict[str, Any], name: str) -> str:
+    """How a new project gets this check."""
+    if name in scan["SCANS"]:
+        return f"there is none; `{scan['SECURITY_SETUP']}` adds it"
+    if name == "tests":
+        return "there are none; write one for what this task builds"
+    if name in ("browser test", "terminal test"):
+        return (
+            f"no test uses the interface; write one ({scan['UI_SKILL']} skill) and let "
+            "the check command run it with --full"
+        )
+    language = name.partition(" for ")[2]
+    if language and language not in _pipeline_languages():
+        return (
+            f"no check runs one, and `{scan['PIPELINE_SETUP']}` knows no tool for "
+            f"{language}: add one to the table in scripts/check (the tool catalog of the "
+            "agentic-code-qa skill names one)"
+        )
+    return f"no check runs one; `{scan['PIPELINE_SETUP']}` sets it up"
+
+
+@cache
+def _pipeline_languages() -> set[str]:
+    """The languages for which `pipeline.py setup` writes checks."""
+    return {row[0] for row in runpy.run_path(str(PIPELINE_SCRIPT))["TOOLS"]}
+
+
+def weakened(root: Path, base: str, tree: str) -> list[str]:
+    """Where a change can make the checks weaker: test files that are gone, skipped
+    tests, rules that are switched off and changed settings, each with its place."""
+    scan = runpy.run_path(str(SCAN_SCRIPT))
+    output = _git(root, *DIFF, base, tree, "--") or ""
+    head, _, patch = output.partition("\0\0")
+    lines, fields = [], iter(head.split("\0"))
+    ours = _setup_hook(scan, root, tree)
+    added = set()
+    for entry in fields:
+        status, path = entry.rpartition(" ")[2][:1], next(fields, "")
+        new = next(fields, "") if status in ("R", "C") else ""
+        added |= {path} if status == "A" else set()
+        if status == "D" and _is_test(scan, path):
+            lines.append(f"{path} is gone")
+        elif status in ("M", "D", "R", "T") and scan["is_check_setting"](path):
+            if path != ours:
+                lines.append(
+                    f"{path} {'is gone' if status == 'D' or new else 'changed'}"
+                )
+    for hunk in _hunks(patch):
+        name = basename(hunk.path)
+        lock = (
+            "lockfile" in scan["MANIFESTS"].get(name, ("", ""))[1] or name == "go.sum"
+        )
+        if (
+            _is_document(hunk.path)
+            or name == "supply_chain.py"
+            or lock
+            or hunk.path == ours
+        ):
+            continue
+        regexes = [SWITCH_OFF_RE]
+        regexes += [SKIP_RE] if _is_test(scan, hunk.path) else []
+        regexes += [LEAVES_OUT_RE] if _stack_of(scan, hunk.path) else []
+        # In a file that the change adds, the lines that setup writes are its own.
+        written = _setup_lines() if hunk.path in added else set()
+        for number, line in enumerate(hunk.added, hunk.start):
+            found = (regex.search(line[:LONG_LINE]) for regex in regexes)
+            if not (match := next(filter(None, found), None)):
+                continue
+            if not (
+                _only_the_scan(line)
+                or line.strip() in written
+                or _denies_install_scripts(root, tree, hunk.path, line)
+            ):
+                lines.append(f"{hunk.path}:{number} {match[0].strip()}")
+    return [_item(line)[0] for line in lines]
+
+
+@cache
+def _setup_lines() -> frozenset[str]:
+    """The lines of the files that `pipeline.py setup` writes, from its texts."""
+    found: set[str] = set()
+
+    def add(value: object) -> None:
+        if isinstance(value, str):
+            found.update(filter(None, map(str.strip, value.splitlines())))
+        elif isinstance(value, dict) and "__name__" not in value:  # no other script
+            for item in value.items():
+                add(item)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                add(item)
+
+    for name, value in runpy.run_path(str(PIPELINE_SCRIPT)).items():
+        if name.isupper():
+            add(value)
+    return frozenset(found)
+
+
+def _denies_install_scripts(root: Path, tree: str, path: str, line: str) -> bool:
+    """Whether the line starts an `allowScripts` of package.json that only denies, as
+    `npm install-scripts deny` writes it."""
+    if basename(path) != "package.json" or '"allowScripts"' not in line:
+        return False
+    try:
+        data = json.loads(_git(root, "show", f"{tree}:{path}") or "")
+    except ValueError:
+        return False
+    allowed = data.get("allowScripts") if isinstance(data, dict) else None
+    return isinstance(allowed, dict) and not any(allowed.values())
+
+
+def _setup_hook(scan: dict[str, Any], root: Path, tree: str) -> str:
+    """The path of the pre-push hook when it is the one that `supply_chain.py setup`
+    writes, else ""."""
+    path = scan["PUSH_HOOK"]
+    text = _git(root, "show", f"{tree}:{path}")
+    command = scan["check_command"](root)[0]
+    hook = scan["_chain"]().get("HOOK", "")
+    return path if text and command and text == hook.replace("CHECK", command) else ""
+
+
+def _only_the_scan(line: str) -> bool:
+    """Whether a setting leaves out only the scan of this setup, as setup writes it."""
+    quoted = [q.replace("\\", "") for q in re.findall(r"[\"']([^\"']*)[\"']", line)]
+    return bool(quoted) and all(q.endswith("supply_chain.py") for q in quoted)
+
+
+def _is_test(scan: dict[str, Any], path: str) -> bool:
+    name = PurePosixPath(path)
+    return name.suffix in scan["LANGUAGE_OF"] and bool(
+        name.suffix == ".rs"
+        or scan["TEST_FILE_RE"].fullmatch(name.name)
+        or scan["TEST_DIRS"].intersection(name.parts[:-1])
+    )
 
 
 def mentions(root: Path, paths: list[str]) -> list[str]:

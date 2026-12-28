@@ -97,6 +97,13 @@ class Base(unittest.TestCase):
     def commit(self, repo: Path | None = None, message: str = "commit") -> None:
         git(repo or self.repo, "commit", "-q", "-m", message)
 
+    def code_before(self) -> None:
+        """A commit with source code. Without one, a task starts a new project, and its
+        contract asks for the whole pipeline."""
+        write(self.repo / "old.py", "")
+        git(self.repo, "add", "old.py")
+        self.commit(message="before")
+
     def tree(self, rev: str = "HEAD", repo: Path | None = None) -> str:
         return git(repo or self.repo, "rev-parse", f"{rev}^{{tree}}").strip()
 
@@ -384,6 +391,7 @@ class RecordVerifyTests(Base):
 class ReviewTests(Base):
     def setUp(self):
         super().setUp()
+        self.code_before()
         write(self.repo / "app.py", "print(1)\n")
         proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1201,6 +1209,7 @@ class CleanMergeTests(Base):
 class ContractTests(Base):
     def setUp(self):
         super().setUp()
+        self.code_before()
         write(self.repo / "app.py", "print(1)\n")
         proc = self.contract("new", "task", "--title", "Task", "--criterion", "works")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1216,6 +1225,21 @@ class ContractTests(Base):
         self.review()
         out = self.ok("verify", "reviewed", "--contract", "task")
         self.assertIn("**Done:** all 1 criteria are passed or n/a.", out)
+
+    def test_a_new_project_without_its_checks_blocks(self):
+        self.repo = init_repo(self.tmp / "new")
+        self.new_contract("start", passed=True)
+        write(self.repo / "app.py", "print(1)\n")
+        git(self.repo, "add", "-A")
+        self.ok("record", "reviewed")
+        self.review()
+        out = self.blocked("verify", "reviewed", "--contract", "start")
+        # `new` added the proof of the pipeline; the missing checks block as well.
+        not_done = (
+            "contract 'start' is not done in the staged snapshot (open: c2 (pending); "
+        )
+        self.assertIn(f"{not_done}linter for Python", out)
+        self.assertIn("pipeline.py setup` writes one", out)
 
     def test_unstaged_contract_update_blocks(self):
         git(self.repo, "add", "-A")

@@ -20,6 +20,7 @@ sys.path.insert(0, str(HERE))
 import next_step  # noqa: E402
 
 SKILLS = "python3 ~/.prime/agent/skills"
+PIPELINE_FILE = ".prime/agent/skills/delivery-pipeline/pipeline.py"
 ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -28,6 +29,36 @@ ENV = {
     "GIT_COMMITTER_NAME": "T",
     "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
+# A stand-in for pipeline.py, with its commands and exit codes.
+PIPELINE = r'''
+import subprocess, sys
+from pathlib import Path
+
+if sys.argv[1:] == ["prove"]:
+    sys.exit(subprocess.run(["./scripts/check", "--full"]).returncode and 1)
+FILES = {
+    "scripts/check": """#!/bin/sh -e
+ruff() { :; }  # stand-ins for tools that are not here
+ty() { :; }
+ruff check .
+ty check
+python3 -B -m unittest
+[ "$1" != --full ] || python3 -c 1
+""",
+    "scripts/supply_chain.py": "KNOWN_BAD = {}  # --worktree\n",
+    ".githooks/pre-push": """#!/bin/sh -e
+python3 scripts/supply_chain.py
+./scripts/check --full
+""",
+    "ENVIRONMENT.md": "# Environment\n\n## Commands\n\n`scripts/check`: all checks\n",
+}
+for name, text in FILES.items():
+    if not Path(name).exists():
+        Path(name).parent.mkdir(exist_ok=True)
+        Path(name).write_text(text)
+        Path(name).chmod(0o755)
+subprocess.run(["git", "config", "core.hooksPath", ".githooks"], check=True)
+'''
 TEST = "import unittest, app\n\n\nclass T(unittest.TestCase):\n    def test_app(self):\n        self.assertEqual(app.X, {})\n"
 
 
@@ -44,6 +75,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.restore, old)
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(self.repo)  # elsewhere the commands name this folder
+        (self.tmp / "pipeline.py").write_text(PIPELINE)
         self.seen: list[str] = []
         self.steps: list[dict] = []
 
@@ -57,6 +89,8 @@ class Base(unittest.TestCase):
     def sh(self, command: str, expect: int = 0, stdin: str = "") -> str:
         """Run a command as the steps print it, with the scripts of this folder."""
         python = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(HERE.parent))}"
+        pipeline = shlex.quote(str(self.tmp / "pipeline.py"))
+        command = command.replace(f"~/{PIPELINE_FILE}", pipeline)
         done = subprocess.run(
             ["sh", "-c", command.replace(SKILLS, python)],
             cwd=self.repo,
@@ -138,6 +172,10 @@ class Base(unittest.TestCase):
                 self.write("test_app.py", TEST.format(2))
                 check = f"{sys.executable} -B -m unittest test_app"
                 commands = [commands[0].replace("<command>", check)]
+            elif step["step"] == "cover":
+                said = re.findall(r"`(python3 ~/[^`<]+)`", "\n".join(step["do"]))
+                # The stand-in for `pipeline.py setup` also writes supply_chain.py.
+                commands = [c for c in dict.fromkeys(said) if "supply_chain" not in c]
             elif step["step"] == "fix":
                 self.write("app.py", f"X = 2  # {len(left)}\n")
                 commands = []
@@ -160,7 +198,7 @@ class Base(unittest.TestCase):
                 command = command.replace("<files of this task>", files)
                 said = self.sh(command.replace("<message>", "Change X"))
             options = shlex.split(step["then"].partition("next_step.py ")[2])
-            if step["step"] in next_step.LEADS_ON:
+            if step["step"] in next_step.LEADS_ON and "setup" not in commands[-1]:
                 # The last command says the same, without being asked.
                 now = self.text(*options)
                 self.assertTrue(said.endswith(f"\n{now}"), f"{said}\n---\n{now}")
@@ -393,11 +431,29 @@ class FollowTests(Base):
     def test_a_repository_without_a_commit(self) -> None:
         self.sh("git init -q -b main")
         self.assertEqual(self.step()["step"], "start")
-        # Otherwise the task brings the first Python file, and with it the need of a linter.
-        self.write("app.py", "X = 0\n")
         self.new()
-        self.follow("--contract", "task", "--until", "commit")
-        self.assertEqual(self.seen[1:], ["prove", "stage", "review", "commit", "done"])
+        self.follow("--contract", "task", "--until", "commit", files=".")
+        # It gets its pipeline first, and then the proof that this stops mistakes.
+        self.assertEqual(
+            self.seen[1:],
+            [
+                "pipeline",
+                "prove",
+                "prove",
+                "cover",
+                "stage",
+                "review",
+                "commit",
+                "done",
+            ],
+        )
+        self.assertIn("pipeline.py setup`", self.steps[1]["do"][-1])
+        # `new` added the criterion for the proof, which runs once, after the change.
+        self.assertIn(
+            "run task c2 -- python3 ~/.prime/agent/skills/delivery-pipeline/"
+            "pipeline.py prove`",
+            self.steps[3]["do"][1],
+        )
         self.assertEqual(self.sh("git status --porcelain"), "")
 
 
@@ -615,6 +671,12 @@ class StepTests(StepBase):
         asked = "\n".join(json.loads(out.getvalue())["do"])
         self.assertIn(f"once after cloning: `{on}`", asked)
         self.assertNotIn("Git hook is off", asked)
+        # Done in this clone already: nothing to ask.
+        self.sh(f"cd ../hooked && {on}")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            next_step.main(["--repo", str(self.tmp / "hooked"), "--arrive", "--json"])
+        self.assertNotIn("once after cloning", out.getvalue())
         self.sh("git reset -q --hard HEAD~")
         # Another branch needs less; back on this one the answer still counts.
         self.write("ENVIRONMENT.md", table)
@@ -671,6 +733,7 @@ class StepTests(StepBase):
         self.assertEqual(learn["step"], "record")
         for text in (
             "starter (`script-library` skill)",
+            "a project in a language that `pipeline.py` does not know?",
             '`path="prime-agent-setup"`: what the setup says',
             "feedback for its maintainers",
             "never what a rule, prompt or skill of this setup says already",
@@ -725,6 +788,11 @@ class StepTests(StepBase):
         self.assertEqual(review["step"], "review")
         given, others, store = review["do"][1:]
         self.assertIn("commit_guard.py tree` confirms the tree", given)
+        users = (
+            "does the change build a server with users, or change its routes, logins "
+            "or permissions? Then there is a test that calls every route without a login"
+        )
+        self.assertIn(users, given)
         self.assertIn("That is the tree", self.sh(f"{guard} tree"))
         self.assertIn("Only `qa-correctness-and-tests` reruns the project's", others)
         self.assertIn("rlm.collect(handles, timeout_ms=...)`", others)
@@ -1944,12 +2012,23 @@ class BeforeReviewTests(StepBase):
         kept = "\nKept as it is: `TASKS.md` (the user), AGENTS.md\n"
         self.write("ENVIRONMENT.md", ENVIRONMENT + kept)
         self.assertNotIn("Not in the form", str(self.step("--contract", "same")))
+        # Also at the end of work that stays uncommitted.
+        self.write(
+            "ENVIRONMENT.md", ENVIRONMENT.replace("## Target", "## Where") + kept
+        )
+        self.judge(self.record("--worktree"), "approved")
+        done = self.step("--contract", "same", "--until", "finish")
+        self.assertEqual(done["step"], "done")
+        self.assertIn("ENVIRONMENT.md: no heading ## Target", str(done["notes"]))
 
     def test_the_form_of_a_new_file_counts_also_without_a_contract(self) -> None:
         self.write("ENVIRONMENT.md", "# Setup\n\nLinux\n")
         for until in ("finish", "commit"):
             step = self.step("--no-contract", "--until", until)
-            said = "ENVIRONMENT.md: no heading ## Target, ## Tools, ## Commands. Cor"
+            said = (
+                "ENVIRONMENT.md: no heading ## Target, ## Tools, ## Commands; no table "
+                "that can be read below ## Tools (| Tool | Version | Install |). Cor"
+            )
             self.assertIn(said, step["notes"][-1])
         self.write("ENVIRONMENT.md", ENVIRONMENT)
         self.assertNotIn("Not in the form", str(self.step("--no-contract")))
@@ -2138,7 +2217,10 @@ class PushTests(StepBase):
         self.add_check(1)
         self.hook("#!/bin/sh\n./scripts/check --full\n", ".githooks/pre-push")
         self.sh("git add -A && git commit -qm check")
-        step = self.committed("set task c1,c2 passed --evidence seen")
+        step = self.committed(
+            "set task c2 n/a --evidence 'only X fails, as before' >&2 && "
+            f"{SKILLS}/agentic-code-qa/contract.py set task c1 passed --evidence seen"
+        )
         self.assertIn("No hook checks a push in this clone", step["do"][-3])
         self.assertIn("Only the user can decide to push without", step["do"][-3])
         self.assertTrue(step["do"][-1].startswith("`./scripts/check --full && { py"))
@@ -2157,7 +2239,7 @@ class PushTests(StepBase):
     def test_from_another_repository_the_right_one_is_pushed(self) -> None:
         self.add_check()
         self.sh("git add -A && git commit -qm check")
-        self.committed("set task c1,c2 passed --evidence seen")
+        self.committed("run task c1,c2 -- ./scripts/check")
         # Such as the project around a submodule, with the same names in it.
         self.sh("git clone -q --bare . ../p.git && git clone -qo up ../p.git ../other")
         self.sh("cd ../other && git commit -q --allow-empty -m theirs")
@@ -2185,6 +2267,53 @@ class PushTests(StepBase):
         said = self.step("--contract", "task")["do"]
         self.assertNotIn(self.PASSED, "\n".join(said))
         self.assertIn("`./scripts/check --full && ", said[-1])
+
+    def test_a_check_that_cannot_run_is_repaired_before_the_push(self) -> None:
+        self.add_check()
+        self.sh("git add -A && git commit -qm check")
+        self.committed("run task c1,c2 -- ./scripts/check")
+        check = self.repo / "scripts/check"
+        check.chmod(0o644)
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "repair")
+        said = "\n".join(step["do"])
+        self.assertIn("scripts/check is not executable. Run `chmod +x", said)
+        self.assertNotIn("git push", said)
+        self.write("ENVIRONMENT.md", "Kept as it is: scripts/check (not ours)\n")
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+        (self.repo / "ENVIRONMENT.md").unlink()
+        self.assertEqual(self.step("--contract", "task")["step"], "repair")
+        check.chmod(0o755)
+        self.assertEqual(self.step("--contract", "task")["step"], "push")
+
+    def test_a_check_that_passed_with_sh_needs_no_repair(self) -> None:
+        self.add_check()
+        (self.repo / "scripts/check").chmod(0o644)  # in a repository of others
+        self.sh("git add -A && git commit -qm check && git push -q up main")
+        self.committed("run task c1 -- sh scripts/check")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push")
+        said = "\n".join(step["do"])
+        self.assertIn("(scripts/check is not executable); do not change", said)
+        self.assertTrue(next_step.SHELL_RE.fullmatch("bash"))
+        self.assertIsNone(next_step.SHELL_RE.fullmatch("shellcheck"))  # no shell
+        self.change("X = 3\n")  # no longer the files that passed
+        self.sh("git commit -qam more")
+        self.assertEqual(self.step("--contract", "task")["step"], "repair")
+
+    def test_documentation_goes_out_without_a_repair_of_the_check(self) -> None:
+        self.add_check()
+        (self.repo / "scripts/check").chmod(0o644)
+        self.sh("git add -A && git commit -qm check && git push -q up main")
+        self.write("README.md", "More docs\n")
+        self.follow("--no-contract", "--until", "commit", files="README.md")
+        step = self.step("--no-contract", "--until", "push")
+        self.assertEqual(step["step"], "push")
+        said = (
+            "Say in the final answer that no check ran at this push (scripts/check is not "
+            "executable); do not change that file in this task."
+        )
+        self.assertIn(said, "\n".join(step["do"]))
 
     def test_which_runs_count_as_the_check(self) -> None:
         root = self.repo
@@ -2235,25 +2364,29 @@ class PushTests(StepBase):
             'repository is configured for Git LFS\'; exit 2; }\ngit lfs pre-push "$@"\n'
         )
         path = ".git/hooks/pre-push"
-        self.assertEqual(next_step._push_hook(self.repo), "")
+        nothing = ("", False)
+        self.assertEqual(next_step._push_hook(self.repo), nothing)
         self.hook("#!/bin/sh\nmake test\n", ".git/hooks/pre-commit")
         for text, found in (
-            (lfs, ""),
-            ("#!/bin/sh\n# later\n\n", ""),
-            (f"{lfs}make test\n", path),
-            ("#!/bin/sh\nmake test\n", path),
+            (lfs, False),
+            ("#!/bin/sh\n# later\n\n", False),
+            ("#!/bin/sh\n# ./scripts/check --full\necho make test\ntrue\n", False),
+            ("#!/bin/sh\npython3 scripts/supply_chain.py\n", False),
+            (f"{lfs}make test\n", True),
+            ("#!/bin/sh\nmake test\n", True),
+            ("#!/bin/sh\nexec ./scripts/check --full  # all\n", True),
         ):
             with self.subTest(text=text):
                 self.hook(text)
-                self.assertEqual(next_step._push_hook(self.repo), found)
+                self.assertEqual(next_step._push_hook(self.repo), (path, found))
         (self.repo / path).chmod(0o644)  # Git leaves it out
-        self.assertEqual(next_step._push_hook(self.repo), "")
+        self.assertEqual(next_step._push_hook(self.repo), nothing)
         # husky has a file for every hook, also when the project has none.
         self.sh("git config core.hooksPath .husky/_")
         self.hook('#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n', ".husky/_/pre-push")
-        self.assertEqual(next_step._push_hook(self.repo), "")
+        self.assertEqual(next_step._push_hook(self.repo), nothing)
         self.write(".husky/pre-push", "npm test\n")
-        self.assertEqual(next_step._push_hook(self.repo), ".husky/_/pre-push")
+        self.assertEqual(next_step._push_hook(self.repo), (".husky/_/pre-push", True))
 
     def test_a_finding_of_the_scan_stops_the_push(self) -> None:
         step = self.committed()
@@ -2301,7 +2434,7 @@ class PushTests(StepBase):
             "make lint || { echo 'gitleaks runs in CI'; exit 1; }",
         ):
             with self.subTest(text=text):
-                self.hook(f"#!/bin/sh\n{text}\n")
+                self.hook(f"#!/bin/sh\nmake lint\n{text}\n")
                 said = self.step("--contract", "task")["do"][-1]
                 self.assertIn("supply_chain", said)
         for text in (
@@ -2311,9 +2444,14 @@ class PushTests(StepBase):
             "trivy --quiet fs .",
         ):
             with self.subTest(text=text):
-                self.hook(f"#!/bin/sh\n{text}\n")
+                self.hook(f"#!/bin/sh\nmake lint\n{text}\n")
                 said = self.step("--contract", "task")["do"][-1]
                 self.assertEqual(said, "`git push up main`")
+        # A hook that only looks for secrets checks no code, but it is a scan.
+        self.add_check()
+        self.hook("#!/bin/sh\ngitleaks git\n")
+        said = self.step("--contract", "task")["do"][-1]
+        self.assertEqual(said, f"`{own}`")
 
     def test_the_scan_covers_everything_that_is_pushed(self) -> None:
         step = self.committed()
@@ -2321,9 +2459,178 @@ class PushTests(StepBase):
         self.assertIn("supply_chain.py --commit HEAD --outgoing up ", step["do"][-1])
 
 
+class PipelineTests(StepBase):
+    """What a project needs so that its checks can stop a mistake."""
+
+    CONTRACT = f"{SKILLS}/agentic-code-qa/contract.py"
+    CHECK = "#!/bin/sh\n# --full: also the slow ones\nexit 0\n"
+
+    def said(self, step: dict) -> str:
+        return "\n".join(step["do"])
+
+    def ready(self) -> dict:
+        """The review step of a finished change."""
+        self.sh(f"{self.CONTRACT} set task c1 passed --evidence seen >&2")
+        self.sh("git add -A")
+        self.record()
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "review")
+        return step
+
+    def test_only_a_project_without_code_is_told_that_it_is_new(self) -> None:
+        new = "this is a new project"
+        self.assertNotIn(new, self.said(self.step()))
+        self.sh("git rm -q app.py test_app.py && git commit -qm docs")
+        self.write("package.json", '{"name": "a"}\n')  # a scaffold is no code yet
+        do = self.step()["do"]
+        point = next(text for text in do if new in text)
+        self.assertIn("delivery-pipeline/pipeline.py setup`", point)
+        self.assertIn("unless its files are here already", point)
+        # After the goal, and before the contract, whose file makes a scaffold refuse.
+        self.assertTrue(do[do.index(point) - 1].startswith("Set the goal"))
+        self.assertTrue(do[do.index(point) + 1].startswith("Create the contract"))
+        self.assertNotIn("git init", self.said(self.step()))
+        # Setup wrote the check command: the point is done.
+        self.write("scripts/check", "#!/bin/sh\n")
+        self.assertNotIn(new, self.said(self.step()))
+
+    def test_a_new_project_gets_its_pipeline_before_its_features(self) -> None:
+        self.new("old")
+        self.assertEqual(self.step("--contract", "old")["step"], "prove")
+        self.sh("git rm -q app.py test_app.py && git commit -qm docs")
+        self.new()
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "pipeline")
+        self.assertIn("No source code is here yet", self.said(step))
+        self.write("app.py", "X = 1\n")  # the scaffold
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "pipeline")
+        self.assertIn("Missing: scripts/check: there is none", self.said(step))
+        self.write("ENVIRONMENT.md", "Not wanted: scripts/check\n")
+        self.assertEqual(self.step("--contract", "task")["step"], "prove")
+        (self.repo / "ENVIRONMENT.md").unlink()
+        self.sh(self.commands(step)[0])
+        self.assertEqual(self.step("--contract", "task")["step"], "prove")
+
+    def test_what_changes_files_comes_before_the_proof_of_the_pipeline(self) -> None:
+        self.sh("git rm -q app.py test_app.py && git commit -qm docs")
+        self.new()
+        self.sh(self.commands(self.step("--contract", "task"))[0])  # setup
+        self.write("app.py", "X = 2\n")
+        self.sh(f"{self.CONTRACT} set task c1 passed --evidence seen >&2")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "cover")
+        self.assertIn("tests: there are none", self.said(step))
+        self.write("test_app.py", TEST.format(2))
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "prove")
+        self.assertIn("pipeline.py prove`", self.said(step))
+
+    def test_an_old_copy_of_the_scan_is_replaced_and_not_read_line_by_line(
+        self,
+    ) -> None:
+        self.write("scripts/supply_chain.py", "KNOWN_BAD = {}\n")
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        self.sh("git add -A && git commit -qm old")
+        self.new()
+        self.change()
+        self.sh(f"{self.CONTRACT} set task c1 passed --evidence seen >&2")
+        self.write("package.json", '{"dependencies": {"a": "1.0.1"}}\n')
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "cover")
+        self.assertIn("supply_chain.py setup --update` replaces it", self.said(step))
+        self.assertNotIn("keeps its result", self.said(step))
+        # The reviewer checks that the new copy is the file of this setup.
+        installed = HERE.parent / "delivery-pipeline/supply_chain.py"
+        self.write("scripts/supply_chain.py", installed.read_text(encoding="utf-8"))
+        self.sh("git add -A")
+        tree = self.sh("git write-tree").strip()
+        hint = "scripts/supply_chain.py is the unchanged file of this setup (`cmp "
+        self.assertIn(hint, next_step._copied_scan(self.repo, tree))
+        self.write("scripts/supply_chain.py", "KNOWN_BAD = {}  # --worktree\n")
+        self.sh("git add -A")
+        tree = self.sh("git write-tree").strip()
+        self.assertEqual(next_step._copied_scan(self.repo, tree), "")
+
+    def test_a_package_is_looked_at_before_it_is_added(self) -> None:
+        look = "delivery-pipeline/supply_chain.py look npm:<name>` (`pypi:`"
+        self.new()
+        self.assertNotIn(look, self.said(self.step("--contract", "task")))
+        self.write("package.json", "{}\n")
+        self.assertIn(look, self.said(self.step("--contract", "task")))
+
+    def test_a_commit_does_not_end_what_the_task_owes(self) -> None:
+        self.sh("git rm -q app.py test_app.py && git commit -qm docs")
+        self.new()
+        self.write("app.py", "X = 2\n")
+        self.sh(f"{self.CONTRACT} set task c1 passed --evidence seen >&2")
+        self.sh("git add -A && git commit -qm 'All at once'")
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "pipeline")
+        self.sh(f"{self.CONTRACT} set task c2 n/a --evidence 'not yet' >&2")
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "cover")
+        self.assertIn("linter for Python: no check runs one", self.said(step))
+        self.write("ENVIRONMENT.md", "Not wanted: linter for Python\n")
+        said = self.said(self.step("--contract", "task"))
+        self.assertNotIn("linter for Python: ", said)
+        self.assertIn("type checker for Python: ", said)
+
+    def test_a_check_that_ran_before_the_last_change_is_repeated(self) -> None:
+        self.write("scripts/check", self.CHECK)
+        (self.repo / "scripts/check").chmod(0o755)
+        self.sh("git add -A && git commit -qm check")
+        self.new()
+        self.change()
+        self.sh(f"{self.CONTRACT} run task c1,c2 -- ./scripts/check >&2")
+        self.assertEqual(self.step("--contract", "task")["step"], "record")
+        # Only documentation: a warning, and the hook runs the full check at the push.
+        self.write("README.md", "More\n")
+        self.assertEqual(self.step("--contract", "task")["step"], "record")
+        self.write("settings.toml", "a = 1\n")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "repeat")
+        self.sh(self.commands(step)[0])
+        self.assertEqual(self.step("--contract", "task")["step"], "record")
+
+    def test_the_reviewer_sees_what_makes_the_checks_weaker(self) -> None:
+        weaker = "a judgment of each place where the change can make the checks weaker"
+        self.new()
+        self.change()
+        self.write("test_app.py", TEST.format(2))
+        self.assertNotIn(weaker, self.said(self.ready()))
+        skipped = "import pytest\n" + "@pytest.mark.skip\ndef test_a(): ...\n" * 20
+        self.write("test_more.py", skipped)
+        self.write("app.py", "X = 2  # noqa: E501\n")
+        (self.repo / "test_app.py").unlink()
+        said = self.said(self.ready())
+        self.assertIn(f"{weaker} (does the code", said)
+        self.assertIn("test_app.py is gone, ", said)
+        self.assertIn("app.py:1 # noqa, ", said)
+        self.assertEqual(said.count("pytest.mark.skip"), 13)
+        self.assertIn("test_more.py:26 pytest.mark.skip and 7 more", said)
+
+    def test_the_user_reads_a_no_that_the_change_wrote(self) -> None:
+        self.write("ENVIRONMENT.md", "Not wanted: tests\n")
+        self.sh("git add -A && git commit -qm no")
+        self.new()
+        self.change()
+        line = "Not wanted: linter for Python, type checker for Python"
+        self.write("ENVIRONMENT.md", f"Not wanted: tests\n{line}\n")
+        self.ready()
+        self.approve()
+        step = self.step("--contract", "task")
+        self.sh(self.commands(step)[-1].replace("<message>", "Change"))
+        done = self.step("--contract", "task")
+        self.assertEqual(done["step"], "done")
+        self.assertIn(f"so that the user can correct it: {line}.", self.said(done))
+        self.assertNotIn("Not wanted: tests", self.said(done))
+
+
 class OutsideGitTests(Base):
     def test_the_last_step_has_everything(self) -> None:
         self.write("app.py", "X = 1\n")
+        os.utime(self.repo / "app.py", (0, 0))  # this project was there before
         with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.tmp)}):
             start = self.step()
             self.assertEqual(start["step"], "start")
@@ -2341,6 +2648,43 @@ class OutsideGitTests(Base):
         self.assertIn("goal.complete()", step["do"][-2])
         self.assertIn("Then write the final answer", step["do"][-1])
         self.assertIn("rlm.harness.create_memory(", "\n".join(step["do"]))
+
+    def test_a_new_project_gets_git_and_its_pipeline(self) -> None:
+        question = "needs no question for that: run `git init`"
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.tmp)}):
+            start = self.step()["do"]
+            # Git first, so that a scaffold command makes no commit of its own.
+            self.assertIn("Then run `git init` now", start[0])
+            point = next(text for text in start if "pipeline.py setup`" in text)
+            self.assertIn("the framework that the plan chose, here. Then", point)
+            self.assertTrue(start[start.index(point) - 1].startswith("Set the goal"))
+            self.assertTrue(start[start.index(point) + 1].startswith("Create the"))
+            self.assertNotIn("Git for", "\n".join(self.step("--arrive")["do"]))
+            self.write("ENVIRONMENT.md", "Not wanted: Git\n")
+            self.assertNotIn("git init", "\n".join(self.step()["do"]))
+            (self.repo / "ENVIRONMENT.md").unlink()
+            self.write("plan.json", "{}")
+            start = self.step()["do"]
+            point = next(text for text in start if "pipeline.py setup`" in text)
+            self.assertIn("move its files here", point)
+            # With source code, nobody can say from here that the project is new.
+            self.write("app.py", "X = 1\n")
+            self.assertNotIn("git init", "\n".join(self.step()["do"]))
+            self.assertNotIn("Git for", "\n".join(self.step("--arrive")["do"]))
+            # This task wrote that code, as the contract shows.
+            self.new()
+            self.sh(
+                f"{SKILLS}/agentic-code-qa/contract.py set task c1 passed "
+                "--evidence seen"
+            )
+            step = self.step()
+            self.assertEqual(step["step"], "cover")
+            self.assertIn(question, step["do"][0])
+            self.assertIn("linter for Python: ", step["do"][1])
+            self.assertIn("scripts/check: ", "\n".join(step["do"]))
+            # Only the user can decline that, and then it is no question any more.
+            self.write("ENVIRONMENT.md", "Not wanted: Git\n")
+            self.assertNotIn(question, "\n".join(self.step()["do"]))
 
 
 if __name__ == "__main__":

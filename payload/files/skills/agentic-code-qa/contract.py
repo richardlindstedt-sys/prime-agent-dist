@@ -33,10 +33,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
+import tomllib
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -138,6 +140,12 @@ ENVIRONMENT_CRITERION = (
     f"{ENVIRONMENT_FILE} describes where the project runs, as ENGINEERING.md says "
     "(n/a with the reason when this repository must not get one)"
 )
+# In a new project and a takeover, which also get an AGENTS.md that points there.
+ENVIRONMENT_AGENTS_CRITERION = ENVIRONMENT_CRITERION.replace(
+    " (n/a",
+    ", and an AGENTS.md, where there is one, starts with a line that sends agents "
+    "there (n/a",
+)
 CHECK_NAME_RE = re.compile(
     r"(?:^|[-_.:/])(?:tests?|checks?|ci|verify|lint|gate|type-?check)(?:$|[-_.:/])",
     re.I,
@@ -154,14 +162,50 @@ WORDS_AROUND_REVIEW = set(
     "of other passed passes peer qa read reads second separate subagent the this verdict "
     "with".split()
 )
-# `new` adds these criteria itself, so they do not show that the request is met.
+# What `report` asks for in a new project, a takeover or after a change of packages.
+CHECK_CRITERION = "the project's check command passes with --full"
+PROOF_CRITERION = "pipeline.py prove says that the checks stop every planted mistake"
+PACKAGES_CRITERION = "supply_chain.py --worktree finds nothing in the changed packages"
+TAKEOVER_RE = re.compile(r"repo_scan\.py\S*\s+--takeover\b")
+PACKAGES_RE = re.compile(
+    rf"supply_chain\.py\S*\s+--worktree\b|{re.escape(PACKAGES_CRITERION)}"
+)
+DATED_SLUG_RE = re.compile(r"\d{4}-\d\d-\d\d-(?=.)")
+CHECK_SCRIPT_RE = re.compile(r"scripts/check\b")  # the command for all checks
+# A request part of only these words asks for a commit, push or merge.
+VERSION_CONTROL_WORDS = set(
+    "commit commits push merge it them this that these the all everything change changes "
+    "work and then to into on in onto with a message origin upstream remote main master "
+    "branch please also afterwards when done finished ready after once you your my our "
+    "is are be github gitlab bitbucket codeberg repository repo pr mr pull request for "
+    "review".split()
+)
+# How a line that is only a comment starts, by file type. In CSS, `#` starts a rule.
+COMMENT_MARKS = dict.fromkeys((".py", ".sh", ".rb", ".yaml", ".yml", ".toml"), "#")
+COMMENT_MARKS[".css"] = r"/\*"
+COMMENT_MARKS |= dict.fromkeys((".scss", ".less"), r"/\*|//")
+COMMENT_MARKS |= dict.fromkeys(
+    (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"), r"//|/\*|\{/\*"
+)
+COMMENT_MARKS |= dict.fromkeys((".html", ".htm", ".vue", ".svelte"), "<!--")
+# Manifests whose change can be only of the project itself, and what then changed.
+PACKAGE_DATA = ("package.json", "composer.json", "pyproject.toml", "Cargo.toml")
+NOT_PACKAGES = ("version", "scripts", "description", "keywords", "authors", "author")
+PROOF_TEXTS = (PROOF_CRITERION, PACKAGES_CRITERION)
+# `new` adds the other criteria itself, so they do not show that the request is met.
 DOCS_TEXTS = (DOCS_CRITERION.partition("{")[0], DOCS_CONFIG_CRITERION)
 AUTOMATIC_TEXTS = (
     *DOCS_TEXTS,
     GATE_CRITERION.partition("{")[0],
     ENVIRONMENT_CRITERION,
+    ENVIRONMENT_AGENTS_CRITERION,
+    CHECK_CRITERION,
+    PROOF_CRITERION,
+    PACKAGES_CRITERION,
 )
 DRIFT_SCRIPT = Path(__file__).resolve().parent / "project_drift.py"
+CHAIN_FILE = "scripts/supply_chain.py"  # where setup puts its scan, as in repo_scan.py
+CHECKED_STAMP = ".checked"  # what `library.py check` writes beside a saved script
 UI_CHECK = "interface check"  # "Not wanted: interface check" switches the rule off
 NOTHING_SEEN = "none"  # of --seen: a change that nobody can see, or no way to look
 PICTURES = {
@@ -197,6 +241,11 @@ SHOWN_COMMAND_MAX = 180
 SHOWN_FOLDER_MAX = 60
 SHOWN_PATH_MAX = 40
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+# What can stand before a script that it starts, unlike `shellcheck` or `bash -n`.
+STARTS_A_SCRIPT = set(
+    "env sh bash dash zsh ksh python node pwsh time timeout pipefail -c -e -u -x -eu "
+    "-ex -lc -ec -euc -euo -B -I -NoProfile -File".split()
+) | {""}
 SETS_PATH_RE = re.compile(r"(?:^|(?<=[\s;&|(]))PATH=")
 # What always ends with exit code 0, and what only passes on or cuts what it reads.
 ALWAYS_PASSES = {"true", ":", "echo"}
@@ -505,10 +554,22 @@ def _is_automatic(criterion: dict[str, Any]) -> bool:
 def _parts_without(
     criteria: list[dict[str, Any]], contract: dict[str, Any]
 ) -> list[str]:
-    """Request parts that none of the criteria is for."""
+    """Request parts that none of the criteria is for. A part that only asks to commit
+    or push needs none: later steps lead there."""
     covered = {name for criterion in criteria for name in _for(criterion)}
+    covered |= set(_version_control_parts(contract))
     parts = [f"r{n}" for n in range(1, len(contract.get("request", [])) + 1)]
     return [part for part in parts if part not in covered]
+
+
+def _version_control_parts(contract: dict[str, Any]) -> list[str]:
+    """The request parts such as "Commit it and push it to origin"."""
+    found = []
+    for number, text in enumerate(contract.get("request", []), 1):
+        words = set(re.findall(r"[a-z]+", text.lower()))
+        if words & {"commit", "push", "merge"} and words <= VERSION_CONTROL_WORDS:
+            found.append(f"r{number}")
+    return found
 
 
 def plan_gaps(contract: dict[str, Any]) -> list[str]:
@@ -836,12 +897,23 @@ def docs_criteria(start: Path) -> tuple[list[str], list[str]]:
     return criteria, warnings
 
 
+def _load(script: Path) -> dict[str, Any]:
+    """What a script beside this one defines. Read once: `report` needs it often."""
+    info = script.stat()
+    return _loaded(str(script), info.st_mtime_ns, info.st_size)
+
+
+@cache
+def _loaded(script: str, _time: int, _size: int) -> dict[str, Any]:
+    return runpy.run_path(script)
+
+
 def project_checks(repo: Repo) -> tuple[list[str], list[str]]:
     """The project's own check commands and, without any, its test folders.
 
     Returns (commands, what to show for them).
     """
-    scan = runpy.run_path(str(SCAN_SCRIPT))
+    scan = runpy.run_path(str(SCAN_SCRIPT))  # not `_load`, because it is changed here
     # It shortens its lists for display, which could hide the one check among them.
     scan["manifests"].__globals__["MAX_ITEMS"] = sys.maxsize
     files, _ = scan["list_files"](repo.root, repo.is_git)
@@ -855,6 +927,7 @@ def project_checks(repo: Repo) -> tuple[list[str], list[str]]:
         for item in manifests
         for key, tool in tools.items()
         for name in item.get(key, [])
+        if not (key == "scripts" and _placeholder(repo.root / item["path"], name))
     ]
     commands, shown = [], []
     for tool, name, folder in found:
@@ -866,6 +939,18 @@ def project_checks(repo: Repo) -> tuple[list[str], list[str]]:
         folders = filter(PLAIN_NAME_RE.fullmatch, scan["test_dirs"](files))
         shown = [f"tests in {folder}/" for folder in folders]
     return commands, shown
+
+
+def _placeholder(manifest: Path, name: str) -> bool:
+    """Whether a script of package.json is the one that `npm init` writes, which
+    always fails."""
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    text = scripts.get(name) if isinstance(scripts, dict) else None
+    return isinstance(text, str) and "no test specified" in text
 
 
 def _names_command(criterion: dict[str, Any], commands: list[str]) -> bool:
@@ -883,9 +968,17 @@ def gate_criteria(
     """Return a criterion for the project's own checks, if needed, and messages."""
     if any("gate" in _for(criterion) for criterion in planned):
         return [], []
+    # A takeover replaces the old commands, and `report` asks for the new ones.
+    texts = (f"{c['text']} {c.get('check', '')}" for c in planned)
+    if any(map(TAKEOVER_RE.search, texts)):
+        return [], []
     try:
         commands, shown = project_checks(repo)
-        if any(_names_command(criterion, commands) for criterion in planned):
+        # A planned check of only some of them, such as `npm test`, is not enough.
+        named = [
+            cmd for cmd in commands if any(_names_command(c, [cmd]) for c in planned)
+        ]
+        if named and (named == commands or any(map(CHECK_SCRIPT_RE.match, named))):
             return [], []
         if shown:
             count = NAMES_SHOWN
@@ -904,12 +997,55 @@ def gate_criteria(
     ]
 
 
-def environment_criteria(repo: Repo, planned: list[dict[str, Any]]) -> list[str]:
+def starts_project(
+    repo: Repo, planned: list[dict[str, Any]], warnings: list[str]
+) -> bool:
+    """Whether the task starts the project or takes it over."""
+    texts = (f"{c['text']} {c.get('check', '')}" for c in planned)
+    if not repo.is_git or not DRIFT_SCRIPT.is_file():
+        return False
+    if any(map(TAKEOVER_RE.search, texts)):
+        return True
+    try:
+        return bool(_load(DRIFT_SCRIPT)["is_new"](repo.root))
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        warnings.append(
+            f"warning: cannot tell whether this task starts a project: {_broken(exc)}"
+        )
+        return False
+
+
+def pipeline_criteria(
+    repo: Repo, planned: list[dict[str, Any]], starts: bool
+) -> list[str]:
+    """The proofs of its pipeline, for a new project and a takeover: that its checks stop
+    mistakes, and, with packages, the scan of them."""
+    texts = [f"{c['text']} {c.get('check', '')}" for c in planned]
+    if not starts:
+        return []
+    try:
+        scan = _load(SCAN_SCRIPT)
+        files = scan["list_files"](repo.root, True)[0]
+        packages = any(scan["has_packages"](repo.root, f.as_posix()) for f in files)
+        declined = scan["is_declined"](repo.root, "scripts/check")
+    except (Exception, SystemExit):  # a broken helper must not stop the task
+        return [PROOF_CRITERION]
+    found = []
+    if not any("pipeline.py prove" in text for text in texts) and not declined:
+        found.append(PROOF_CRITERION)
+    if packages and not any(map(PACKAGES_RE.search, texts)):
+        found.append(PACKAGES_CRITERION)
+    return found
+
+
+def environment_criteria(
+    repo: Repo, planned: list[dict[str, Any]], starts: bool
+) -> list[str]:
     """Return a criterion for a missing environment file, unless one is planned."""
     exists = (repo.root / ENVIRONMENT_FILE).is_file()
     if exists or any(_about_environment(criterion) for criterion in planned):
         return []
-    return [ENVIRONMENT_CRITERION]
+    return [ENVIRONMENT_AGENTS_CRITERION if starts else ENVIRONMENT_CRITERION]
 
 
 def _about_environment(criterion: dict[str, Any]) -> bool:
@@ -959,7 +1095,7 @@ def _wrong_form(repo: Repo, criteria: list[dict[str, Any]]) -> list[str]:
     ):
         return []
     try:
-        scan = runpy.run_path(str(SCAN_SCRIPT))
+        scan = _load(SCAN_SCRIPT)
         kept = scan["kept_as_it_is"](repo.root)
         found = {
             ENVIRONMENT_FILE: scan["_environment_gap"](repo.root),
@@ -977,7 +1113,7 @@ def _wrong_form(repo: Repo, criteria: list[dict[str, Any]]) -> list[str]:
 def _environment_files(paths: set[str]) -> set[str]:
     """Those that say what the project runs on."""
     try:
-        is_environment_file = runpy.run_path(str(SCAN_SCRIPT))["is_environment_file"]
+        is_environment_file = _load(SCAN_SCRIPT)["is_environment_file"]
         return {path for path in paths if is_environment_file(path)}
     except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
         raise _broken(exc) from None
@@ -1000,12 +1136,13 @@ def interface_files(repo: Repo, staged: bool = False) -> dict[str, str | None]:
     if not paths:
         return {}
     try:
-        scan = runpy.run_path(str(SCAN_SCRIPT))
+        scan = _load(SCAN_SCRIPT)
         shown = {path for path in paths if scan["is_ui_file"](repo.root, path)}
         if not shown or scan["is_declined"](repo.root, UI_CHECK):
             return {}
     except (Exception, SystemExit) as exc:
         raise _broken(exc) from None
+    shown = {path for path in shown if not _only_comments(repo, path, staged)}
     files = {path: blob for path, blob in changes.staged.items() if path in shown}
     if not staged:
         files |= _file_ids(repo, shown & changes.unstaged)
@@ -1013,6 +1150,18 @@ def interface_files(repo: Repo, staged: bool = False) -> dict[str, str | None]:
         theirs = _tree_blobs(repo, "MERGE_HEAD", "")
         files = {p: blob for p, blob in files.items() if blob != theirs.get(p)}
     return files
+
+
+def _only_comments(repo: Repo, path: str, staged: bool) -> bool:
+    """Whether a change of a file that was there before only adds or removes comments,
+    such as an excuse for a rule of a new check."""
+    marks = COMMENT_MARKS.get(PurePosixPath(path).suffix.lower())
+    if not marks or _git(repo.root, "cat-file", "-e", f"HEAD:{path}").returncode:
+        return False
+    # Git also tries a pattern after the last newline: an empty match counts there.
+    ignore = (f"-I^[[:space:]]*({marks})", "-I^[[:space:]]+$")
+    diff = ("diff", "--quiet", "--no-ext-diff", *(["--cached"] * staged), *ignore)
+    return _git(repo.root, *diff, "HEAD", "--", path).returncode == 0
 
 
 def ui_gaps(repo: Repo, contract: dict[str, Any], staged: bool, name: str) -> list[str]:
@@ -1206,17 +1355,55 @@ def drift_gaps(
     ]
     before = _begun(repo, name).get("project")
     try:
-        found = runpy.run_path(str(DRIFT_SCRIPT))["gaps"](repo.root, staged, before)
-        left = [
-            _printable(message)
-            for message, words in found
-            if not any(_has_words(text, words) for text in settled)
-        ]
-        if len(left) > GAPS_SHOWN:  # after the settled ones, or they hide the others
-            left[GAPS_SHOWN - 1] += f". And {len(left) - GAPS_SHOWN} more like these"
-        return left[:GAPS_SHOWN]
+        found = _load(DRIFT_SCRIPT)["gaps"](repo.root, staged, before)
+        return _left(found, settled)
     except (Exception, SystemExit) as exc:
         raise _broken(exc) from None
+
+
+def start_gaps(
+    repo: Repo, contract: dict[str, Any], staged: bool, name: str
+) -> list[str] | None:
+    """What a project lacks that this task starts, or None when it was there before.
+
+    Only the user can say no to one of these, so a criterion settles it only while it is
+    blocked: the final answer lists that."""
+    before = _begun(repo, name).get("project") if repo.is_git else None
+    if not DRIFT_SCRIPT.is_file() or (before or {}).get("new") is False:
+        return None
+    settled = [
+        f"{c['text']} {c['evidence']}"
+        for c in contract["criteria"]
+        if c["status"] == "blocked"
+    ]
+    begun = datetime.fromisoformat(contract["created"]).timestamp()
+    try:
+        find = _load(DRIFT_SCRIPT).get("new_project")
+        found = find(repo.root, staged, before, begun) if find else None
+        gaps = None if found is None else _left(found, settled)
+    except (Exception, SystemExit) as exc:
+        raise _broken(exc) from None
+    if gaps:
+        slug = _slug_of(name)
+        gaps[-1] += (
+            ". All of this belongs to a new project from its start. Did the user say no "
+            f"to a part? Add to {ENVIRONMENT_FILE}: Not wanted: <the name before the "
+            "colon>. Is it impossible here? `contract.py add "
+            f'{slug} --criterion "<that name>"` and set it to blocked, with the reason'
+        )
+    return gaps
+
+
+def _left(found: list[tuple[str, list[str]]], settled: list[str]) -> list[str]:
+    """The messages of the findings that no text settles, at most so many."""
+    left = [
+        _printable(message)
+        for message, words in found
+        if not any(_has_words(text, words) for text in settled)
+    ]
+    if len(left) > GAPS_SHOWN:  # after the settled ones, or they hide the others
+        left[GAPS_SHOWN - 1] += f". And {len(left) - GAPS_SHOWN} more like these"
+    return left[:GAPS_SHOWN]
 
 
 def _has_words(text: str, words: list[str]) -> bool:
@@ -1311,12 +1498,18 @@ def _criterion_lines(criteria: list[dict[str, Any]], prefix: str) -> list[str]:
 
 
 def _uncovered_warnings(contract: dict[str, Any], slug: str) -> list[str]:
+    found = [
+        f"note: {part} needs no criterion: the commit and the push are later steps, "
+        "which `--until commit` or `--until push` asks for"
+        for part in _version_control_parts(contract)
+    ]
     uncovered = _parts_without(contract["criteria"], contract)
     if not uncovered:
-        return []
+        return found
     return [
+        *found,
         f"warning: no criterion for {', '.join(uncovered)}; the contract stays open "
-        f"until you add one with `add {slug} --from FILE|-`"
+        f"until you add one with `add {slug} --from FILE|-`",
     ]
 
 
@@ -1410,11 +1603,21 @@ def cmd_new(
     """Create a contract. lists are those of a plan, None for the short form."""
     validate_slug(slug)
     docs, warnings = docs_criteria(docs_start) if docs_start else ([], [])
+    if dated := DATED_SLUG_RE.match(slug):  # the file name gets the date
+        slug = slug[dated.end() :]
+        warnings.append(f"note: the slug takes no date, the file name has it: {slug}")
     gate, gate_warnings = gate_criteria(repo, items)
     warnings += gate_warnings
+    starts = starts_project(repo, items, warnings)
     # The short form is for small tasks, which need not start the file.
-    env = environment_criteria(repo, items) if lists is not None else []
-    for name, texts in (("docs", docs), ("gate", gate), ("environment", env)):
+    env = environment_criteria(repo, items, starts) if lists is not None else []
+    proofs = pipeline_criteria(repo, items, starts)
+    for name, texts in (
+        ("docs", docs),
+        ("gate", gate),
+        ("environment", env),
+        ("gate", proofs),
+    ):
         extra = {} if lists is None else {"for": name}
         items = items + [{**extra, "text": text} for text in texts]
     contract: dict[str, Any] = {
@@ -1452,6 +1655,11 @@ def cmd_new(
             "with the work, so fix the ignore rule"
         )
     text = [f"Created {_rel(name)}", *_criterion_lines(contract["criteria"], "")]
+    if proofs:
+        last = [c["id"] for c in contract["criteria"][-len(proofs) :]]
+        text.append(
+            f"{' and '.join(last)} come last: they prove the checks on the final files."
+        )
     data = {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract}
     data["similar"] = similar
     return Result(0, data, "\n".join(text), warnings)
@@ -1490,7 +1698,7 @@ def _snapshot(repo: Repo, warnings: list[str]) -> dict[str, Any] | None:
     if not DRIFT_SCRIPT.is_file():
         return None
     try:
-        found: dict[str, Any] = runpy.run_path(str(DRIFT_SCRIPT))["snapshot"](repo.root)
+        found: dict[str, Any] = _load(DRIFT_SCRIPT)["snapshot"](repo.root)
         json.dumps(found)
         return found
     except (Exception, SystemExit) as exc:
@@ -2083,7 +2291,7 @@ def cmd_run_again(repo: Repo, ref: str) -> Result:
         now = tested_state(repo, changes)
         output = _own_output(stored, changes, now, trees)
         for criterion_id, run in runs.items():
-            changed = _changed_since(trees, run, now) - output
+            changed = _relevant(run, _changed_since(trees, run, now) - output)
             if run["exit"] or _affects(run, changed):
                 key = (run["folder"], *run["argv"])
                 hashed = run.get("path_hash", "")
@@ -2236,6 +2444,8 @@ def _outdating(criterion: dict[str, Any], changed: set[str]) -> set[str]:
     """The changed files after which a statement can be wrong."""
     if changed and _for(criterion) == ["environment"]:
         return _environment_files(changed) | (changed & {UNKNOWN_FILES})
+    if "supply_chain" not in criterion["text"]:  # it runs at the push
+        changed = changed - {CHAIN_FILE}
     return {path for path in changed if not _is_documentation(path)}
 
 
@@ -2271,13 +2481,36 @@ def _by_files(found: dict[str, set[str]]) -> list[tuple[list[str], str]]:
 
 
 def _is_documentation(path: str) -> bool:
+    """Also the stamp that `library.py check` writes for a saved script: no check
+    reads it."""
     name = PurePosixPath(path)
+    if name.name == CHECKED_STAMP and "skills" in name.parts:
+        return True
     steers_agents = name.name in AGENT_NAMES or "skills" in name.parts
     return name.suffix.lower() in DOC_SUFFIXES and not steers_agents
 
 
+def _is_code(path: str) -> bool:
+    return not _is_documentation(path)
+
+
+def _relevant(run: dict[str, Any], changed: set[str]) -> set[str]:
+    """Without the files that a run does not depend on: the scan of this setup, unless
+    the command names it, and for a proof of the pipeline, which takes long and plants
+    its own mistakes in a copy, all but what `outdates_proof` names."""
+    if not any("supply_chain" in word for word in run["argv"]):
+        changed = changed - {CHAIN_FILE}
+    # A command that also runs other checks depends on more.
+    alone = "&&" not in " ".join(run["argv"])
+    if not changed or not alone or not shows(run, "pipeline.py", ("prove",)):
+        return changed
+    outdates = _load(SCAN_SCRIPT)["outdates_proof"]
+    return {path for path in changed if path == UNKNOWN_FILES or outdates(path)}
+
+
 def _affects(run: dict[str, Any], changed: set[str]) -> bool:
-    """Whether changed files can change the result: code, or what the command names."""
+    """Whether changed files can change the result: code, or what the command names. A
+    check that also reads the documentation runs again before a push."""
     command = " ".join(run["argv"])
     return any(
         not _is_documentation(path) or PurePosixPath(path).name in command
@@ -2285,10 +2518,383 @@ def _affects(run: dict[str, Any], changed: set[str]) -> bool:
     )
 
 
+def shows(
+    run: dict[str, Any], script: str, options: Iterable[str], root: Path | None = None
+) -> bool:
+    """Whether a recorded run started this script with these options and passed. In a
+    shell, `|` and `;` can hide that it failed. A name without a folder fits anywhere."""
+    text = " ".join(run["argv"])
+    text = text.replace(f"{root}/", "") if root else text
+    text = text.replace(f"{Path.home()}/", "~/")  # it can have a space
+    if (
+        run["exit"]
+        or run["folder"] != "."
+        or re.search(r"[|;\n]|(?<!&)&(?=\s|$)", text)
+    ):
+        return False
+    for part in text.split("&&"):
+        words = [word.removeprefix("./") for word in re.split(r"[\s'\"()&]+", part)]
+        words = [word for word in words if word and not re.match(r"\w+=", word)]
+        names = words if "/" in script else [word.rpartition("/")[2] for word in words]
+        if script in names and {*options} <= {*words}:
+            before = [w.rpartition("/")[2] for w in words[: names.index(script)]]
+            # `timeout 900` and `python3.12` are as good as the same without a number.
+            if {re.sub(r"[\d.]+$", "", word) for word in before} <= STARTS_A_SCRIPT:
+                return True
+            # In a container: `docker run ... image sh scripts/check`, `podman exec`.
+            # Inside, the script is started as above, or directly after an image such
+            # as node:22 or ghcr.io/a/b; `cat` or `bash -n` there is no run.
+            plain = [re.sub(r"[\d.]+$", "", word) for word in before]
+            start = next(
+                (n for n, w in enumerate(plain) if w not in STARTS_A_SCRIPT), 0
+            )
+            inside = plain[-1] in STARTS_A_SCRIPT or re.search(r"[:/]", before[-1])
+            if (
+                plain[start : start + 1] in (["docker"], ["podman"], ["nerdctl"])
+                and {"run", "exec"} & {*before}
+                and inside
+            ):
+                return True
+        # `npm run check`, when the script `check` of package.json starts it.
+        inner = _package_script(root, words) if root else None
+        if inner and shows(
+            {"argv": [inner], "exit": 0, "folder": "."}, script, options
+        ):
+            return True
+    return False
+
+
+def _package_script(root: Path, words: list[str]) -> str | None:
+    """The text that `npm run <name> -- <options>` and the like starts, from package.json."""
+    if not words or words[0] not in ("npm", "pnpm", "yarn", "bun"):
+        return None
+    rest = words[1:]
+    if rest[:1] in (["run"], ["run-script"]):
+        rest = rest[1:]
+    elif words[0] == "npm" and rest[:1] not in (["test"], ["t"]):
+        return None
+    if not rest:
+        return None
+    name = "test" if rest[0] in ("t", "tst") else rest[0]
+    try:
+        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    text = scripts.get(name) if isinstance(scripts, dict) else None
+    extra = [word for word in rest[1:] if word != "--"]
+    return " ".join([text, *extra]) if isinstance(text, str) else None
+
+
+def changes_since(
+    repo: Repo, name: str, stored: dict[str, dict[str, Any]], staged: bool = False
+) -> Callable[[dict[str, Any]], set[str]]:
+    """A function that says which files changed after a recorded run.
+
+    With `staged`, or when the contract is in a commit, a file counts only when it is
+    different there too: what others change now is no matter of this task."""
+    changes = read_changes(repo)
+    trees = Trees(repo, _plan_file(repo, name))
+    now = tested_state(repo, changes)
+    output = _own_output(stored, changes, now, trees)
+    states = [now]
+    if staged:
+        states.append({"head": changes.head, "files": changes.staged})
+    elif commit := _commit_of(repo, name):
+        states.append({"head": commit, "files": {}})
+    count = {*changes.staged, UNKNOWN_FILES} if staged else None
+
+    def since(run: dict[str, Any]) -> set[str]:
+        changed = set.intersection(*(_changed_since(trees, run, s) for s in states))
+        return (changed if count is None else changed & count) - output
+
+    return since
+
+
+def _commit_of(repo: Repo, name: str) -> str:
+    """The commit that has the contract as it is now, or ""."""
+    rel = _rel(name)
+    then = _git(repo.root, "rev-parse", "-q", "--verify", f"HEAD:{rel}").stdout.strip()
+    if not then or then != _worktree_blob(repo, rel):
+        return ""
+    return _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout.strip()
+
+
+@dataclass
+class Proof:
+    """A command that has to pass in this contract, on the files as they are now."""
+
+    command: str
+    script: str  # for `shows`, with the options that the run must have
+    options: tuple[str, ...]
+    text: str  # of the criterion to add for it
+    criterion: dict[str, Any] | None  # that is for it already
+    matters: Callable[[str], bool]  # whether a change of this file asks for a new run
+
+
+def _missing_proofs(
+    repo: Repo,
+    contract: dict[str, Any],
+    staged: bool,
+    name: str,
+    stored: dict[str, dict[str, Any]],
+    proofs: list[Proof],
+    what: str,
+    otherwise: str,
+    others: int = 0,
+) -> list[str]:
+    """The gap for those of the proofs that have no run that still counts. `otherwise`
+    says what to do when it does not pass, and `others` how many criteria another gap
+    adds before."""
+    since = changes_since(repo, name, stored, staged)
+    runs = _recorded(contract, stored).values()
+    never, old = [], set()
+    for proof in proofs:
+        if proof.criterion and proof.criterion["status"] == "blocked":
+            continue  # the final answer lists it
+        found = [r for r in runs if shows(r, proof.script, proof.options, repo.root)]
+        # The same files as for `run --again`, which repeats only what they outdate.
+        changed = [
+            {
+                p
+                for p in _relevant(run, since(run))
+                if p == UNKNOWN_FILES or proof.matters(p)
+            }
+            for run in found
+        ]
+        if not found:
+            never.append(proof)
+        elif all(changed):
+            old |= min(changed, key=len)
+    slug = _slug_of(name)
+    number = others + max(int(c["id"][1:]) for c in contract["criteria"])
+    if not never:
+        if not old:
+            return []
+        return [
+            f"the run that proves {what} was before these files changed: {_names(old)}; "
+            f"repeat it with `contract.py run {slug} --again`"
+        ]
+    add, run = "", []
+    for proof in never:
+        if proof.criterion:
+            use = proof.criterion["id"]
+        else:
+            number += 1
+            use = f"c{number}"
+            add += f' --criterion "{proof.text}"'
+        run.append(f"`contract.py run {slug} {use} -- {proof.command}`")
+    first = f"`contract.py add {slug}{add}`, then " if add else ""
+    return [f"no run proves {what} yet: {first}{' and '.join(run)}. {otherwise}"]
+
+
+def _is_gate(criterion: dict[str, Any]) -> bool:
+    """A criterion for the project's own checks; the proofs that `new` adds have their
+    own command."""
+    text = criterion["text"]
+    if text.startswith(PROOF_TEXTS):
+        return False
+    gate = GATE_CRITERION.partition("{")[0]
+    return "gate" in _for(criterion) or text.startswith((gate, CHECK_CRITERION))
+
+
+def proof_gaps(
+    repo: Repo,
+    contract: dict[str, Any],
+    staged: bool,
+    name: str,
+    stored: dict[str, dict[str, Any]],
+    new: bool,
+    others: int,
+) -> list[str]:
+    """What no run of the check command itself shows. A new project and a takeover also
+    need the proof that this command stops mistakes."""
+    if not repo.is_git or not contract["criteria"]:
+        return []
+    if not (_begun(repo, name) or stored) and _commit_of(repo, name):
+        return []  # a finished contract of another clone has no runs here
+    texts = {
+        c["id"]: f"{c['text']} {c.get('check', '')} {c['evidence']}"
+        for c in contract["criteria"]
+    }
+    everything = new or any(map(TAKEOVER_RE.search, texts.values()))
+    try:
+        scan = _load(SCAN_SCRIPT)
+        command, _ = scan["check_command"](repo.root)
+        declined = scan["is_declined"](repo.root, "scripts/check")
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        raise _broken(exc) from None
+    if not command or declined:
+        return []
+    script = scan["check_script"](command)
+
+    def code(path: str) -> bool:  # the scan of this setup runs at the push, not here
+        return _is_code(path) and path != CHAIN_FILE
+
+    gates = [c for c in contract["criteria"] if _is_gate(c)]
+    gates += [
+        c for c in contract["criteria"] if not gates and _names_command(c, [script])
+    ]
+    if everything:
+        prove = scan["PIPELINE_PROOF"]
+        # One criterion keeps one run: the proof gets its own, also when the criterion
+        # of the check command names it too.
+        has = [
+            c
+            for c in contract["criteria"]
+            if "pipeline.py prove" in texts[c["id"]] and c is not _first(gates)
+        ]
+        full = command.split()[-1]
+        proofs = [
+            Proof(command, script, (full,), CHECK_CRITERION, _first(gates), code),
+            Proof(
+                prove,
+                "pipeline.py",
+                ("prove",),
+                PROOF_CRITERION,
+                _first(has),
+                scan["outdates_proof"],
+            ),
+        ]
+        what = "that the checks of this project stop mistakes"
+        otherwise = (
+            "Does a mistake get through? Repair the check command and prove it again. Can "
+            "one not run here? Set its criterion to blocked, with the reason"
+        )
+        return _missing_proofs(
+            repo, contract, staged, name, stored, proofs, what, otherwise, others
+        )
+    gate = _first([c for c in gates if c["status"] == "passed"])
+    if not gate:
+        return []
+    quick = command.rpartition(" ")[0]
+    proofs = [Proof(quick, script, (), "", gate, code)]
+    what = f"{gate['id']}, the project's own checks,"
+    otherwise = (
+        "Does only that fail which failed before this task? Then `contract.py set "
+        f'{_slug_of(name)} {gate["id"]} n/a --evidence "<its names>"`. Can it only run '
+        "in a container? That run counts too: `contract.py run "
+        f"{_slug_of(name)} {gate['id']} -- docker run ... sh {script}`"
+    )
+    return _missing_proofs(
+        repo, contract, staged, name, stored, proofs, what, otherwise
+    )
+
+
+def _brings_packages(repo: Repo, path: str, staged: bool) -> bool:
+    """Whether a changed file can bring other packages. The version of the project
+    itself, its scripts and its description are no packages."""
+    before = _git(repo.root, "show", f"HEAD:{path}")
+    if staged:
+        shown = _git(repo.root, "show", f":{path}")
+        now = None if shown.returncode else shown.stdout
+    else:
+        now = (repo.root / path).read_text(encoding="utf-8", errors="replace")
+    if before.returncode or now is None:
+        return True  # a new file
+    try:
+        if PurePosixPath(path).name in PACKAGE_DATA:
+            return _package_data(path, before.stdout) != _package_data(path, now)
+    except (ValueError, tomllib.TOMLDecodeError):
+        return True
+    # A lock file: a package that changes also changes the lines with its source.
+    diff = ("diff", "--no-color", "--no-ext-diff", "-U0", *(["--cached"] * staged))
+    lines = _git(repo.root, *diff, "HEAD", "--", path).stdout.splitlines()
+    changed = [
+        line[1:]
+        for line in lines
+        if line[:1] in "+-" and not line.startswith(("+++ ", "--- "))
+    ]
+    own = re.compile(r'\s*"?version"?\s*[:=]\s*"?[^"\s,]*"?,?\s*')
+    return not all(own.fullmatch(line) or not line.strip() for line in changed)
+
+
+def _package_data(path: str, text: str) -> Any:
+    """A manifest without what names no package."""
+    data = json.loads(text) if path.endswith(".json") else tomllib.loads(text)
+    if not isinstance(data, dict):
+        return data
+    tool = data.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, dict) else None
+    # package.json and composer.json; pyproject.toml; Cargo.toml; Poetry
+    for table in (data, data.get("project"), data.get("package"), poetry):
+        if isinstance(table, dict):
+            for key in NOT_PACKAGES:
+                table.pop(key, None)
+    return data
+
+
+def _first(criteria: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return criteria[0] if criteria else None
+
+
+def package_gaps(
+    repo: Repo,
+    contract: dict[str, Any],
+    staged: bool,
+    name: str,
+    stored: dict[str, dict[str, Any]],
+    new: bool,
+) -> list[str]:
+    """Ask for the scan of this setup when the change brings other packages."""
+    paths = _changed_paths(read_changes(repo), staged) if repo.is_git else set()
+    if not repo.is_git or not contract["criteria"] or not (paths or new):
+        return []
+    try:
+        scan = _load(SCAN_SCRIPT)
+        script = scan["CHAIN"]
+        text = scan["_read"](repo.root / script) or ""
+        kept = scan["_covers"](scan["kept_as_it_is"](repo.root), script)
+        if (
+            "KNOWN_BAD" not in text
+            or kept
+            or scan["is_declined"](repo.root, "vulnerability scan")
+        ):
+            return []
+        if new:  # the first scan can be of all files, committed or not
+            paths |= {p.as_posix() for p in scan["list_files"](repo.root, True)[0]}
+        packages = {
+            path
+            for path in paths
+            if scan["has_packages"](repo.root, path)
+            and (new or _brings_packages(repo, path, staged))
+        }
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        raise _broken(exc) from None
+    if not packages:
+        return []
+    if "--worktree" not in text:
+        return [
+            f"{_names(packages)} changed, but {script} is from an older version of this "
+            f"setup: `{scan['SECURITY_SETUP']} --update` replaces it. Do what it prints, "
+            "without a question: it belongs to the task"
+        ]
+    has = [
+        c
+        for c in contract["criteria"]
+        if PACKAGES_RE.search(f"{c['text']} {c.get('check', '')}")
+    ]
+    command = f"python3 {script} --worktree"
+    proof = Proof(
+        command,
+        "supply_chain.py",
+        ("--worktree",),
+        PACKAGES_CRITERION,
+        _first(has),
+        packages.__contains__,
+    )
+    what = f"that the packages of {_names(packages)} have no known vulnerability"
+    otherwise = "Can it not run here? Set its criterion to blocked, with the reason"
+    return _missing_proofs(
+        repo, contract, staged, name, stored, [proof], what, otherwise
+    )
+
+
 def _changed_warnings(
     name: str, ran: dict[str, dict[str, Any]], changed: dict[str, set[str]]
 ) -> list[str]:
     slug = _slug_of(name)
+    changed = {i: _relevant(ran[i], paths) for i, paths in changed.items()}
     repeat = {i: paths for i, paths in changed.items() if _affects(ran[i], paths)}
     documentation = {i: paths for i, paths in changed.items() if i not in repeat}
     return [
@@ -2359,27 +2965,42 @@ def _seen_unstaged(
 
 
 def change_gaps(
-    repo: Repo, contract: dict[str, Any], staged: bool, name: str
-) -> tuple[list[str], list[str]]:
-    """What the change itself still asks for, and what could not be told."""
-    gaps, warnings = [], []
-    find_gaps = {
-        f"{ENVIRONMENT_FILE} still holds": lambda: environment_gaps(
-            repo, contract, staged
-        ),
-        "somebody looked at the interface": lambda: ui_gaps(
-            repo, contract, staged, name
-        ),
-        "the change leaves something behind": lambda: drift_gaps(
-            repo, contract, staged, name
-        ),
-    }
-    for question, find in find_gaps.items():
+    repo: Repo,
+    contract: dict[str, Any],
+    staged: bool,
+    name: str,
+    stored: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str], list[str]]:
+    """What the change itself still asks for, which of that a commit does not settle,
+    and what could not be told."""
+    gaps: dict[str, list[str] | None] = {}
+    warnings = []
+    given = (repo, contract, staged, name)
+
+    def ask(question: str, find: Callable[[], list[str] | None]) -> None:
         try:
-            gaps += find()
+            gaps[question] = find()
         except ContractError as exc:
+            gaps[question] = None
             warnings.append(f"warning: cannot tell whether {question}: {exc}")
-    return gaps, warnings
+
+    start = "this task starts a project"
+    ask(
+        f"{ENVIRONMENT_FILE} still holds",
+        lambda: environment_gaps(repo, contract, staged),
+    )
+    ask(start, lambda: start_gaps(*given))
+    new = gaps[start] is not None
+    ask("the change leaves something behind", lambda: drift_gaps(*given))
+    packages, proven = "the scan saw the packages", "the project's checks ran"
+    if not gaps[start]:  # with these gaps nobody can prove the checks yet
+        ask(packages, lambda: package_gaps(*given, stored, new))
+        adds = "\n".join(gaps[packages] or []).count(" --criterion ")
+        ask(proven, lambda: proof_gaps(*given, stored, new, adds))
+    # After the gaps whose commands name the numbers of criteria that they add.
+    ask("somebody looked at the interface", lambda: ui_gaps(*given))
+    of_task = [g for key in (start, packages, proven) for g in gaps.get(key) or []]
+    return [gap for found in gaps.values() for gap in found or []], of_task, warnings
 
 
 def _validate_stored_text(contract: dict[str, Any]) -> None:
@@ -2417,8 +3038,9 @@ def cmd_report(repo: Repo, ref: str, staged: bool, short: bool = False) -> Resul
     proofs, earlier, found = check_proofs(repo, name, contract, staged, stored)
     warnings += found
     gaps = plan_gaps(contract)
-    of_change, found = change_gaps(repo, contract, staged, name)
-    gaps += of_change
+    of_change, of_task, found = change_gaps(repo, contract, staged, name, stored)
+    of_task = gaps + of_task
+    gaps = gaps + of_change
     warnings += found
     done = is_done(contract, gaps)
     shown = (contract, _rel(name), staged, proofs, gaps)
@@ -2426,6 +3048,7 @@ def cmd_report(repo: Repo, ref: str, staged: bool, short: bool = False) -> Resul
     data = {"ok": done, "path": _rel(name), "staged": staged, "warnings": warnings}
     data.update(_summary(contract, gaps))
     data["criteria"] = contract["criteria"]
+    data["of_task"] = of_task  # gaps that stay after a commit
     data["proofs"] = proofs
     data["markdown"] = text
     if short:

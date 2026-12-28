@@ -19,6 +19,11 @@ It installs rules, skills, scripts, roles for subagents and settings below
 - **Projects that travel:** a project's `ENVIRONMENT.md` names the tools, MCP servers
   and lessons that belong to it. In a new clone, the agent compares that with the
   computer and asks once what it may set up.
+- **New projects:** each one gets its checks before its features: format, linter, types,
+  tests, a browser test for web pages, secrets and vulnerable packages, in one command
+  and before each push. A script plants typical mistakes in a copy of the project and
+  the work goes on only when the checks stop them. Package versions younger than three
+  days have to wait.
 - **Existing projects:** `/takeover`, or asking for it in your own words, converts a
   project in full: agent rules, `ENVIRONMENT.md`, `TASKS.md`, checks, hook and CI get
   the form of this setup, after you saw what happens to each file.
@@ -86,7 +91,8 @@ At the end, setup tells you if you have to log out and in again, for example to
 use Docker, or to add `~/.local/bin` to PATH. It does not edit shell startup
 files. The first session after setup may download Python packages.
 
-To update, unpack the new version and run its `./setup.sh`.
+To update, unpack the new version and run its `./setup.sh`. A project keeps its copy of
+the security check until a task there changes packages; then the agent replaces it.
 
 ## Your first task
 
@@ -224,6 +230,6 @@ noncommercial purposes. Commercial use needs a separate license; ask in the
 [THIRD-PARTY.md](THIRD-PARTY.md) names the software that setup downloads, which has
 its own licenses.
 
-One file is free for everyone, also at work: `supply_chain.py`, the security check that
-is copied into your repositories, is under the MIT License, together with the workflow
-and the hook that it writes.
+What the setup puts into your repositories is free for everyone, also at work:
+`supply_chain.py`, the security check, with the workflow and the hook that it writes, and
+the files that `pipeline.py setup` writes are under the MIT License.
