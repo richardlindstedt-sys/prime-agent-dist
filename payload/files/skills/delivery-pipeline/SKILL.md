@@ -39,9 +39,9 @@ pipeline with it. In other projects improve what is there and do not add a secon
    (`script-library` skill). For real gaps,
    research current official guidance, maintenance, compatibility, security,
    licensing and artifact integrity before selecting or installing tools.
-   Project dependencies belong in their project environment; languages, compilers
-   and other large tools are installed once for the user; approved tools
-   intended for reuse may live in the selected Prime Agent `qa-tools/` tree.
+   Project dependencies belong in their project environment. Every other tool is on
+   the computer once: the system's, or else one in the home folder that all projects
+   share ([ENGINEERING.md](../../ENGINEERING.md) has the order).
    Do not alter shared environments, persistent PATH or unrelated software
    without authorization; name the PATH change that a tool needs.
 3. Treat a specific setup request and specific approvals already given as

@@ -337,6 +337,108 @@ class ToolTests(Base):
         self.fake(self.bin / "node", "v22.10.0")
         self.assertEqual(self.tools()["older"], [])
 
+    def test_a_git_older_than_the_project_asks_for_is_named(self):
+        # A link to the real Git, which the scan itself needs.
+        real = Path(self.bin / "git").resolve()
+        (self.bin / "git").unlink()
+        write(
+            self.bin / "git",
+            '#!/bin/sh\n[ "$*" = --version ] && { echo "git version 2.53.0"; exit; }\n'
+            f"exec '{real}' \"$@\"\n",
+        ).chmod(0o755)
+        for wanted, older in (("2.54", ["git"]), (">= 2.31", []), ("any", [])):
+            with self.subTest(wanted=wanted):
+                row = f"| git | {wanted} | system package |\n"
+                write(self.repo / "ENVIRONMENT.md", self.TABLE + row)
+                result = repo_scan.scan(self.repo)
+                found = [row["tool"] for row in result["tools"]["older"]]
+                self.assertEqual(found, older)
+                line = (
+                    "tool git 2.53.0 is too old: ENVIRONMENT.md asks for 2.54; "
+                    "install: system package"
+                )
+                self.assertEqual(line in repo_scan.needs(result)[0], bool(older))
+
+    def use_home(self, *folders: str) -> Path:
+        """A home folder; only these folders of it are in PATH."""
+        home = self.bin / "home"
+        path = os.pathsep.join([*(f"{home}/{f}" for f in folders), str(self.bin)])
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(home), PATH=path))
+        self.enterContext(
+            mock.patch.object(repo_scan, "SYSTEM_BINS", ("/nowhere", str(self.bin)))
+        )
+        return home
+
+    def twice(self) -> list[tuple[str, str]]:
+        return [(row["tool"], row["home"]) for row in self.tools()["twice"]]
+
+    def test_a_tool_of_the_system_that_the_home_folder_has_again_is_named(self):
+        # A folder can stand in PATH with a slash at its end.
+        home = self.use_home(".local/bin/", "bin")
+        table = self.TABLE + "| node | 22 | |\n| jq | 1.7 | |\n| go | n/a | |\n"
+        write(self.repo / "ENVIRONMENT.md", table)
+        write(self.repo / "go.mod", "module x\n\ngo 1.24\n")
+        self.fake(self.bin / "node", "v22.3.0")
+        for name in ("jq", "go", "other"):
+            self.fake(self.bin / name)
+        for name in ("node", "go", "other"):
+            self.fake(home / ".local/bin" / name)
+        ran = self.fake(home / "bin/jq")
+        found = [("node", "~/.local/bin/node"), ("jq", "~/bin/jq")]
+        self.assertEqual(self.twice(), found)
+        self.assertFalse(ran.exists())
+        (line,) = [
+            line
+            for line in repo_scan.needs(repo_scan.scan(self.repo))[0]
+            if "tool jq is installed twice" in line
+        ]
+        self.assertIn(f"~/bin/jq and {self.bin / 'jq'}: compare their versions", line)
+
+        # The user keeps the copy, or the system has only a version that is too old.
+        self.fake(self.bin / "node", "v20.0.0")
+        kept = "\nKept as it is: `jq` (no newer package for this system)\n"
+        write(self.repo / "ENVIRONMENT.md", table + kept)
+        self.assertEqual(self.twice(), [])
+
+    def test_one_copy_of_a_tool_is_not_called_two(self):
+        home = self.use_home(".local/bin")
+        write(self.repo / "ENVIRONMENT.md", self.TABLE + "| jq | any | |\n")
+        self.fake(home / "bin/jq")
+        self.assertEqual(self.twice(), [])  # only in the home folder
+        self.fake(self.bin / "jq")
+        self.assertEqual(self.twice(), [])  # nobody gets the one outside PATH
+        (home / ".local/bin").mkdir(parents=True)
+        (home / ".local/bin/jq").symlink_to(self.bin / "jq")
+        self.assertEqual(self.twice(), [])  # a link to the one of the system
+        self.fake(home / "local/jq")
+        folders = (str(home / "local"), str(self.bin))
+        path = os.pathsep.join([str(home / ".local/bin"), *folders])
+        with mock.patch.dict(os.environ, PATH=path):
+            with mock.patch.object(repo_scan, "SYSTEM_BINS", folders):
+                self.assertEqual(self.twice(), [])  # also when the system has two
+
+    def test_two_copies_are_found_without_a_table_and_by_the_version_of_a_manifest(
+        self,
+    ):
+        home = self.use_home(".local/bin")
+        write(self.repo / "package.json", '{"engines": {"node": ">=22"}}')
+        self.fake(self.bin / "node", "v22.3.0")
+        self.fake(home / ".local/bin/node")
+        self.assertEqual(self.twice(), [("node", "~/.local/bin/node")])
+        write(self.repo / "ENVIRONMENT.md", self.TABLE + "| node | any | |\n")
+        write(self.repo / "package.json", '{"engines": {"node": ">=24"}}')
+        self.assertEqual(self.twice(), [])  # the one of the system is too old
+
+    def test_the_folders_of_the_system_are_known(self):
+        home = self.bin / "home"
+        real = shutil.which("git", path="/usr/bin")
+        write(home / ".local/bin/git", f"#!/bin/sh\nexec '{real}' \"$@\"\n", 0o755)
+        write(self.repo / "ENVIRONMENT.md", self.TABLE + "| git | any | |\n")
+        path = f"{home}/.local/bin{os.pathsep}/usr/bin"
+        with mock.patch.dict(os.environ, HOME=str(home), PATH=path):
+            (row,) = self.tools()["twice"]
+        self.assertEqual((row["tool"], row["system"]), ("git", "/usr/bin/git"))
+
     def test_a_version_that_is_enough_is_not_called_too_old(self):
         self.fake(self.bin / "node", "v22.1.0")
         self.fake(self.bin / "java", 'openjdk version "1.8.0_402"')

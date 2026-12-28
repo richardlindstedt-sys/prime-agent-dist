@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "4b40567ca5a0d8ffa195dfdd42684b9161b28db99a47dd6f9342ae8746a52823",
+      "sha256": "131227a146f2c447b9be39fb5d737bcaaa33b63fd296689d7e5aeaed8286a53e",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -105,7 +105,7 @@
       "derived": true,
       "path": "files/ENGINEERING.md",
       "role": "source",
-      "sha256": "88cc18018d097f7ad6376b5ec6190d732add7de108c62e40de4138749eb3ae7c",
+      "sha256": "ac177cd46785de8d493a8bf2769c6dabaa46c839d21b414a7c9229182bcb5bb5",
       "source": "project-authored consolidation of packaged AGENTS.md, engineering memory and prompt snapshots"
     },
     {
@@ -183,13 +183,13 @@
     {
       "path": "files/skills/agentic-code-qa/repo_scan.py",
       "role": "source",
-      "sha256": "a89e78da03f67ff42fe1d00c2596f74ae8e548b85526bf2142f16efe6c86b10d",
+      "sha256": "9c48a1520177503603752d76b87477efe35f51209d8ac978b5f0c917dc03e422",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_repo_scan.py",
       "role": "source",
-      "sha256": "7b6ad10c3b936a09cb661d23627e592d47aaa98c0ef0e4efe9481a5623e427d3",
+      "sha256": "b843fff7d6c615364c1523962caacefe87f4ac56cbdd2f8c337522a834a2be73",
       "source": "project-authored"
     },
     {
@@ -218,7 +218,7 @@
       "derived": true,
       "path": "files/skills/agentic-code-qa/references/testing-playbook.md",
       "role": "source",
-      "sha256": "f472a34112238f46356ae9bd2b6fc0423488b9517b716b61451a8823462a356b",
+      "sha256": "e1208d7579cdf9623df57ecabfd87f5d381661d9870efbbde421e53e26faba62",
       "source": "project-authored adaptation of the packaged modern-repo-testing-playbook memory and testing prompts"
     },
     {
@@ -233,13 +233,13 @@
     {
       "path": "files/skills/version-control-workflows/commit_guard.py",
       "role": "source",
-      "sha256": "e15f6d9721ece45dbcd6bb6ae2b1f11587b9a4c1a6707a10353baf1759b34450",
+      "sha256": "aff86bcb2277ff314c87c02c88138aafe827621533b31bbbd34d2311bdc4c27e",
       "source": "project-authored"
     },
     {
       "path": "files/skills/version-control-workflows/test_commit_guard.py",
       "role": "source",
-      "sha256": "7baf6b20585df7f67ae2c6fa2ab6817ae16f35393765bb899c463f5177d1275d",
+      "sha256": "ee0247667c70ad58f465f761812de47355d14e88e63956cb5e1846f27f47ed7a",
       "source": "project-authored"
     },
     {
@@ -247,7 +247,7 @@
       "derived": true,
       "path": "files/skills/delivery-pipeline/SKILL.md",
       "role": "source",
-      "sha256": "f7496a5bf71dddd9d6dccb427f83482e6c373bcc53c3975a041ee2d58e5fa2d6",
+      "sha256": "e67615c3a4ddcf28cad61f26179c4051aa5e815081bb5362373f65add8449002",
       "source": "project-authored delivery workflow",
       "source_sha256": "9b4cce5a6798cf076970880b04cf12a80fec8bf7880a79d716fda2086d0249f4"
     },
@@ -305,7 +305,7 @@
     {
       "path": "files/skills/script-library/SKILL.md",
       "role": "source",
-      "sha256": "f0ff910d7564f2934d6d1ad844b3f07cbf6420106115a9e5a4d632527a99a44d",
+      "sha256": "c491d07c707ac90f89306af581b07bef0fc0c7e7472c22bf1ba2c4b1899fc3e4",
       "source": "project-authored"
     },
     {

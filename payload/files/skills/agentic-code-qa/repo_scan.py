@@ -235,6 +235,7 @@ WRAPPERS = {"mvn": "mvnw", "gradle": "gradlew"}
 # Only these run, to ask their version. The name comes from the repository, so any
 # other tool is only looked up.
 VERSION_OF = {
+    "git": ("git", "--version"),
     "node": ("node", "--version"),
     "python3": ("python3", "--version"),
     "go": ("go", "version"),
@@ -244,6 +245,10 @@ VERSION_OF = {
     "bun": ("bun", "--version"),
     "deno": ("deno", "--version"),
 }
+# Where a tool of the system is, and where somebody puts one by hand. Most version
+# managers have folders of their own.
+SYSTEM_BINS = ("/usr/local/bin", "/usr/bin", "/bin", "/snap/bin", "/opt/homebrew/bin")
+HOME_BINS = (".local/bin", "bin")
 PIN_FILES = {".nvmrc": "node", ".node-version": "node", ".ruby-version": "ruby"}
 PIN_FILES |= {".java-version": "java", ".go-version": "go"}
 PROJECT_BINS = ("node_modules/.bin", ".venv/bin", "venv/bin", "vendor/bin", "bin")
@@ -1092,16 +1097,58 @@ def _version(root: Path, name: str, path: str) -> tuple[int, ...]:
     return _numbers(done.stdout or done.stderr) if done.returncode == 0 else ()
 
 
+def _lowest(wanted: str) -> tuple[int, ...]:
+    return _numbers(re.sub(r"<=?\s*v?[\d.]+", "", wanted))  # "<23" sets none
+
+
+def _home_and_system(name: str) -> tuple[Path, Path] | None:
+    """The copy of a tool in the home folder and the one of the system, if both exist."""
+    on_path = {os.path.normpath(folder) for folder in os.get_exec_path()}
+
+    def copies(folders: Iterable[Path]) -> list[Path]:
+        paths = [folder / name for folder in folders if str(folder) in on_path]
+        return [path for path in paths if shutil.which(path)]
+
+    system = copies(map(Path, SYSTEM_BINS))
+    for home in copies(Path.home() / folder for folder in HOME_BINS):
+        # A link to the tool of the system is no second copy.
+        if system and not any(home.samefile(path) for path in system):
+            return home, system[0]
+    return None
+
+
+def _twice(root: Path, wanted: dict[str, str]) -> list[dict[str, str]]:
+    """Tools of the project that the system has and the home folder has again. That is
+    fine when the one of the system is too old, or when ENVIRONMENT.md keeps it."""
+    kept = kept_as_it_is(root)
+    twice = []
+    for name, version in wanted.items():
+        if name.casefold() in kept or version.lower() == "n/a":
+            continue
+        copies = _home_and_system(name)
+        if copies is None:
+            continue
+        home, system = copies
+        have = _version(root, name, str(system))
+        if not have or have >= _lowest(version):
+            shown = f"~/{home.relative_to(Path.home())}"
+            twice.append({"tool": name, "home": shown, "system": str(system)})
+    return twice
+
+
 def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
     """What the project needs and this computer lacks."""
     listed = listed_tools(root)
     rows = {row["tool"]: row for row in listed or []}
+    wanted_of = {name: row["version"] for name, row in rows.items()}
     missing, older, unlisted = [], [], []
     for name, row in rows.items():
         # Version n/a: the row says why nobody has to install this tool.
         if row["version"].lower() != "n/a" and _find_tool(root, name) is None:
             missing.append({**row, "needed_by": ENVIRONMENT_FILE})
     for group, source in _derived_tools(root, found):
+        for name in group:
+            wanted_of.setdefault(name, "")
         if not rows.keys() & set(group):
             unlisted.append(group[0])
             if not any(_find_tool(root, name) for name in group):
@@ -1116,7 +1163,9 @@ def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
             rows.get(name, {}).get("version", ""),
             ENVIRONMENT_FILE,
         )
-        lowest = _numbers(re.sub(r"<=?\s*v?[\d.]+", "", wanted))  # "<23" sets none
+        if wanted_of.get(name, "n/a").lower() != "n/a":
+            wanted_of[name] = wanted
+        lowest = _lowest(wanted)
         path = _find_tool(root, name) if lowest else None
         have = _version(root, name, path) if path else ()
         if name == "java":  # version 8 calls itself 1.8
@@ -1127,12 +1176,19 @@ def tools(root: Path, found: list[dict[str, Any]]) -> dict[str, Any]:
         if have and have < lowest:
             text = ".".join(map(str, have))
             older.append(
-                {"tool": name, "found": text, "wanted": wanted, "needed_by": source}
+                {
+                    "tool": name,
+                    "found": text,
+                    "wanted": wanted,
+                    "install": rows.get(name, {}).get("install", ""),
+                    "needed_by": source,
+                }
             )
     return {
         "listed": listed is not None,
         "missing": missing,
         "older": older,
+        "twice": _twice(root, wanted_of),
         "unlisted": unlisted,
     }
 
@@ -1712,8 +1768,15 @@ def needs(result: dict[str, Any]) -> tuple[list[str], list[str]]:
         agent.append(f"tool {item['tool']}{version} (for {item['needed_by']}){install}")
     agent += [
         f"tool {item['tool']} {item['found']} is too old: {item['needed_by']} asks for "
-        f"{item['wanted']}"
+        f"{item['wanted']}" + (f"; install: {item['install']}" * bool(item["install"]))
         for item in found["older"]
+    ]
+    agent += [
+        f"tool {item['tool']} is installed twice, {item['home']} and {item['system']}: "
+        "compare their versions and remove the first. Does this or another project need "
+        f"it? Then keep it and add to {ENVIRONMENT_FILE}: Kept as it is: "
+        f"`{item['tool']}` (<reason>)"
+        for item in found["twice"]
     ]
     for item in result["mcp_servers"]:
         name = f"MCP server {item['server']}"
@@ -1745,7 +1808,7 @@ def render_needs(result: dict[str, Any]) -> list[str]:
     if new := [need for need in agent if need not in before]:
         lines.append(
             "This computer lacks for this project (ask once for permission, with the "
-            "commands; tools once for the user and never into the repository):"
+            "commands; each tool once, in the system, never in the repository):"
         )
         lines += [f"  {need}" for need in new]
     if new := [need for need in user if need not in before]:

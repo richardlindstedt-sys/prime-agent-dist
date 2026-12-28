@@ -813,9 +813,19 @@ class ReviewTests(Base):
 
     def test_waits_for_another_git_command_but_not_forever(self):
         lock = write(self.repo / ".git" / "index.lock", "")
-        with mock.patch.object(commit_guard, "INDEX_LOCK_SECONDS", 0.1):
-            self.assertIn("index.lock", self.blocked("record", "reviewed"))
-        running = self.start("record", "reviewed")
+        # Git before 2.98 refuses to read a locked index; every version does so here.
+        stub = write(
+            self.tmp / "bin" / "git",
+            f'#!/bin/sh\ncase " $* " in *" write-tree "*) if [ -e \'{lock}\' ]; then\n'
+            "echo \"fatal: Unable to create 'index.lock': File exists.\" >&2; exit 128\n"
+            f"fi;; esac\nexec '{shutil.which('git')}' \"$@\"\n",
+        )
+        stub.chmod(0o755)
+        path = f"{stub.parent}{os.pathsep}{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, PATH=path):
+            with mock.patch.object(commit_guard, "INDEX_LOCK_SECONDS", 0.1):
+                self.assertIn("index.lock", self.blocked("record", "reviewed"))
+            running = self.start("record", "reviewed")
         time.sleep(0.5)
         self.assertIsNone(running.poll())
         lock.unlink()

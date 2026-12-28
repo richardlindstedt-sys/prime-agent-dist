@@ -213,7 +213,8 @@ def _refuse_unmerged(root: Path) -> None:
 
 
 def index_tree(root: Path, temp: Staged | None = None) -> str:
-    """The tree of the index. Waits while another Git command has it locked."""
+    """The tree of the index. Git before 2.98 refuses while another command has it
+    locked, so wait for that; later versions read the index as it was before."""
     deadline = time.monotonic() + INDEX_LOCK_SECONDS
     while True:
         try:
