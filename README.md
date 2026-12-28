@@ -47,8 +47,9 @@ Setup shows one line per step and prints the output of a step that fails.
 - whether to install a browser for testing web pages, if there is none.
 
 1. **System packages.** Installs GitHub CLI, `pdftotext` (for documentation in PDF
-   files), `tmux` (for testing terminal programs) and Docker if they are missing, with `apt-get` or `pacman`, then adds you
-   to the `docker` group and starts Docker.
+   files), `tmux` (for testing terminal programs) and Docker if they are missing, with
+   `apt-get` or `pacman`, also uv where the system has a package of it, as Arch and
+   Ubuntu 26.10 have. Then it adds you to the `docker` group and starts Docker.
    If Docker was already installed, it does the latter two only when you agree.
    A browser is installed only when you agree: `chromium` on Arch, and on Ubuntu and
    Debian Google Chrome from Google's package (about 460 MB), which adds Google's
@@ -58,7 +59,9 @@ Setup shows one line per step and prints the output of a step that fails.
    package manager, setup prints a warning and continues.
 2. **Prime Agent 0.10.10 and uv 0.14.0.** Downloads the pinned official archives
    if they are missing. It keeps a supported existing installation and never
-   replaces an unknown one.
+   replaces an unknown one. So a uv that an older version of this setup put into
+   `~/.local/bin` stays. To use the package of the system instead:
+   `sudo pacman -S uv && rm ~/.local/bin/uv`, or with `sudo apt install uv`.
 3. **Running sessions.** After you confirm, stops every Prime Agent session of
    your user with `prime-agent shutdown --force`. Active work is interrupted and
    not resumed; transcripts stay.

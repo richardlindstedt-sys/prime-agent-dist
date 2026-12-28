@@ -83,14 +83,15 @@ interrupted() {
     exit "$1"
 }
 
+# Installs the packages that are its arguments.
 install_packages() {
     case $manager in
         apt)
             # One broken extra repository must not stop the installation.
             "$sudo" -n "$package_manager" update || :
-            "$sudo" -n env DEBIAN_FRONTEND=noninteractive "$package_manager" install -y "${packages[@]}"
+            "$sudo" -n env DEBIAN_FRONTEND=noninteractive "$package_manager" install -y "$@"
             ;;
-        pacman) "$sudo" -n "$package_manager" -S --needed --noconfirm "${packages[@]}" ;;
+        pacman) "$sudo" -n "$package_manager" -S --needed --noconfirm "$@" ;;
     esac
 }
 
@@ -287,6 +288,14 @@ for tool in "${missing[@]}"; do
         *) warn "$tool is not installed; install it yourself" ;;
     esac
 done
+# Ubuntu has a package of uv since 26.10. The bootstrap below downloads uv when it is still missing.
+uv=
+if ! type -P -- uv >/dev/null; then
+    case $manager in
+        apt) [[ -z $(apt-cache madison uv 2>/dev/null) ]] || uv=uv ;;
+        pacman) uv=uv ;;
+    esac
+fi
 if ! has_browser; then
     browser_hint='To let prime-agent test web pages in a browser later, '
     case $manager in
@@ -318,11 +327,11 @@ if [[ -n $browser && $manager == apt ]] && type -P -- sudo >/dev/null &&
     browser=
     hints+=("$browser_hint")
 fi
-if [[ -n $docker || -n $browser || ${#packages[@]} != 0 ]]; then
+if [[ -n $docker || -n $browser || -n $uv || ${#packages[@]} != 0 ]]; then
     if ! sudo=$(external_command sudo); then
         problem='sudo is not available'
     else
-        needed=("${packages[@]}" ${browser:+"$browser"})
+        needed=(${uv:+"$uv"} "${packages[@]}" ${browser:+"$browser"})
         (( ${#needed[@]} == 0 )) || printf 'Installing %s needs sudo.\n' "${needed[*]}" >&2
         [[ $docker != install ]] ||
             printf 'Setup adds %s to the docker group so prime-agent can use Docker. %s\n' "$user" "$docker_risk" >&2
@@ -330,11 +339,22 @@ if [[ -n $docker || -n $browser || ${#packages[@]} != 0 ]]; then
     fi
     if [[ -n $problem ]]; then
         (( ${#packages[@]} == 0 )) || warn "$problem; install ${packages[*]} yourself"
+        [[ -z $uv ]] || warn "$problem; uv goes into ~/.local/bin instead"
         [[ $docker != access ]] || { warn "$problem; Docker access is unchanged"; hints+=("$docker_hint"); }
         [[ -z $browser ]] || { warn "$problem; no browser was installed"; hints+=("$browser_hint"); }
     else
+        # On its own, because the others have no second source, and first: a long download
+        # of them can outlast the password.
+        if [[ -n $uv ]]; then
+            if spin 'Installing uv' install_packages "$uv"; then
+                ok 'Installed uv'
+            else
+                warn 'Installing uv failed; uv goes into ~/.local/bin instead'
+                step_output
+            fi
+        fi
         if (( ${#packages[@]} )); then
-            if spin "Installing ${packages[*]}" install_packages; then
+            if spin "Installing ${packages[*]}" install_packages "${packages[@]}"; then
                 ok "Installed ${packages[*]}"
             else
                 warn "Installing ${packages[*]} failed; install them yourself, then run setup again"
