@@ -493,9 +493,11 @@ ok "Installed${summary:+: $summary}"
 [[ -z $own_rules ]] || ok "Moved your own AGENTS.md to $own_rules; Prime Agent reads it there too"
 [[ -z $removed ]] || ok "Removed $removed unchanged leftovers of older versions"
 [[ -z $kept ]] || warn "Kept from an older version because it was changed: $kept"
-# Prime Agent works without Serena, so a failure here does not stop setup.
-if spin 'Installing Serena (code navigation)' "$python" -I -B "$root/installer.py" serena --home "$HOME"; then
+# Prime Agent works without Serena, so a failure here does not stop setup. Each
+# language server that failed is a warning of its own; its language is left out.
+if spin 'Installing Serena (code navigation, up to about 450 MB once)' "$python" -I -B "$root/installer.py" serena --home "$HOME"; then
     ok 'Serena ready (code navigation)'
+    while IFS= read -r line; do warn "$line"; done <"$work/err"
 else
     warn 'Serena (code navigation) was not installed; Prime Agent works without it. Run setup again to retry'
     step_output

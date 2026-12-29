@@ -2542,6 +2542,55 @@ class PushTests(StepBase):
         self.assertNotIn(self.PASSED, "\n".join(said))
         self.assertIn("`./scripts/check --full && ", said[-1])
 
+    def test_documentation_is_pushed_after_the_secret_scan_alone(self) -> None:
+        self.add_check()
+        self.hook("#!/bin/sh\n./scripts/check --full\n", ".githooks/pre-push")
+        self.sh("git add -A && git commit -qm check && git push -q up main")
+        self.write("TASKS.md", "# Tasks\n")
+        self.follow("--no-contract", "--until", "commit", files="TASKS.md")
+        self.assertEqual(self.ran(), "")
+        ask = "Does the project require other checks"
+        step = self.step("--no-contract", "--until", "push")
+        said = "\n".join(step["do"])
+        self.assertIn("This push brings documentation alone: run no check", said)
+        self.assertNotIn(ask, said)
+        self.assertNotIn("scripts/check", said)
+        self.assertRegex(
+            step["do"][-1],
+            r"^`\{ python3 \S+/supply_chain\.py --commit HEAD --outgoing up "
+            r"\|\| \[ \$\? -eq 2 \]; \} && git push up main`$",
+        )
+        # A hook that is on still runs by itself.
+        self.sh("git config core.hooksPath .githooks")
+        step = self.step("--no-contract", "--until", "push")
+        said = "\n".join(step["do"])
+        self.assertIn(", and .githooks/pre-push runs at the push by itself", said)
+        self.assertNotIn(ask, said)
+        self.push(step)
+        self.assertEqual((self.ran(), self.pushed()), ("--full", True))
+        # A commit with code still gets the complete check first.
+        self.sh("git config --unset core.hooksPath")
+        step = self.committed("run task c1,c2 -- ./scripts/check")
+        self.assertIn("No hook checks a push in this clone", "\n".join(step["do"]))
+        self.assertTrue(step["do"][-1].startswith("`./scripts/check --full && { py"))
+
+    def test_a_merge_that_changes_code_is_no_documentation_push(self) -> None:
+        self.add_check()
+        self.sh("git add -A && git commit -qm check && git push -q up main")
+        self.sh("git checkout -qb other")
+        self.write("other.py", "X = 1\n")
+        self.sh("git add other.py && git commit -qm other && git push -q up other")
+        self.sh("git checkout -q main")
+        self.write("TASKS.md", "# Tasks\n")
+        self.sh("git add TASKS.md && git commit -qm tasks")
+        self.assertFalse(next_step._pushes_code(self.repo))
+        self.sh("git merge -q --no-edit other")  # no conflict, other is on the remote
+        self.assertTrue(next_step._pushes_code(self.repo))
+        self.sh("git reset -q --hard HEAD~1 && git merge -q --no-commit other")
+        self.write("other.py", "X = 2\n")  # a change of the merge itself
+        self.sh("git add other.py && git commit -qm merge")
+        self.assertTrue(next_step._pushes_code(self.repo))
+
     def test_a_check_that_cannot_run_is_repaired_before_the_push(self) -> None:
         self.add_check()
         self.sh("git add -A && git commit -qm check")

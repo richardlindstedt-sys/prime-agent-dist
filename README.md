@@ -80,9 +80,16 @@ Setup shows one line per step and prints the output of a step that fails.
    (about 90 MB, each checked against a hash in this archive) into
    `~/.local/share/prime-agent-serena`, and Python 3.13 with uv if you have neither
    3.12 nor 3.13. Serena is separate software under GPL-3.0-or-later. A failure is
-   only a warning, because everything else works without it. Language servers that
-   Serena downloads later go into the same folder. A Serena that you installed
-   yourself and `~/.serena` stay untouched.
+   only a warning, because everything else works without it. With `node` and `npm`,
+   setup also installs the language servers for shell scripts and TypeScript (about
+   35 MB) with `npm ci`, which checks each package against a SHA-512 in this archive;
+   with `pwsh`, PSScriptAnalyzer 1.25.0 for PowerShell (a 15 MB download checked
+   against its size and SHA-256, about 290 MB unpacked, also if you never open
+   PowerShell files). A language server that fails is a warning of its own, and its
+   language stays off until setup runs again; so does a language whose program you
+   install later. Other language servers Serena downloads itself at their first use,
+   into the same folder. A Serena that you installed yourself and `~/.serena` stay
+   untouched.
 6. **Web search**: duckduckgo-mcp-server 0.8.0 and Scrapling 0.5.4 with their
    packages from PyPI (60 packages, about 110 MB download, 320 MB installed, each
    checked against a hash in this archive), and Chrome for Testing 161.0.8219.4 from

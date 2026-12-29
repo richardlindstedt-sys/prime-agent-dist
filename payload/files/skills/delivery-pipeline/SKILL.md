@@ -213,10 +213,12 @@ work, so do not write these files by hand:
    Obtain authorization before network access or transmitting private
    dependency metadata, source, artifacts or findings to external services.
    Use disposable fixtures and explicit authorization for dynamic testing.
-4. The CI is local: the full gate runs on this computer before a push and before a
-   release, unless the user says something else. Hosted CI is an addition. Never leave
-   a check to it because the check is slow, or cannot run here: solve that, for
-   example in a container, or report the check as blocked. A versioned per-repository
+4. The CI is local: the full gate runs on this computer before a push of code and
+   before a release, unless the user says something else; a push of documentation
+   alone needs only the secret scan of the outgoing commits. Hosted CI is an
+   addition. Never leave a check to it because the check is slow, or cannot run here:
+   solve that, for example in a container, or report the check as blocked. A
+   versioned per-repository
    pre-push hook may run the full local gate when authorized, with the check of the
    packages only when they change (step 2); preserve any
    existing hook configuration and never change global Git configuration.

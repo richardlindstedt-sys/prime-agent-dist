@@ -1922,7 +1922,13 @@ def _shows(run: dict[str, Any], command: str, root: Path) -> bool:
 
 def _pushes_code(root: Path) -> bool:
     """Whether the commits that a push brings have code."""
-    names = _git(root, "log", "--format=", "--name-only", "HEAD", "--not", "--remotes")
+    # A merge lists what it brings into the first parent, also a branch that a remote
+    # has elsewhere and the changes of a conflict resolution.
+    names = _git(
+        root,
+        *("log", "--format=", "--name-only", "--diff-merges=first-parent"),
+        *("HEAD", "--not", "--remotes"),
+    )
     return any(map(GUARD["is_code"], names.splitlines()))
 
 
@@ -1982,13 +1988,19 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
     `scan` looks for secrets. It is left out when the hook or the check that runs now has
     one: one that only hosted CI runs, or a hook that is off, is too late. Workflows on
     GitHub that the push would start are switched off before it or stopped after it,
-    unless they are wanted."""
+    unless they are wanted. A push of documentation alone gets no check of the
+    project."""
     ran = "The checks of this task ran on these files: do not repeat them"
     ask = "Does the project require other checks before a push? Run those."
     first, check = [], ""
     hook, checks = task.attempt(("", False), _push_hook, task.root)
     runs = [hook] if hook else []  # what sees the commit before it leaves this computer
-    if checks:
+    if not task.attempt(True, _pushes_code, task.root):
+        itself = f", and {hook} runs at the push by itself" if checks else ""
+        do = [
+            f"This push brings documentation alone: run no check of the project{itself}."
+        ]
+    elif checks:
         do = [f"{ran}, and {hook} runs at the push by itself. {ask}"]
     elif not (check := task.attempt("", _full_check, task.root)):
         do = [f"{ran}. {ask}"]

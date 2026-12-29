@@ -639,6 +639,46 @@ class CheckTests(Base):
         self.assertEqual(outgoing("fork", old), (1, everything))
         git(self.repo, "remote", "set-url", "origin", empty)
         self.assertEqual(outgoing("origin", old), (1, everything))
+        # A push address that does not answer has nothing, whatever was fetched.
+        git(self.repo, "fetch", "-q", "fork")
+        git(self.repo, "remote", "set-url", "--push", "fork", str(self.base / "gone"))
+        self.plan(leaks=[{"rule_id": "x", "attributes": {"git.sha": old}}])
+        code, out = self.run_check("--outgoing", "fork")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"found in {everything} commits", out)
+        said = "a push address did not answer, so all commits count as new to it"
+        self.assertIn(said, out)
+
+    def test_every_push_address_counts(self):
+        start = self.head().strip()
+        self.write("mid", "1")
+        self.commit()
+        mid = self.head().strip()
+        self.write("new", "1")
+        self.commit()
+        new = self.head().strip()
+        git(self.repo, "remote", "add", "origin", self.remote("fetched.git"))
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.repo, "fetch", "-q", "origin")
+        first, second = self.remote("first.git"), self.remote("second.git")
+        for url in (first, second):
+            git(self.repo, "config", "--add", "remote.origin.pushurl", url)
+
+        def has(url, sha):
+            git(self.repo, "push", "-q", "--force", url, f"{sha}:refs/heads/main")
+
+        # The second lacks a commit that the first has.
+        has(first, mid)
+        has(second, start)
+        self.assertEqual(self.outgoing("origin", start), (0, 2))
+        self.assertEqual(self.outgoing("origin", mid), (1, 2))
+        # Git pushes to one address after the other: the first has the push already.
+        has(first, new)
+        has(second, mid)
+        self.assertEqual(self.outgoing("origin", mid), (0, 1))
+        self.assertEqual(self.outgoing("origin", new), (1, 1))
+        has(second, new)
+        self.assertEqual(self.outgoing("origin", new), (0, 0))
 
     def test_severity_decides_what_fails(self):
         purl = "pkg:pypi/alpha@1.0"

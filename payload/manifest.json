@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "468f678f66e7c963c6621c874470ccd12a3493dc1c8c8b0275b5f5957e47cc93",
+      "sha256": "44625b88232c47b80614fea6efffc97e1844235675d21de456e4726827f4de3d",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -171,13 +171,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "af6c03757599071bc6cb88034d75b119f96145a5781f55d1a991d34faba5a2a0",
+      "sha256": "3aa4194628143c329d06446aa43f1e281301de2df93012d723b0f66091b9d6be",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "68cf07e9bf95de00393c51e28b039e4e58c2a0a1f62c4ef13bb3ef3b40cf957a",
+      "sha256": "b16897db06eb5d0aed337ef730fab4139863e54368307f22fbd700b6be9df284",
       "source": "project-authored"
     },
     {
@@ -259,20 +259,20 @@
       "derived": true,
       "path": "files/skills/delivery-pipeline/SKILL.md",
       "role": "source",
-      "sha256": "2727eed4b53e5080b583dce179d88c4650df478abd835fad2cdc78cd138542da",
+      "sha256": "3352b69606fbed9ed7996c26eace3b0a73dfe6057403dfd099e78b1acbffecd2",
       "source": "project-authored delivery workflow",
       "source_sha256": "9b4cce5a6798cf076970880b04cf12a80fec8bf7880a79d716fda2086d0249f4"
     },
     {
       "path": "files/skills/delivery-pipeline/supply_chain.py",
       "role": "source",
-      "sha256": "6470f650dbaa0f4a1824c2c8f9096ae169202c038cbe2e07fa3e4a8cb7806976",
+      "sha256": "1ddea3cea042813663cb24587405dbe134015e8d143373fed59ba59a46000077",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/test_supply_chain.py",
       "role": "source",
-      "sha256": "0fd964ce637aa9fed2f87ba75fcd1bdf68db26df1714a1cc76e3e14666de82c3",
+      "sha256": "d69b86be8663c6f5e9f31cfb102d0a9f049aa4e157e72308e45b74db9df94ef9",
       "source": "project-authored"
     },
     {
@@ -299,19 +299,19 @@
     {
       "path": "files/skills/code-navigation/SKILL.md",
       "role": "source",
-      "sha256": "4e804534723d0b771a68692ff3a04b2296ad17aa025389bc0e35a1eb8250256b",
+      "sha256": "3ebf65387ded763d69d989f6784e679b22020d0650421b0c57e3293130522564",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/start_serena.py",
       "role": "source",
-      "sha256": "542b70a3868088253680bd1ddb7104a53f0192be003bc4a5421194e1e1eeee6e",
+      "sha256": "13ddb37cda0ba866eed2a27f56bb4e7c0f550f8cf54344f0208444ce5f6b10f5",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/test_start_serena.py",
       "role": "source",
-      "sha256": "16395752c9a915cc7b8eed86aecb856fcab675ab5159beec20f769904140e42e",
+      "sha256": "cfc0cf35b18e9dbc163bc88d5534e8dbbb1bcb52cc5e9a448c18c3ce8d530f54",
       "source": "project-authored"
     },
     {

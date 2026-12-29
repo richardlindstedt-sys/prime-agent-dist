@@ -67,15 +67,17 @@ fingerprints, and osv-scanner.toml has [[IgnoredVulns]] entries with id, reason 
 ignoreUntil. An entry without a reason or after its date does not count.
 
 In a pre-push hook, `--commit SHA --outgoing REMOTE` looks for secrets, and only in the
-commits that the remote does not have yet. When these commits change a file that names
-packages, it also checks the packages, so that no push brings in one that is known to be
-vulnerable or malicious. A vulnerability then stops the push only in a version that the
-remote does not have yet, and malware in any. `--worktree` compares the same way with
-the last commit. So a new vulnerability in an old package does not stop other work, and
-the command that releases or deploys runs the full check first and stops when it fails.
-A "Not wanted:" line of ENVIRONMENT.md that names the vulnerability scan leaves the
-packages out at a push. A vulnerability in a package of a Linux distribution that has
-no fix for it yet is listed but does not stop a check: no image can avoid it.
+commits that the remote does not have yet. When Git pushes to other addresses than the
+one it fetches from, these are the commits that one of them lacks, and what was fetched
+does not count. When these commits change a file that names packages, it also checks the
+packages, so that no push brings in one that is known to be vulnerable or malicious. A
+vulnerability then stops the push only in a version that the remote does not have yet,
+and malware in any. `--worktree` compares the same way with the last commit. So a new
+vulnerability in an old package does not stop other work, and the command that releases
+or deploys runs the full check first and stops when it fails. A "Not wanted:" line of
+ENVIRONMENT.md that names the vulnerability scan leaves the packages out at a push. A
+vulnerability in a package of a Linux distribution that has no fix for it yet is listed
+but does not stop a check: no image can avoid it.
 
 `setup --github` also writes a workflow for GitHub, for a user who wants it, and says
 that ENVIRONMENT.md then needs the line `Wanted: hosted CI`. `setup --hook` writes a hook
@@ -860,19 +862,46 @@ def _present(root: Path, env: dict[str, str], shas: list[str]) -> set[str]:
     return {line.split()[0] for line in lines if not line.endswith(" missing")}
 
 
-def _known(root: Path, env: dict[str, str], remote: str) -> tuple[list[str], str]:
-    """Commits that the remote has, as far as they are here, and a note."""
+def _known(
+    root: Path, env: dict[str, str], remote: str, commit: str
+) -> tuple[list[str], str]:
+    """Commits that the remote has, as far as they are here, and a note. Git runs the
+    hook once for each address that it pushes to. When these are other than the one
+    that fetch uses, nothing fetched counts, and the result is where `commit` begins
+    to be new to one of them: commits that each of them has."""
     fetched = f"refs/remotes/{remote}/"
-    refs = _git(root, env, "for-each-ref", "--format=%(refname)", fetched).split("\n")
     own = _users_own(env)
-    address = remote
+    url = ("remote", "get-url", "--", remote)
     try:
-        url = ("remote", "get-url", "--", remote)
-        push_url = _git(root, own, *url[:2], "--push", *url[2:]).strip()
-        if push_url != _git(root, own, *url).strip():
-            address = push_url
+        listed = _git(root, own, *url[:2], "--push", "--all", *url[2:])
+        addresses = [address for address in listed.split("\n") if address]
+        fetch_url = _git(root, own, *url).strip()
     except CheckError:
-        pass  # It is an address, not a name.
+        addresses, fetch_url = [remote], remote  # It is an address, not a name.
+    if addresses == [fetch_url]:
+        refs = _git(root, env, "for-each-ref", "--format=%(refname)", fetched)
+        return _address_has(root, env, own, remote, refs.split("\n"), fetched)
+    lacked, edges, note = set(), set(), ""
+    for address in addresses:
+        tips, failed = _address_has(root, env, own, address, [], fetched)
+        if failed:
+            note = "  a push address did not answer, so all commits count as new to it"
+        _, new, edge = _outgoing(root, env, commit, tips)
+        lacked |= new
+        edges |= set(edge) if new else {commit}
+    return sorted(edges - lacked), note
+
+
+def _address_has(
+    root: Path,
+    env: dict[str, str],
+    own: dict[str, str],
+    address: str,
+    refs: list[str],
+    fetched: str,
+) -> tuple[list[str], str]:
+    """Commits that one address has, as far as they are here, and a note when that is
+    not sure. `refs`: what was last fetched from it, below `fetched`."""
     ask = ("ls-remote", "--heads", "--tags", "--", address)
     try:
         listed = _git(root, own, *ask, timeout=ASK_SECONDS)
@@ -2709,7 +2738,7 @@ def check(options: argparse.Namespace) -> int:
         known: tuple[list[str], str] = ([], "")
         changed: list[str] = []
         if push:
-            known = _known(root, env, options.outgoing)
+            known = _known(root, env, options.outgoing, commit)
             changed = _package_files(root, env, commit, known[0])
             before = _outgoing(root, env, commit, known[0])[2]
         tree = scratch / "tree"

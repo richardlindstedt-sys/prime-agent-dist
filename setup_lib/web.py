@@ -8,8 +8,6 @@ here is a warning, and running setup again continues. It never installs system
 packages: when the browser lacks libraries, setup names them.
 """
 
-import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -17,11 +15,9 @@ import platform
 import select
 import shutil
 import signal
-import stat
 import subprocess
 import tempfile
 import time
-import urllib.request
 import zipfile
 
 from . import core, direct_install, serena
@@ -34,17 +30,6 @@ NAME = "Web search"
 # A tool that each server must offer; the rules of the agent name them.
 TOOLS = {"duckduckgo": "search", "scrapling": "browser_fetch_once"}
 COMPLETE = "INSTALLATION_COMPLETE"  # Playwright's mark of a finished browser
-
-
-class _HttpsOnly(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not newurl.startswith("https://"):
-            raise OSError("the download was redirected away from HTTPS")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _fetch(url):
-    return urllib.request.build_opener(_HttpsOnly).open(url, timeout=60)
 
 
 def _pin():
@@ -61,44 +46,6 @@ def _browser_ready(folder):
     return (folder / "browsers" / pin["folder"] / COMPLETE).is_file()
 
 
-def _download(pin, target):
-    digest, size = hashlib.sha256(), 0
-    try:
-        with _fetch(pin["url"]) as source, open(target, "xb") as file:
-            while chunk := source.read(1024 * 1024):
-                size += len(chunk)
-                if size > pin["size"]:
-                    break
-                digest.update(chunk)
-                file.write(chunk)
-    except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise core.SetupError(f"cannot download the browser: {exc}") from exc
-    if size != pin["size"] or digest.hexdigest() != pin["sha256"]:
-        raise core.SetupError(f"{pin['url']} does not match its pinned size and hash")
-
-
-def _unpack(archive, target):
-    """Unpack into the new folder target with the modes of the archive.
-
-    Links and paths that lead out of target are refused.
-    """
-    target.mkdir(mode=0o755)
-    root = target.resolve()
-    with zipfile.ZipFile(archive) as bundle:
-        for item in bundle.infolist():
-            path = (root / item.filename).resolve()
-            mode = item.external_attr >> 16
-            if root not in path.parents or stat.S_ISLNK(mode):
-                raise core.SetupError(f"unsafe entry in the browser: {item.filename}")
-            if item.is_dir():
-                path.mkdir(mode=0o755, parents=True, exist_ok=True)
-                continue
-            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            with bundle.open(item) as source, open(path, "xb") as file:
-                shutil.copyfileobj(source, file, 1024 * 1024)
-            path.chmod(stat.S_IMODE(mode) & 0o755 or 0o644)
-
-
 def _install_browser(folder):
     """Download, check and unpack the pinned browser once; remove older ones."""
     pin = _pin()
@@ -111,8 +58,8 @@ def _install_browser(folder):
         archive.unlink(missing_ok=True)
         shutil.rmtree(scratch, ignore_errors=True)
         try:
-            _download(pin, archive)
-            _unpack(archive, scratch)
+            serena.download(pin, archive)
+            serena.unpack(archive, scratch)
             if not os.access(scratch / pin["executable"], os.X_OK):
                 raise core.SetupError(f"the browser has no {pin['executable']}")
             (scratch / COMPLETE).touch()

@@ -85,7 +85,10 @@ def main(argv=None):
             agent_bootstrap.prepare_home(args.home)
             return 0
         if args.command == "serena":
-            print(serena.install(args.home))
+            status, warnings = serena.install(args.home)
+            print(status)
+            for warning in warnings:
+                print(warning, file=sys.stderr)
             return 0
         if args.command == "web":
             status, warning = web.install(args.home)

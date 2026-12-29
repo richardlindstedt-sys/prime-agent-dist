@@ -2,21 +2,43 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / "start_serena.py"
+SPEC = importlib.util.spec_from_file_location("start_serena", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+START = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(START)
 FAKE = """#!/bin/sh
 printf '%s\\n' "$@"
 printf 'pwsh %s %s\\n' "$POWERSHELL_TELEMETRY_OPTOUT" "$POWERSHELL_UPDATECHECK"
 printf 'env %s\\n' "$SERENA_HOME" "$SERENA_USAGE_REPORTING"
 printf 'uvx %s %s\\n' "$UVX" "$PROJECT_PROGRAMS"
+"""
+# Says what Serena finds in its temporary folder, and waits with FAKE_WAIT.
+TEMP_FAKE = f"""#!{sys.executable}
+import fcntl, json, os, sys
+folder = os.environ["TMPDIR"]
+info = os.lstat(folder)
+lock = os.open(os.path.join(folder, "lock"), os.O_RDONLY)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    locked = False
+except BlockingIOError:
+    locked = True
+print(json.dumps(dict(folder=folder, mode=info.st_mode, uid=info.st_uid,
+                      names=sorted(os.listdir(folder)), locked=locked)), flush=True)
+if os.environ.get("FAKE_WAIT"):
+    sys.stdin.read()
 """
 
 
@@ -35,6 +57,17 @@ class StartSerenaTests(unittest.TestCase):
         (self.bin / "git").symlink_to(git)
         self.data = self.home / ".local/share/prime-agent-serena/home"
         self.settings = self.data / "projects" / self.project.relative_to("/")
+        # Setup installed the pinned language servers.
+        self.marks = [
+            self.data / "language_servers/static" / folder / START.PINNED_MARK
+            for folder in START.PINNED.values()
+        ]
+        for mark in self.marks:
+            mark.parent.mkdir(parents=True)
+            mark.touch()
+        # Short, as in most homes; the temporary folders of the gate are deep.
+        self.tmp = Path(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp)
 
     def tools(self, *names):
         for name in names:
@@ -47,11 +80,20 @@ class StartSerenaTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x\n")
 
-    def run_script(self, *args, cwd=None):
+    def environment(self, **more):
+        return {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "LANG": "C.UTF-8",
+            "TMPDIR": str(self.tmp),
+            **more,
+        }
+
+    def run_script(self, *args, cwd=None, **more):
         return subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT), *args],
             cwd=cwd or self.project,
-            env={"HOME": str(self.home), "PATH": str(self.bin), "LANG": "C.UTF-8"},
+            env=self.environment(**more),
             capture_output=True,
             text=True,
             check=False,
@@ -62,13 +104,16 @@ class StartSerenaTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def start(self, cwd=None):
+    def install(self, fake=FAKE):
         base = self.data.parent
         (base / "venv/bin").mkdir(parents=True, exist_ok=True)
-        (base / "venv/bin/serena").write_text(FAKE)
+        (base / "venv/bin/serena").write_text(fake)
         (base / "venv/bin/serena").chmod(0o755)
         (base / "installed").touch()
-        done = self.run_script(cwd=cwd)
+
+    def start(self, cwd=None, fake=FAKE, **more):
+        self.install(fake)
+        done = self.run_script(cwd=cwd, **more)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.splitlines()
 
@@ -114,6 +159,101 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("pwsh 1 Off", out)
         out = self.status("--without", "powershell")
         self.assertIn("powershell (switched off with --without)", out)
+
+    def test_a_server_without_its_pinned_installation_is_left_out(self):
+        self.tools("node", "npm", "pwsh")
+        self.files("a.sh", "b.sh", "c.sh", "d.ps1", "e.ps1", "f.ts", "g.ts", "h.ts")
+        for mark in self.marks:
+            mark.unlink()
+        out = self.status()
+        # Serena would install the newest versions itself, unpinned.
+        for name in ("bash", "powershell", "typescript"):
+            self.assertIn(f"{name} ({START.NOT_PINNED})", out)
+        self.start()
+        self.assertEqual(self.served(), [])
+        self.marks[0].touch()
+        self.start()
+        self.assertEqual(self.served(), ["bash"])
+
+    def started(self, **more):
+        return json.loads(self.start(fake=TEMP_FAKE, **more)[0])
+
+    def assert_private(self, said, parent):
+        folder = Path(said["folder"])
+        self.assertEqual(folder.parent, parent)
+        self.assertTrue(folder.name.startswith("prime-agent-serena-"))
+        self.assertLessEqual(len(said["folder"]), 48)
+        self.assertTrue(stat.S_ISDIR(said["mode"]))
+        self.assertEqual(stat.S_IMODE(said["mode"]), 0o700)
+        self.assertEqual(said["uid"], os.getuid())
+        self.assertEqual(said["names"], ["lock"])
+        self.assertTrue(said["locked"])  # while Serena runs
+
+    def test_serena_gets_a_short_private_temporary_folder(self):
+        # A file of that name makes Serena's PowerShell fail at once, as a folder of
+        # another user does that it cannot write to; a test cannot make that one.
+        (self.tmp / "solidlsp_pses").write_text("someone else's\n")
+        said = self.started()
+        self.assert_private(said, self.tmp)
+        self.assertTrue((self.tmp / "solidlsp_pses").is_file())
+
+    def test_a_deep_temporary_folder_falls_back_to_tmp(self):
+        deep = self.tmp / "a-folder-with-a-long-name"
+        deep.mkdir()
+        said = self.started(TMPDIR=str(deep))
+        self.addCleanup(shutil.rmtree, said["folder"], ignore_errors=True)
+        self.assert_private(said, Path("/tmp"))
+
+    def test_only_folders_of_ended_servers_are_removed(self):
+        self.install(TEMP_FAKE)
+        running = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(SCRIPT)],
+            cwd=self.project,
+            env=self.environment(FAKE_WAIT="1"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(running.wait)
+        self.addCleanup(running.stdout.close)
+        self.addCleanup(running.stdin.close)
+        alive = Path(json.loads(running.stdout.readline())["folder"])
+        ended = Path(self.started()["folder"])
+        # A start between mkdtemp and its lock, things that only look like ours, and
+        # a folder that is not ours.
+        other = self.base / "other"
+        (other / "lock").parent.mkdir()
+        (other / "lock").touch()
+        kept = {
+            "prime-agent-serena-starting": None,
+            "prime-agent-serena-link": other,
+            "prime-agent-serena-file": "file",
+            "prime-agent-serena-linked-lock": other / "lock",
+            "elsewhere": "lock",
+        }
+        for name, what in kept.items():
+            path = self.tmp / name
+            if what is None:
+                path.mkdir()
+            elif what == "file":
+                path.write_text("x")
+            elif what == "lock":
+                path.mkdir()
+                (path / "lock").touch()
+            elif what.is_dir():
+                path.symlink_to(what)
+            else:
+                path.mkdir()
+                (path / "lock").symlink_to(what)
+        newest = Path(self.started()["folder"])
+        names = sorted(path.name for path in self.tmp.iterdir())
+        self.assertEqual(names, sorted([alive.name, newest.name, *kept]))
+        self.assertTrue((other / "lock").is_file())
+        running.stdin.close()
+        running.wait()
+        self.started()
+        self.assertFalse(alive.exists())
+        self.assertFalse(ended.exists())
 
     def test_powershell_waits_for_trust_when_the_project_names_analyzer_rules(self):
         self.tools("pwsh")
@@ -422,6 +562,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertFalse((self.settings / "project.yml").exists())
 
     def test_a_missing_installation_is_explained(self):
+        shutil.rmtree(self.home / ".local")
         done = self.run_script()
         self.assertEqual(done.returncode, 1)
         self.assertIn("Serena is not installed", done.stderr)

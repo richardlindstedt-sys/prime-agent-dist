@@ -13,11 +13,15 @@ directory. Its dashboard, notes and usage reports are off.
 Opening a cloned repository must not run its code. Some language servers build the
 project that they load, so they start only where its own build or installation already
 ran, or after `--trust yes`. The same goes for its own `.serena/project.yml`.
+
+Serena and its language servers get a new temporary folder of their own at each
+start: PowerShell's server uses a fixed name in it, which another user can take first.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import functools
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -26,16 +30,31 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 
 BASE = Path.home() / ".local/share/prime-agent-serena"
 DATA = BASE / "home"
+# Setup installs these language servers from pinned downloads into the folders where
+# Serena looks (serena/language-servers.json in the setup), and marks each folder.
+# Without them, Serena would install the newest versions itself.
+STATIC = DATA / "language_servers/static"
+PINNED = {
+    "bash": "BashLanguageServer/bash-lsp",
+    "typescript": "TypeScriptLanguageServer/ts-lsp",
+    "powershell": "PowerShellLanguageServer/powershell/PowerShellEditorServices/"
+    "PSScriptAnalyzer/1.25.0",
+}
+PINNED_MARK = ".prime-agent-pinned"
+NOT_PINNED = "its server is not installed from pinned downloads: run setup again"
+TEMPORARY = "prime-agent-serena-"
 SCRIPT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 NODE = (("node",), ("npm",))
 # Serena's name for each language, its files, and the commands that its language
-# server needs: one of each group. Serena downloads the servers themselves.
+# server needs: one of each group. Serena downloads the servers themselves, apart
+# from those in PINNED.
 LANGUAGES: dict[str, tuple[set[str], tuple[tuple[str, ...], ...]]] = {
     "python": ({".py", ".pyi"}, (("uv",),)),
     "typescript": (SCRIPT, NODE),
@@ -263,6 +282,8 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
             others[name] = f"only {count} of {total} code files"
         elif missing:
             others[name] = f"not installed: {', '.join(missing)}"
+        elif name in PINNED and not (STATIC / PINNED[name] / PINNED_MARK).is_file():
+            others[name] = NOT_PINNED
         elif name in not_built:
             others[name] = NOT_TRUSTED if said == "no" else NOT_BUILT
         elif name == "powershell" and said != "yes" and _names_rules(root):
@@ -420,6 +441,56 @@ def environment_of(root: Path | None) -> str | None:
     return None
 
 
+def private_temp() -> str:
+    """A new temporary folder that stays while this process and its program run.
+
+    It holds a locked file. Each start removes the folders of the servers that ended:
+    those whose file it can lock. Sockets of .NET in it must fit into 108 bytes, so it
+    goes below /tmp when the usual temporary folder has a long name.
+    """
+    base = tempfile.gettempdir()
+    if len(base) > 20:
+        base = "/tmp"  # noqa: S108 - a private folder made with mkdtemp below
+    _remove_ended(base)
+    folder = tempfile.mkdtemp(prefix=TEMPORARY, dir=base)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    lock = os.open(os.path.join(folder, "lock.new"), flags, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # Only now another start may see it, already locked.
+    os.rename(os.path.join(folder, "lock.new"), os.path.join(folder, "lock"))
+    os.set_inheritable(lock, True)  # kept by Serena after execve
+    return folder
+
+
+def _remove_ended(base: str) -> None:
+    try:
+        names = [name for name in os.listdir(base) if name.startswith(TEMPORARY)]
+    except OSError:
+        return
+    for name in names:
+        folder = os.path.join(base, name)
+        try:
+            info = os.lstat(folder)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            inside = os.open(folder, flags)
+            try:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                lock = os.open("lock", flags, dir_fd=inside)
+            finally:
+                os.close(inside)
+            try:
+                if not stat.S_ISREG(os.fstat(lock).st_mode):
+                    continue
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(folder)  # does not follow links on Linux
+            finally:
+                os.close(lock)
+        except OSError:  # in use, removed meanwhile, or not ours
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Start Serena for the project in the current folder."
@@ -481,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         _write(DATA / "uvx", UVX)
         (DATA / "uvx").chmod(0o755)
         environment.update(UVX=str(DATA / "uvx"), PROJECT_PROGRAMS=programs)
+    environment["TMPDIR"] = private_temp()
     os.execve(serena, command, environment)  # noqa: S606 - fixed program, no shell
 
 

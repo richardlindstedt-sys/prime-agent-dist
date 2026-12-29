@@ -12,6 +12,9 @@ not part of this project and has its own licenses, which also apply to commercia
 | [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) | the agent itself | MIT, Copyright (c) 2025-2026 Prime Intellect Ltd. |
 | [uv](https://github.com/astral-sh/uv) | Python packages of Prime Agent, Serena and web search | Apache-2.0 or MIT |
 | [Serena](https://github.com/oraios/serena) and its packages | code navigation | GPL-3.0-or-later; each package its own |
+| [bash-language-server](https://github.com/bash-lsp/bash-language-server) and its packages | code navigation in shell scripts, when `node` and `npm` are there | MIT; its packages MIT, ISC or BSD-2-Clause |
+| [TypeScript](https://github.com/microsoft/TypeScript) and [typescript-language-server](https://github.com/typescript-language-server/typescript-language-server) | code navigation in TypeScript and JavaScript, when `node` and `npm` are there | Apache-2.0 |
+| [PSScriptAnalyzer](https://github.com/PowerShell/PSScriptAnalyzer) | checks of PowerShell files in code navigation, when `pwsh` is there | MIT |
 | [duckduckgo-mcp-server](https://github.com/nickclyde/duckduckgo-mcp-server) | web search | MIT |
 | [Scrapling](https://github.com/D4Vinci/Scrapling) and its packages, among them [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) | reading web pages | BSD-3-Clause; Patchright Apache-2.0; each package its own, among them certifi (MPL-2.0) and tld (MPL-1.1, GPL-2.0 or LGPL-2.1) |
 | [Chrome for Testing](https://github.com/GoogleChromeLabs/chrome-for-testing) | the browser of Scrapling | Google's terms (`chrome://terms`); built from Chromium, whose licenses `chrome://credits` lists |
