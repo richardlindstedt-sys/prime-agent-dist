@@ -79,6 +79,7 @@ A passed --full run is remembered for a day, for exactly these files; --again re
 
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -109,6 +110,17 @@ FILES_RE = re.compile(r"\{([^{}\s]+)\}")
 PASSED, VALID = "prime-agent-check-passed.json", 24 * 3600
 # What a run of the check through a contract writes; it does not change what is checked.
 CONTRACTS = ".prime/agent/contracts"
+# The folders of Windows that WSL adds to PATH. Their tools see other files and can be
+# logged in to live accounts, so no check runs them.
+WINDOWS_RE = re.compile(r"/mnt/[a-z](?:/|$)")
+
+
+def own_path():
+    """PATH without the folders of Windows, on WSL."""
+    folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    if "microsoft" in platform.release().lower():
+        folders = [folder for folder in folders if not WINDOWS_RE.match(folder)]
+    return os.pathsep.join(folders)
 
 
 def git(folder, *args, **variables):
@@ -250,6 +262,7 @@ def main(options):
     if options not in ([], ["--full"], ["--full", "--again"]):
         print("usage: scripts/check [--full [--again]]", file=sys.stderr)
         return 2
+    os.environ["PATH"] = own_path()
     levels = (FAST, FULL, LAST) if options else (FAST,)
     chosen = [[check for check in CHECKS if check[2] == level] for level in levels]
     if not chosen[0]:
@@ -2101,9 +2114,16 @@ class Setup:
         self.ignored_files |= dict.fromkeys(files.split())
         if install := LANGUAGE_INSTALL.get(unit.language):
             self.install.append(unit.typed(install))
-        for tool, how in SCAN["LANGUAGE_TOOLS"][unit.language]:
+        tools = SCAN["LANGUAGE_TOOLS"][unit.language]
+        for tool, how in tools:
             if not SCAN["_find_tool"](self.root, tool):
                 self.first.append(f"install {tool}, which the checks need: {how}")
+        icu = (
+            "install the ICU library, without which .NET programs such as pwsh and bicep "
+            f"do not start: {SCAN['ICU_INSTALL']}"
+        )
+        if SCAN["without_icu"](dict(tools)) and icu not in self.first:
+            self.first.append(icu)
         if unit.language not in SCAN["NO_TESTS"] and not unit.tests:
             self.first_test(unit, "tests", FIRST_TESTS[unit.language])
 

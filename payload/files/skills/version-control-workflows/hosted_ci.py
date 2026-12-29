@@ -1,28 +1,41 @@
 #!/usr/bin/env python3
 """Keep a push from starting hosted CI on GitHub that nobody asked for.
 
-Hosted CI runs only when the user asked for it in the repository, which a line
-`Wanted: hosted CI` in ENVIRONMENT.md keeps, or when a requested result such as a
-release needs a workflow; then only that workflow runs (`stop --keep`). Otherwise the
-runs that a push starts are cancelled at once. Commit messages stay as they are: a
-`[skip ci]` would also skip the workflows of a later tag.
+Hosted CI runs only when the user wants it in the repository. Before the first push that
+would start workflows on GitHub, the user is asked once, and ENVIRONMENT.md keeps the
+answer: `Wanted: hosted CI` lets them run, `Not wanted: hosted CI` switches them off on
+GitHub, as `gh workflow disable` does. Switched off, they are off for everyone who uses
+the repository, so in a repository that belongs to others nothing is switched off and the
+runs of a push are cancelled instead. A result that the user asked for and that only a
+workflow gives, such as a release, lets that one run (`--keep`). Commit messages stay as
+they are: a `[skip ci]` would also skip the workflows of a later tag.
 
     hosted_ci.py check [--remote NAME]
-        Before the push. Exit 0: the push may go, because the remote is not on GitHub,
-        every workflow starts only on events that no push causes, hosted CI is wanted,
-        or gh can cancel the runs (it names the workflows). Exit 1: the push would
-        start workflows that nothing can cancel, so ask the user first.
+        Before the push; changes nothing. Exit 0: the push may go, because the remote is
+        not on GitHub, no workflow starts on a push, hosted CI is wanted, or it is not
+        wanted and gh can switch the workflows off. Exit 1: ask the user first, because
+        ENVIRONMENT.md has no answer yet or nothing here can stop the runs.
+    hosted_ci.py off [--keep WORKFLOW ...] [--remote NAME]
+        Before the push, after `Not wanted: hosted CI`. Switches off on GitHub each
+        active workflow that the push would start, except those to keep, which it
+        switches on when they are off; they stay on until an `off` without them. It names
+        a workflow that GitHub does not know yet, or that gh may not switch off: `stop`
+        cancels its runs. Exit 0: the push may go. Exit 1: ask the user, as after
+        `check`, or a workflow to keep could not be switched on.
     hosted_ci.py stop [COMMIT ...] [--keep WORKFLOW ...] [--wait SECONDS] [--remote NAME]
         Right after the push (default HEAD, 45 s). Cancels each run of these commits
         that a push or pull request started, that has not ended and that was created
         at most 120 s before `stop` started; it names older runs and leaves them
-        alone, like runs of the workflows to keep (`.github/workflows/<file>`).
-        Exit 0: all of them were cancelled, or none started. Exit 1: one could not be
-        cancelled; tell the user which.
+        alone, like runs of the workflows to keep (`.github/workflows/<file>`). After
+        `Not wanted: hosted CI` it also switches off the workflow of each run that it
+        cancelled: one that GitHub did not know before the push, or that `off` could
+        not switch off. Exit 0: all of them were cancelled, or none started. Exit 1: one
+        could not be cancelled; tell the user which.
 
 Exit 2: it could not run. The remote is the one that `git push` without arguments
-uses; an SSH host name counts after ~/.ssh/config (`ssh -G` connects nowhere). Stdlib
-only; the only subprocesses are `git`, `gh` and `ssh -G`.
+uses; an SSH host name counts after ~/.ssh/config (`ssh -G` connects nowhere). The
+"Not wanted:" lines are read by repo_scan.py, as for every check that the user declined.
+Stdlib only; the only subprocesses are `git`, `gh` and `ssh -G`.
 """
 
 from __future__ import annotations
@@ -30,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -39,6 +53,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 WORKFLOWS = PurePosixPath(".github/workflows")
+SCAN_SCRIPT = (
+    Path(__file__).resolve().parent.parent / "agentic-code-qa" / "repo_scan.py"
+)
+WANTED, NOT_WANTED = "Wanted: hosted CI", "Not wanted: hosted CI"
 WANTED_RE = re.compile(
     r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?wanted:\s*hosted ci\s*$", re.I | re.M
 )
@@ -128,13 +146,13 @@ def _block(lines: list[str]) -> list[str] | None:
     return names
 
 
-def wanted(root: Path) -> bool:
-    """Whether ENVIRONMENT.md keeps the user's wish for hosted CI."""
-    try:
-        text = (root / "ENVIRONMENT.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return WANTED_RE.search(text) is not None
+def answer(root: Path) -> str:
+    """The user's answer that ENVIRONMENT.md keeps: WANTED, NOT_WANTED or "" when there
+    is none. A wish for hosted CI comes first."""
+    scan = runpy.run_path(str(SCAN_SCRIPT))
+    if WANTED_RE.search(scan["_environment_text"](root)):
+        return WANTED
+    return NOT_WANTED if scan["is_declined"](root, "hosted CI") else ""
 
 
 def github(url: str) -> tuple[str, str] | None:
@@ -208,34 +226,123 @@ def _no_gh(host: str) -> str:
     return ""
 
 
-def _target(root: Path, name: str | None) -> tuple[str, str] | str:
-    """The host and OWNER/REPO whose runs a push here starts, or why there are none to
-    stop."""
+def target(root: Path, name: str | None) -> tuple[str, str, str] | str:
+    """The host and OWNER/REPO whose workflows a push here starts, with the answer of
+    the user (see `answer`), or why there are none to stop."""
     remote = _remote(root, name)
     site = github(_git(root, "remote", "get-url", "--push", "--", remote))
     if site is None:
         return f"{remote} is not on GitHub"
     if not workflows(root):
         return f"no workflow in {WORKFLOWS} starts on a push or pull request"
-    if wanted(root):
+    said = answer(root)
+    if said == WANTED:
         return "hosted CI is wanted here (ENVIRONMENT.md)"
-    return site
+    return (*site, said)
+
+
+def _asks(host: str, files: list[str], said: str, command: str) -> bool:
+    """Whether the user has to be asked before this push; it prints why."""
+    why, names = _no_gh(host), ", ".join(files)
+    if not said:
+        lines = [
+            f"ask the user once before this push: it starts {names} on GitHub, and "
+            "ENVIRONMENT.md does not say whether hosted CI is wanted here",
+            "switch them off on GitHub (the default; they are then off for everyone "
+            "who uses the repository) or let them run? Write the answer into "
+            f"ENVIRONMENT.md: `{NOT_WANTED}` or `{WANTED}`",
+            "in a repository that belongs to others, switch nothing off and write "
+            f"nothing: ask whether they may run; after a no, push without `{command}`, "
+            "and `hosted_ci.py stop` after the push cancels their runs",
+        ]
+    elif why:
+        lines = [f"ask the user before this push: it starts {names} on GitHub"]
+    else:
+        return False
+    if why:
+        lines.append(f"{why}, so nothing can switch them off or cancel their runs")
+    print("\n".join(lines))
+    return True
 
 
 def check(root: Path, name: str | None) -> int:
-    target = _target(root, name)
-    if isinstance(target, str):
-        print(f"{target}, so no hosted run has to be stopped")
+    found = target(root, name)
+    if isinstance(found, str):
+        print(f"{found}, so no hosted run has to be stopped")
         return 0
-    files = ", ".join(workflows(root))
-    if why := _no_gh(target[0]):
-        print(f"ask the user before this push: it starts {files} on GitHub")
-        print(f"{why}, so nothing can cancel these runs")
+    host, _, said = found
+    files = workflows(root)
+    if _asks(host, files, said, "hosted_ci.py check"):
         return 1
     print(
-        f"the push can start {files} on GitHub; `hosted_ci.py stop` cancels those runs"
+        f"hosted CI is not wanted here: `hosted_ci.py off` switches {', '.join(files)} "
+        "off on GitHub before the push, and `hosted_ci.py stop` cancels what starts "
+        "after it"
     )
     return 0
+
+
+def _switch(host: str, repo: str, workflow: int, how: str) -> str:
+    """Switch a workflow on GitHub "enable" or "disable"; why that failed, or ""."""
+    path = f"repos/{repo}/actions/workflows/{workflow}/{how}"
+    done = _api(host, "-X", "PUT", path)
+    return (done.stderr.strip() or f"gh api {path} failed") if done.returncode else ""
+
+
+def _known(host: str, repo: str) -> dict[str, dict[str, Any]] | str:
+    """The workflows that GitHub knows by path, or why it could not tell."""
+    path = f"repos/{repo}/actions/workflows?per_page=100"
+    done = _api(host, path)
+    if done.returncode:
+        return done.stderr.strip() or f"gh api {path} failed"
+    try:
+        found = json.loads(done.stdout)["workflows"]
+        return {w["path"]: w for w in found if w.get("state") != "deleted"}
+    except (ValueError, KeyError, TypeError) as exc:
+        return f"gh api {path}: unexpected answer ({exc})"
+
+
+def off(root: Path, name: str | None, keep: list[str]) -> int:
+    found = target(root, name)
+    if isinstance(found, str):
+        print(f"{found}, so nothing has to be switched off")
+        return 0
+    host, repo, said = found
+    files, kept = workflows(root), _kept(root, keep)
+    if _asks(host, files, said, "hosted_ci.py off"):
+        return 1
+    known = _known(host, repo)
+    if isinstance(known, str):
+        print(
+            f"could not read the workflows on GitHub ({known}), so `hosted_ci.py stop` "
+            "cancels the runs of this push instead: tell the user"
+        )
+        return 0
+    failed = 0
+    for path in files:
+        workflow = known.get(path)
+        if workflow is None:
+            then = "it runs, as asked"
+            if path not in kept:
+                then = "`hosted_ci.py stop` cancels its first run and switches it off"
+            print(f"new to GitHub: {path}; {then}")
+        elif path in kept and workflow.get("state") == "active":
+            print(f"kept {path}")
+        elif path in kept:
+            if why := _switch(host, repo, workflow["id"], "enable"):
+                print(f"could not switch on {path}, which this task needs: {why}")
+                failed += 1
+            else:
+                print(f"switched on {path}, which this task needs")
+        elif workflow.get("state") == "active":
+            if why := _switch(host, repo, workflow["id"], "disable"):
+                print(
+                    f"could not switch off {path}: {why}. `hosted_ci.py stop` cancels "
+                    "its runs after the push instead: tell the user"
+                )
+            else:
+                print(f"switched off {path}")
+    return 1 if failed else 0
 
 
 def _open_runs(host: str, repo: str, sha: str) -> list[tuple[float, dict[str, Any]]]:
@@ -287,11 +394,11 @@ def stop(
     started: float,
     keep: list[str],
 ) -> int:
-    target = _target(root, name)
-    if isinstance(target, str):
-        print(f"{target}, so no hosted run has to be stopped")
+    found = target(root, name)
+    if isinstance(found, str):
+        print(f"{found}, so no hosted run has to be stopped")
         return 0
-    host, repo = target
+    host, repo, said = found
     kept = _kept(root, keep)
     if why := _no_gh(host):
         raise Failure(f"{why}, so the runs of this push cannot be cancelled")
@@ -301,6 +408,7 @@ def stop(
     ]
     since, deadline = started - BEFORE_SECONDS, time.monotonic() + wait
     seen: set[int] = set()
+    switched: set[int] = set()  # workflows
     new, failed, last = 0, 0, 0.0
     while True:
         for sha in dict.fromkeys(shas):
@@ -315,8 +423,13 @@ def stop(
                 new, last = new + 1, time.monotonic()
                 if run.get("path") in kept:
                     print(f"kept {about}")
-                else:
-                    failed += not _cancel(host, repo, run, about)
+                    continue
+                failed += not _cancel(host, repo, run, about)
+                workflow = run.get("workflow_id")
+                if said != NOT_WANTED or workflow is None or workflow in switched:
+                    continue
+                switched.add(workflow)
+                _switch_off(host, repo, run)
         now = time.monotonic()
         if now >= deadline or (new and now - last >= QUIET_SECONDS):
             break
@@ -326,11 +439,34 @@ def stop(
     return 1 if failed else 0
 
 
+def _switch_off(host: str, repo: str, run: dict[str, Any]) -> None:
+    """The workflow of a run that was cancelled: GitHub did not know it before the
+    push, or `off` could not switch it off."""
+    if why := _switch(host, repo, run["workflow_id"], "disable"):
+        print(
+            f"could not switch off {run.get('path')}: {why}. Later pushes start it "
+            "again: tell the user"
+        )
+    else:
+        print(f"switched off {run.get('path')}")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     first = commands.add_parser("check", help="before a push: may it go?")
     first.add_argument("--remote", help="the remote of the push")
+    switch = commands.add_parser(
+        "off", help="before a push: switch off the workflows that nobody wants"
+    )
+    switch.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="WORKFLOW",
+        help="a workflow that runs, as .github/workflows/<file>",
+    )
+    switch.add_argument("--remote", help="the remote of the push")
     after = commands.add_parser("stop", help="after a push: cancel the runs it started")
     after.add_argument("commits", nargs="*", default=["HEAD"], metavar="COMMIT")
     after.add_argument(
@@ -352,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel"))
         if args.command == "check":
             return check(root, args.remote)
+        if args.command == "off":
+            return off(root, args.remote, args.keep)
         return stop(root, args.remote, args.commits, args.wait, started, args.keep)
     except (Failure, OSError) as exc:
         print(f"hosted_ci.py: error: {exc}", file=sys.stderr)

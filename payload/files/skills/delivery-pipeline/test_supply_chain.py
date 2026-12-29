@@ -1661,11 +1661,15 @@ class CheckTests(Base):
         self.assertEqual(code, 0, out)
         workflow = self.repo / ".github/workflows/supply-chain.yml"
         self.assertFalse(workflow.exists())
-        self.assertIn(
-            "written: .github/workflows", self.run_check("setup", "--github")[1]
-        )
+        code, out = self.run_check("setup", "--github")
+        self.assertEqual(code, 0, out)
+        self.assertIn("written: .github/workflows", out)
+        wanted = "unless ENVIRONMENT.md says `Wanted: hosted CI`, add that line"
+        self.assertIn(wanted, out)
         # One that is there stays.
-        self.assertIn("unchanged: .github/workflows", self.run_check("setup")[1])
+        out = self.run_check("setup")[1]
+        self.assertIn("unchanged: .github/workflows", out)
+        self.assertNotIn(wanted, out)
 
 
 # The project's command for all checks in each language: it notes how it was started,

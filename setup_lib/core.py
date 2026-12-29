@@ -323,13 +323,13 @@ def _read_fd(fd):
     after = os.fstat(fd)
     _check_file(after)
     _check_attributes(fd)
+    # No atime: O_NOATIME keeps these reads from changing it, any other reader may.
     fields = (
         "st_mode",
         "st_uid",
         "st_gid",
         "st_nlink",
         "st_size",
-        "st_atime_ns",
         "st_mtime_ns",
         "st_ctime_ns",
         "st_dev",
@@ -345,7 +345,6 @@ def _read_fd(fd):
         data,
         stat.S_IMODE(info.st_mode),
         info.st_gid,
-        info.st_atime_ns,
         info.st_mtime_ns,
         info.st_ctime_ns,
         info.st_dev,

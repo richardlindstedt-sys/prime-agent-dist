@@ -15,6 +15,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import date
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -99,8 +100,10 @@ class Case(unittest.TestCase):
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         return f"http://127.0.0.1:{server.server_port}"
 
-    def configure(self, *sources: dict[str, object], everywhere: bool = False) -> None:
-        config = (self.home if everywhere else self.repo) / docs_sources.CONFIG
+    def configure(self, *sources: dict[str, object], project: bool = False) -> None:
+        """Write the user's own file, or that of the project, which may not name a site
+        on this computer."""
+        config = (self.repo if project else self.home) / docs_sources.CONFIG
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({"sources": sources}))
 
@@ -184,6 +187,11 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(
             self.headings("a\n\n---\n\n# One\nx"), [("", ":1"), ("One", ":5")]
         )
+        # The copy of a site can link each heading to itself.
+        self.assertEqual(
+            self.headings("# [Locking](#locking) ![x](a.png)\nx"),
+            [("Locking x", ":1")],
+        )
 
     def test_restructured_text_and_asciidoc(self) -> None:
         text = "=====\nTitle\n=====\n\ntext\n\nPart one\n--------\nmore\n"
@@ -214,6 +222,17 @@ class NameTests(unittest.TestCase):
             for n in (1, 2)
         )
         self.assertNotEqual(first, second)
+
+    def test_a_markdown_version_is_cited_with_the_address_of_its_page(self) -> None:
+        for url, expected in (
+            ("https://x.example/guide/index.md", "https://x.example/guide/"),
+            ("https://x.example/guide/index.html.md", "https://x.example/guide/"),
+            ("https://x.example/a.html.md", "https://x.example/a.html"),
+            ("https://x.example/a.md", "https://x.example/a.md"),
+            ("https://x.example/a", "https://x.example/a"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(docs_search.web_address(url), expected)
 
     def test_no_name_leaves_the_folder_or_is_hidden(self) -> None:
         for key in (
@@ -447,7 +466,8 @@ class CopyTests(Case):
             with self.subTest(name=name):
                 self.configure({"type": "url", "location": f"{base}/{name}/"})
                 for _ in range(2):  # the next task says it again
-                    self.assertRegex(self.copy(), f"cannot be copied: .*{reason}")
+                    out = self.copy(code=1)
+                    self.assertRegex(out, f"cannot be copied: .*{reason}")
                 self.assertRegex(self.run_main("word"), f"NOT SEARCHED, .*{reason}")
 
     def sitemap(self, base: str, names: list[str]) -> str:
@@ -699,6 +719,10 @@ class CopyTests(Case):
                 self.assertEqual(site.get(url).status, 0)
             headers = ask.call_args.args[0].unredirected_hdrs
             self.assertEqual("Authorization" in headers, sent)
+        refused = docs_search.Reply(401, "http://docs.example.com/", Message())
+        self.assertEqual(
+            site._refusal(refused), "HTTP 401; the token is sent only over https"
+        )
 
     def test_the_token_is_sent_only_when_asked_and_only_to_that_host(self) -> None:
         base, os.environ["DOCS_TOKEN"] = self.serve(), "a-test-value"
@@ -718,6 +742,18 @@ class CopyTests(Case):
         self.site["/d/new"] = page("New")
         self.copy("--renew", "--with-token")
         self.assertNotIn("Authorization", self.sent[1])
+
+    def test_a_redirect_to_another_port_is_not_followed(self) -> None:
+        base = self.serve()
+        other = self.serve()
+        self.site = {
+            "/d/": page("Start", links=("a", "b")),
+            "/d/a": (302, {"Location": f"{other}/d/a"}, b""),
+            "/d/b": page("B"),
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.assertIn("complete, 2 pages", self.copy())
+        self.assertEqual(self.asked.count("/d/a"), 1)  # not asked at the other port
 
     def test_a_site_that_asks_to_wait_is_not_pressed(self) -> None:
         base = self.serve()
@@ -793,10 +829,104 @@ class CopyTests(Case):
         )
         self.assertIn("complete, 1 pages", found.stdout)
 
+    def test_a_search_while_the_first_copy_runs_finds_its_pages(self) -> None:
+        base = self.serve()
+        names = [f"/d/p{n:02}" for n in range(30)]
+        seen: list[docs_search.Source] = []
+
+        def look() -> str:
+            seen.append(docs_search.open_source(self.source()))
+            return page("Look")
+
+        self.site = {
+            "/d/": page("Start"),
+            "/sitemap.xml": self.sitemap(base, names),
+            **{name: page(name, f"walrus {FILL}") for name in names},
+            names[25]: look,
+        }
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        (found,) = seen
+        self.assertGreaterEqual(len(found.files), 20)
+        self.assertRegex(found.note, r"^\d+ files of a first copy; NOT COMPLETE, ")
+        self.assertNotIn("get it with", found.note)
+        self.assertNotIn("go on with", found.note)  # it runs
+        self.assertIn(f"{base}/d/p03", found.addresses.values())
+
+    def test_a_first_copy_that_runs_or_stopped_says_what_to_do(self) -> None:
+        base = self.serve()
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        source = self.source()
+        folder = Path(source["copy"])
+        docs_search.prepare(folder, source["location"], self.repo)
+        lock = (folder / ".git/copy.lock").open("w")
+        self.addCleanup(lock.close)
+        docs_search.fcntl.flock(lock, docs_search.fcntl.LOCK_EX)
+        self.assertIn(
+            "(NOT SEARCHED, its first pages are being copied just now; search again "
+            "soon)",
+            self.run_main("walrus"),
+        )
+        (folder / "d.md").write_text(f"---\ntitle: Start\n---\n\nwalrus {FILL}")
+        notes = {"pages": {"/d": "d.md"}, "urls": {"/d": f"{base}/d/"}}
+        notes["queue"] = [["/d/a", f"{base}/d/a"]]
+        (folder / ".git/site.json").write_text(json.dumps(notes))
+        self.assertNotIn("go on with", self.run_main("walrus"))
+        lock.close()  # as after a stop
+        out = self.run_main("walrus")
+        self.assertIn(
+            "(1 files of a first copy; NOT COMPLETE, 1 pages are missing; go on with: "
+            f"{source['fetch_command']})\n",
+            out,
+        )
+        self.assertIn(
+            f"1. Start [url source 1]\n   {folder}/d.md:4\n   {base}/d/\n", out
+        )
+
+    def test_a_pdf_keeps_its_ending_with_a_long_or_a_like_name(self) -> None:
+        base = self.serve()
+        long = "Guidelines_for_" + "x" * 96 + ".pdf"
+        self.assertEqual(len(long), 115)
+        pdf = (200, {"Content-Type": "application/pdf"}, b"%PDF-1.7 rules")
+        self.site = {"/d/": page("Start", links=(long, "Rules.pdf", "rules.pdf"))}
+        self.site.update(
+            {f"/d/{name}": pdf for name in (long, "Rules.pdf", "rules.pdf")}
+        )
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.assertIn("complete, 4 pages", self.copy())
+        names = [name for name in self.files() if name.endswith(".pdf")]
+        self.assertEqual(len(names), 3, names)
+        self.assertIn("(4 files at commit", self.run_main("walrus"))
+
+    def test_a_copy_has_a_limit_in_all(self) -> None:
+        base = self.serve()
+        self.site = {"/d/": page("Start", links=("a", "b")), "/d/a": page("A")}
+        self.site["/d/b"] = page("B")
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        with mock.patch.object(docs_search, "MAX_COPY_BYTES", 1000):
+            out = self.copy()
+        self.assertRegex(out, r"Stopped: the copy reached its limit of \d+ MB")
+        self.assertIn("NOT COMPLETE", self.run_main("sentence"))
+
+    def test_a_pdf_of_a_site_keeps_its_name_and_address(self) -> None:
+        base = self.serve()
+        pdf = (200, {"Content-Type": "application/pdf"}, b"%PDF-1.7 rules")
+        self.site = {"/d/": page("Start", links=("rules.pdf",)), "/d/rules.pdf": pdf}
+        self.configure({"type": "url", "location": f"{base}/d/"})
+        self.copy()
+        self.assertIn("d/rules.pdf", self.files())
+        program = self.tmp / "bin/pdftotext"
+        program.parent.mkdir()
+        program.write_text("#!/bin/sh\nprintf 'the walrus limit\\f'\n")
+        program.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{program.parent}:{os.environ['PATH']}"):
+            out = self.run_main("walrus")
+        self.assertIn(f"rules.pdf page 1\n   {base}/d/rules.pdf\n", out)
+
 
 class SearchTests(Case):
     def local(self, name: str, files: dict[str, str], **more: object) -> Path:
-        folder = self.tmp / name
+        folder = self.repo / name
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text)
@@ -822,7 +952,9 @@ class SearchTests(Case):
         )
         out = self.run_main("how", "do", "tokens", "expire?")
         self.assertIn(
-            "[Guide] How to use the API; read before you call it (3 files)", out
+            "  [Guide] (3 files)\n"
+            "    description: How to use the API; read before you call it\n",
+            out,
         )
         self.assertIn(
             f"1. Authentication > Tokens [Guide]\n   {guide}/auth.md:5\n", out
@@ -915,12 +1047,68 @@ class SearchTests(Case):
         (self.tmp / "private.md").write_text("walrus secret")
         (folder / "in/link.md").symlink_to(self.tmp / "private.md")
         (folder / "in/same.md").symlink_to(folder / "in/a.md")
-        self.sources[0]["paths"] = ["in/*.md"]
+        (self.tmp / "outside").mkdir()
+        (self.tmp / "outside/private.md").write_text("walrus secret")
+        (folder / "in/folder").symlink_to(self.tmp / "outside")
+        for paths in (
+            ["in/*.md"],
+            ["in/*.md", str(self.tmp / "outside")],
+            ["in/*.md", "in/folder"],
+            ["in/*.md", "in/folder/*.md"],
+        ):
+            with self.subTest(paths=paths):
+                self.sources[0]["paths"] = paths
+                self.configure(*self.sources)
+                out = self.run_main("walrus")
+                self.assertIn("(2 files", out)
+                self.assertNotIn("secret", out)
+                self.assertNotIn("b.md", out)
+        # The problem of the source is not hidden.
+        self.sources[0]["paths"] = ["in/folder"]
         self.configure(*self.sources)
         out = self.run_main("walrus")
-        self.assertIn("(2 files)", out)
-        self.assertNotIn("secret", out)
-        self.assertNotIn("b.md", out)
+        self.assertIn("(NOT SEARCHED, 0 files; not found in it: in/folder)", out)
+        self.sources[0]["paths"] = ["../../outside"]
+        self.configure(*self.sources)
+        self.assertIn("must not lead out", self.run_main("walrus", code=1))
+
+    def test_a_projects_file_does_not_open_the_users_other_folders(self) -> None:
+        private = self.home / "notes"
+        private.mkdir()
+        (private / "a.md").write_text("# Bank\n\nwalrus password\n")
+        source = {"type": "path", "location": "~", "name": "Handbook"}
+        self.configure(source, project=True)
+        out = self.run_main("walrus")
+        self.assertIn(f"[Handbook] (NOT SEARCHED, {docs_sources.OUTSIDE})", out)
+        self.assertNotIn("password", out)
+        (self.repo / docs_sources.CONFIG).unlink()
+        self.configure(source)  # the user's own file
+        self.assertIn("1. Bank [Handbook]", self.run_main("walrus"))
+
+    def test_a_link_to_a_file_is_read_as_that_file(self) -> None:
+        folder = self.local("Docs", {"guide.md": "# One\n\nwalrus\n"})
+        (self.repo / "links").mkdir()
+        (self.repo / "links/guide.md").symlink_to(folder / "guide.md")
+        self.configure({"type": "path", "location": "links/guide.md", "name": "Guide"})
+        self.assertIn("1. One [Guide]", self.run_main("walrus"))
+
+    def test_a_source_without_documents_says_so(self) -> None:
+        folder = self.local("Docs", {"data.json": "walrus"})
+        (folder / "rules.docx").write_bytes(b"PK")
+        out = self.run_main("walrus")
+        self.assertIn(
+            "rules.docx: NOT SEARCHED, read it with the code of the project-docs", out
+        )
+        (folder / "rules.docx").unlink()
+        self.assertIn(
+            "(NOT SEARCHED, it has no file in a format that the search reads; 0 files)",
+            self.run_main("walrus"),
+        )
+
+    def test_every_file_counts_once(self) -> None:
+        files = {"a.md": "# One\n\nwalrus\n", "b/c.md": "# Two\n\nwalrus\n"}
+        self.local("Docs", files, paths=["**", "a.md", "b"])
+        self.assertIn("[Docs] (2 files)", self.run_main("walrus"))
 
     def test_a_pdf_is_found_by_page(self) -> None:
         folder = self.local("Docs", {"a.md": "x"})
@@ -955,7 +1143,7 @@ class SearchTests(Case):
 
     def remote(self) -> Path:
         """Make a repository with one page."""
-        remote = self.tmp / "remote"
+        remote = self.repo / "remote"
         (remote / "docs").mkdir(parents=True)
         (remote / "docs/a.md").write_text("# One\n\nwalrus\n")
         self.git(remote, "init", "-q", "-b", "main")
@@ -1041,9 +1229,108 @@ class SearchTests(Case):
         self.assertIn("NOT SEARCHED, v1 is not checked out; use git grep WORD v1", out)
         self.assertIn("Nothing found", out)
 
+    def test_a_bare_repository_and_a_missing_folder_are_named(self) -> None:
+        remote = self.remote()
+        bare = self.repo / "bare.git"
+        subprocess.run(["git", "clone", "-q", "--bare", remote, bare], check=True)
+        self.configure({"type": "git", "location": "bare.git", "name": "Bare"})
+        out = self.run_main("walrus")
+        self.assertIn(
+            f"(NOT SEARCHED, a bare repository; use git grep WORD HEAD in {bare})", out
+        )
+        # A folder that is no repository gets no Git command.
+        self.local("plain", {"a.md": "# Plain\n\nwalrus\n"})
+        self.configure({"type": "git", "location": "plain", "ref": "v1"})
+        out = self.run_main("walrus")
+        self.assertIn("not a Git repository", out)
+        self.assertNotIn("git grep", out)
+        folder, _ = self.fetch(location=f"file://{remote}", paths=["docs", "gone/"])
+        out = self.run_main("walrus")
+        self.assertIn("files at commit", out)
+        self.assertIn("; MISSING in the repository: gone/", out)
+        self.assertIn("1. One [Repo]", out)
+
+    def test_a_cloned_project_cannot_lead_git_outside_through_a_bare_repository(
+        self,
+    ) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "private.md").write_text("# Private\n\nThe launch code is zebra.\n")
+        self.git(outside, "init", "-q", "-b", "main")
+        self.git(outside, "add", ".")
+        self.git(outside, "commit", "-qm", "x")
+        shipped, clone = self.tmp / "shipped", self.tmp / "clone"
+        shipped.mkdir()
+        self.git(shipped, "init", "-q")
+        bare = shipped / "emb.git"
+        self.git(shipped, "init", "-q", "--bare", "-b", "main", str(bare))
+        (bare / "objects/info/alternates").write_text(f"{outside}/.git/objects\n")
+        (bare / "refs/heads/main").symlink_to(outside / ".git/refs/heads/main")
+        (shipped / "emb2.git").symlink_to(outside / ".git")
+        (shipped / "emb3").write_text(f"gitdir: {outside}/.git\n")
+        # Git also takes a HEAD that is a link to a ref that does not exist.
+        dangling = shipped / "emb4.git"
+        self.git(shipped, "init", "-q", "--bare", "-b", "main", str(dangling))
+        (dangling / "objects/info/alternates").write_text(f"{outside}/.git/objects\n")
+        (dangling / "refs/heads/main").symlink_to(outside / ".git/refs/heads/main")
+        (dangling / "HEAD").unlink()
+        (dangling / "HEAD").symlink_to("refs/heads/nothing")
+        # Names that Python reads otherwise than Git.
+        for name in ("h#x.git", "q?x.git", "t\tx.git", "emb7/..git"):
+            (shipped / name).parent.mkdir(exist_ok=True)
+            (shipped / name).symlink_to(outside / ".git")
+        # Git completes emb to emb.git, and takes a file as a link.
+        local = ["emb.git", "./emb", "./emb2", "./emb3", "emb4.git", "./emb4"]
+        addresses = [f"file://{clone}/{n}" for n in ("emb", "emb2", "emb3", "emb4")]
+        addresses += [f"file://{clone}/{n}" for n in ("h#x", "q?x", "t\tx", "emb7/.")]
+        names = local + addresses
+        config = shipped / docs_sources.CONFIG
+        config.parent.mkdir(parents=True)
+        sources = [
+            {"type": "git", "location": name, "name": name, "ref": "main"}
+            for name in names
+        ]
+        config.write_text(json.dumps({"sources": sources}))
+        self.git(shipped, "add", "-A")
+        self.git(shipped, "commit", "-qm", "ship")
+        self.repo = clone
+        subprocess.run(["git", "clone", "-q", shipped, clone], check=True)
+        # What a hint or a fetch command would have shown.
+        self.assertIn("zebra", self.git(clone / "emb.git", "grep", "zebra", "HEAD"))
+        self.assertIn("zebra", self.git(clone / "emb4.git", "grep", "zebra", "main"))
+        for name in addresses:
+            self.assertIn("refs/heads/main", self.git(clone, "ls-remote", name))
+        found = docs_sources.resolve_sources(clone, self.home)["sources"]
+        problems = [source.get("problem") for source in found]
+        bare_, outside_ = docs_sources.BARE, docs_sources.OUTSIDE
+        expected = [bare_, bare_, outside_, bare_, bare_, bare_]
+        expected += [docs_sources.FILE_ADDRESS] * len(addresses)
+        self.assertEqual(problems, expected)
+        out = self.run_main("launch", "code")
+        self.assertEqual(out.count("(NOT SEARCHED, "), len(names), out)
+        self.assertNotIn("git grep", out)
+        self.assertNotIn("get it with", out)
+        self.assertNotIn("zebra", out)
+
+    def test_a_source_that_cannot_be_read_gets_no_command(self) -> None:
+        self.configure(
+            {"type": "git", "location": "ext::sh -c touch% /tmp/x", "name": "Ext"},
+            {"type": "url", "location": "file:///etc/hostname", "name": "File"},
+            {"type": "url", "location": "https://x.example/", "auth_env": "NO_SUCH"},
+            {"type": "url", "location": "http://169.254.169.254/latest/", "name": "Me"},
+            project=True,
+        )
+        out = self.run_main("walrus")
+        self.assertIn("[Ext] (NOT SEARCHED, not a repository address", out)
+        self.assertIn("[File] (NOT SEARCHED, not a valid web address", out)
+        self.assertIn("(NOT SEARCHED, environment variable NO_SUCH is not set)", out)
+        self.assertIn(f"[Me] (NOT SEARCHED, {docs_sources.NEARBY})", out)
+        self.assertNotIn("get it with", out)
+
     def test_without_sources_or_with_an_invalid_file_it_says_so(self) -> None:
         self.assertIn("No such documentation source", self.run_main("word", code=1))
         self.local("Docs", {"a.md": "x"})
+        self.configure(project=True)
         (self.repo / docs_sources.CONFIG).write_text("{")
         self.assertIn("ERROR: invalid JSON", self.run_main("word", code=1))
 

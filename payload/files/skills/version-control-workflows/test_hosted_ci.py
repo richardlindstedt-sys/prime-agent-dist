@@ -23,8 +23,10 @@ SCRIPT = Path(__file__).resolve().parent / "hosted_ci.py"
 GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
 GITHUB = "https://github.com/owner/project.git"
 CI = "name: CI\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n"
-# Answers like `gh api` from STATE: runs by head_sha, each visible from its "from_call"-th
-# listing on; a cancelled run is completed afterwards.
+NOT_WANTED = "# Environment\n\n- Not wanted: hosted CI (it costs money)\n"
+# Answers like `gh api` from STATE: the workflows that GitHub knows, and runs by
+# head_sha, each visible from its "from_call"-th listing on; a cancelled run is
+# completed afterwards. What "deny" names fails as without the right to do it.
 GH = """#!PYTHON
 import json, sys
 from pathlib import Path
@@ -37,9 +39,26 @@ state = json.loads(state_path.read_text())
 if args[:2] == ["auth", "status"]:
     sys.exit(0 if state["logged_in"] else 1)
 path = args[-1]
-if not path.startswith("repos/" + state["repo"] + "/actions/runs"):
+base = "repos/" + state["repo"] + "/actions/"
+if not path.startswith(base):
     sys.exit("gh: Not Found (HTTP 404)")
-if "POST" in args:
+denied = "gh: Must have admin rights to Repository. (HTTP 403)"
+if path.startswith(base + "workflows/"):
+    workflow_id, how = path.split("/")[-2:]
+    if "PUT" not in args or how not in ("enable", "disable"):
+        sys.exit("gh: Not Found (HTTP 404)")
+    if how in state["deny"]:
+        sys.exit(denied)
+    found = [w for w in state["workflows"] if w["id"] == int(workflow_id)]
+    if not found:
+        sys.exit("gh: Not Found (HTTP 404)")
+    found[0]["state"] = "active" if how == "enable" else "disabled_manually"
+elif path.startswith(base + "workflows?"):
+    if "list" in state["deny"]:
+        sys.exit(denied)
+    flows = state["workflows"]
+    print(json.dumps({"total_count": len(flows), "workflows": flows}))
+elif "POST" in args:
     run_id = int(path.split("/")[-2])
     if run_id in state["fail_cancel"]:
         sys.exit("gh: Cannot cancel a workflow run that is completed. (HTTP 409)")
@@ -80,8 +99,15 @@ def run(run_id: int, sha: str, age: float, status: str = "in_progress", **more):
         "status": status,
         "created_at": ago(age),
         "path": ".github/workflows/ci.yml",
+        "workflow_id": 7,
         **more,
     }
+
+
+def flow(workflow_id: int, name: str, state: str = "active") -> dict:
+    """A workflow as GitHub knows it."""
+    path = name if name.startswith("dynamic/") else f".github/workflows/{name}"
+    return {"id": workflow_id, "name": name, "path": path, "state": state}
 
 
 def load():
@@ -126,7 +152,9 @@ class HostedCiTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def gh(self, runs=None, logged_in=True, fail_cancel=()) -> None:
+    def gh(
+        self, runs=None, logged_in=True, fail_cancel=(), workflows=(), deny=()
+    ) -> None:
         """Put the stand-in for gh on PATH."""
         state = {
             "repo": "owner/project",
@@ -135,6 +163,8 @@ class HostedCiTest(unittest.TestCase):
             "fail_cancel": list(fail_cancel),
             "cancelled": [],
             "listings": 0,
+            "workflows": list(workflows),
+            "deny": list(deny),
         }
         self.state.write_text(json.dumps(state))
         stand_in = self.bin / "gh"
@@ -149,6 +179,31 @@ class HostedCiTest(unittest.TestCase):
 
     def cancels(self) -> list[str]:
         return [call[-1] for call in self.calls() if "POST" in call]
+
+    def switches(self) -> list[str]:
+        """The workflows switched on or off, as `ID/enable` or `ID/disable`."""
+        calls = [call[-1] for call in self.calls() if "PUT" in call]
+        return ["/".join(path.split("/")[-2:]) for path in calls]
+
+    def states(self) -> dict[str, str]:
+        """The state of each workflow on GitHub, by path."""
+        state = json.loads(self.state.read_text())
+        return {w["path"]: w["state"] for w in state["workflows"]}
+
+    def push(self, sha: str) -> None:
+        """What GitHub does at a push: each active workflow that the push starts runs,
+        and so does one that GitHub did not know."""
+        state = json.loads(self.state.read_text())
+        known = {w["path"]: w for w in state["workflows"]}
+        for path in load().workflows(self.repo):
+            if path not in known:
+                known[path] = flow(100 + len(known), path.rsplit("/", 1)[-1])
+                state["workflows"].append(known[path])
+            if known[path]["state"] == "active":
+                runs = state["runs"].setdefault(sha, [])
+                more = {"path": path, "workflow_id": known[path]["id"]}
+                runs.append(run(500 + len(runs), sha, 1, **more))
+        self.state.write_text(json.dumps(state))
 
     def cli(self, *args: str, cwd: Path | None = None) -> tuple[int, str]:
         done = subprocess.run(
@@ -191,24 +246,52 @@ class HostedCiTest(unittest.TestCase):
         self.assertEqual(workflows(self.repo), [folder + name for name in expected])
         self.assertEqual(workflows(self.tmp), [])
 
-    def test_hosted_ci_wanted_by_a_line_in_environment_md(self):
-        wanted = runpy.run_path(str(SCRIPT))["wanted"]
-        self.assertFalse(wanted(self.repo))
-        for line in (
-            "Wanted: hosted CI",
-            "- wanted: Hosted CI",
-            "* WANTED:  hosted ci ",
-            "1. Wanted: hosted CI",
-        ):
-            self.write("ENVIRONMENT.md", f"# Environment\n\n{line}\n")
-            self.assertTrue(wanted(self.repo), line)
-        for line in (
-            "Not wanted: hosted CI",
-            "Hosted CI is not wanted",
-            "Wanted: hosted CI for releases",
-        ):
-            self.write("ENVIRONMENT.md", f"# Environment\n\n{line}\n")
-            self.assertFalse(wanted(self.repo), line)
+    def test_hosted_ci_the_answer_in_environment_md(self):
+        hosted_ci = load()
+        answer = hosted_ci.answer
+        wanted, declined = hosted_ci.WANTED, hosted_ci.NOT_WANTED
+        self.assertEqual(answer(self.repo), "")
+        cases = {
+            "Wanted: hosted CI": wanted,
+            "- wanted: Hosted CI": wanted,
+            "* WANTED:  hosted ci ": wanted,
+            "1. Wanted: hosted CI": wanted,
+            "Not wanted: hosted CI": declined,
+            "- not wanted: Hosted CI (it costs money)": declined,
+            "Not wanted: browser tests, hosted CI": declined,
+            "Not wanted: tests\nWanted: hosted CI": wanted,  # a wish comes first
+            "Hosted CI is not wanted": "",
+            "Wanted: hosted CI for releases": "",
+            "Not wanted: hosted CI for releases": "",
+            "Not wanted: CI": "",
+        }
+        for lines, expected in cases.items():
+            self.write("ENVIRONMENT.md", f"# Environment\n\n{lines}\n")
+            self.assertEqual(answer(self.repo), expected, lines)
+        self.assertIsNone(hosted_ci.WANTED_RE.search("Not wanted: hosted CI"))
+
+    def test_hosted_ci_not_wanted_declines_no_check(self):
+        scan = runpy.run_path(
+            str(SCRIPT.parent.parent / "agentic-code-qa/repo_scan.py")
+        )
+        names = [
+            *scan["SCANS"],
+            *scan["TEXT_CHECKS"],
+            *(name for name, _ in scan["INTERFACE_TESTS"].values()),
+            scan["UI_CHECK"],
+            scan["PUSH_HOOK"],
+            "tests",
+            "linter for Python",
+            "type checker for Python",
+            "format for Python",
+            "lock file",
+            "Git",
+            "scripts/check",
+        ]
+        self.write("ENVIRONMENT.md", NOT_WANTED)
+        self.assertTrue(scan["is_declined"](self.repo, "hosted CI"))
+        for name in names:
+            self.assertFalse(scan["is_declined"](self.repo, name), name)
 
     def test_hosted_ci_github_remotes(self):
         github = runpy.run_path(str(SCRIPT))["github"]
@@ -233,12 +316,42 @@ class HostedCiTest(unittest.TestCase):
         ):
             self.assertIsNone(github(url), url)
 
-    def test_hosted_ci_check_refuses_a_push_that_gh_cannot_stop(self):
+    def test_hosted_ci_without_an_answer_asks_once_before_the_push(self):
+        self.gh(workflows=[flow(7, "ci.yml")])
+        for command in ("check", "off"):
+            code, out = self.cli(command)
+            self.assertEqual(code, 1, out)
+            lines = out.splitlines()
+            self.assertEqual(
+                lines[0],
+                "ask the user once before this push: it starts .github/workflows/ci.yml "
+                "on GitHub, and ENVIRONMENT.md does not say whether hosted CI is wanted "
+                "here",
+            )
+            self.assertIn("switch them off on GitHub (the default; they are", lines[1])
+            self.assertIn("off for everyone who uses the repository", lines[1])
+            self.assertIn("`Not wanted: hosted CI` or `Wanted: hosted CI`", lines[1])
+            self.assertIn(
+                "a repository that belongs to others, switch nothing", lines[2]
+            )
+            self.assertIn(
+                f"after a no, push without `hosted_ci.py {command}`", lines[2]
+            )
+            self.assertEqual(len(lines), 3, out)
+        self.assertEqual(self.switches(), [])
+        self.assertEqual(self.states(), {".github/workflows/ci.yml": "active"})
+
+    def test_hosted_ci_refuses_a_push_that_gh_cannot_stop(self):
         asks = "ask the user before this push: it starts .github/workflows/ci.yml on GitHub"
-        code, out = self.cli("check")
-        self.assertEqual(code, 1, out)
-        self.assertIn(asks, out)
-        self.assertIn("gh is not installed", out)
+        for environment in ("", NOT_WANTED):
+            self.write("ENVIRONMENT.md", environment)
+            for command in ("check", "off"):
+                code, out = self.cli(command)
+                self.assertEqual(code, 1, out)
+                self.assertIn(asks if environment else "ask the user once", out)
+                self.assertIn(
+                    "gh is not installed, so nothing can switch them off", out
+                )
         self.gh(logged_in=False)
         code, out = self.cli("check")
         self.assertEqual(code, 1, out)
@@ -246,30 +359,148 @@ class HostedCiTest(unittest.TestCase):
         self.assertIn("gh is not logged in for github.com", out)
         self.assertEqual(self.calls(), [["auth", "status", "--hostname", "github.com"]])
 
-    def test_hosted_ci_check_lets_a_push_go_that_gh_can_stop(self):
+    def test_hosted_ci_check_lets_a_push_go_where_it_is_not_wanted(self):
+        self.write("ENVIRONMENT.md", NOT_WANTED)
         self.gh()
         code, out = self.cli("check")
         self.assertEqual(code, 0, out)
-        self.assertIn(".github/workflows/ci.yml", out)
-        self.assertIn("hosted_ci.py stop", out)
+        self.assertIn(
+            "hosted CI is not wanted here: `hosted_ci.py off` switches "
+            ".github/workflows/ci.yml off on GitHub before the push",
+            out,
+        )
+        self.assertEqual(self.switches(), [])
+
+    def test_hosted_ci_not_wanted_switches_off_and_the_push_starts_nothing(self):
+        folder = ".github/workflows/"
+        self.write(folder + "release.yml", "on:\n  push:\n    tags: [v*]\n")
+        self.write(folder + "by-hand.yml", "on: workflow_dispatch\n")
+        self.write(folder + "new.yml", "on: pull_request\n")
+        self.write("ENVIRONMENT.md", NOT_WANTED)
+        dependabot = "dynamic/dependabot/dependabot-updates"
+        self.gh(
+            workflows=[
+                flow(7, "ci.yml"),
+                flow(8, "release.yml"),
+                flow(9, "by-hand.yml"),
+                flow(10, "old.yml", "disabled_manually"),
+                flow(11, dependabot),
+            ]
+        )
+        code, out = self.cli("off")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            out.splitlines(),
+            [
+                f"switched off {folder}ci.yml",
+                f"new to GitHub: {folder}new.yml; `hosted_ci.py stop` cancels its first "
+                "run and switches it off",
+                f"switched off {folder}release.yml",
+            ],
+        )
+        self.assertEqual(self.switches(), ["7/disable", "8/disable"])
+        # GitHub starts only the workflow that it did not know.
+        self.push(self.head)
+        code, out = self.cli("stop", "--wait", "0")
+        self.assertEqual(code, 0, out)
+        self.assertIn("cancelled run 500: workflow 500 (push)", out)
+        self.assertIn(f"switched off {folder}new.yml", out)
+        self.assertEqual(
+            self.cancels(), ["repos/owner/project/actions/runs/500/cancel"]
+        )
+        self.assertEqual(
+            self.states(),
+            {
+                f"{folder}ci.yml": "disabled_manually",
+                f"{folder}release.yml": "disabled_manually",
+                f"{folder}by-hand.yml": "active",
+                f"{folder}old.yml": "disabled_manually",
+                dependabot: "active",
+                f"{folder}new.yml": "disabled_manually",
+            },
+        )
+        # The next push starts nothing at all.
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "second")
+        head = git(self.repo, "rev-parse", "HEAD")
+        code, out = self.cli("off")
+        self.assertEqual((code, out), (0, ""))
+        self.push(head)
+        code, out = self.cli("stop", "--wait", "0")
+        self.assertEqual((code, out), (0, "no hosted run started\n"))
+
+    def test_hosted_ci_without_the_right_to_switch_off_cancels(self):
+        self.write("ENVIRONMENT.md", NOT_WANTED)
+        self.gh(workflows=[flow(7, "ci.yml")], deny=["disable"])
+        code, out = self.cli("off")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            out,
+            "could not switch off .github/workflows/ci.yml: gh: Must have admin rights "
+            "to Repository. (HTTP 403). `hosted_ci.py stop` cancels its runs after the "
+            "push instead: tell the user\n",
+        )
+        self.push(self.head)
+        code, out = self.cli("stop", "--wait", "0")
+        self.assertEqual(code, 0, out)
+        self.assertIn("cancelled run 500", out)
+        self.assertIn("could not switch off .github/workflows/ci.yml: gh: Must", out)
+        self.assertIn("Later pushes start it again: tell the user", out)
+        self.assertEqual(self.states(), {".github/workflows/ci.yml": "active"})
+        # Without the right to read the workflows, too.
+        self.gh(workflows=[flow(7, "ci.yml")], deny=["list"])
+        code, out = self.cli("off")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.startswith("could not read the workflows on GitHub (gh: "))
+        self.assertIn("so `hosted_ci.py stop` cancels the runs of this push", out)
+
+    def test_hosted_ci_keeps_the_workflow_that_was_asked_for_where_not_wanted(self):
+        release = ".github/workflows/release.yml"
+        self.write(release, "on:\n  push:\n    tags: [v*]\n")
+        self.write("ENVIRONMENT.md", NOT_WANTED)
+        workflows = [flow(7, "ci.yml"), flow(8, "release.yml", "disabled_manually")]
+        self.gh(workflows=workflows)
+        code, out = self.cli("off", "--keep", release)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"switched on {release}, which this task needs", out)
+        self.assertIn("switched off .github/workflows/ci.yml", out)
+        self.assertEqual(self.cli("off", "--keep", release), (0, f"kept {release}\n"))
+        self.push(self.head)
+        code, out = self.cli("stop", "--wait", "0", "--keep", release)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, "kept run 500: workflow 500 (push)\n")
+        self.assertEqual(self.cancels(), [])
+        self.assertEqual(self.states()[release], "active")
+        # It stays on until an `off` without it.
+        self.cli("off")
+        self.assertEqual(self.states()[release], "disabled_manually")
+        self.gh(workflows=workflows, deny=["enable"])
+        code, out = self.cli("off", "--keep", release)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"could not switch on {release}, which this task needs: gh:", out)
 
     def test_hosted_ci_check_and_stop_have_nothing_to_stop(self):
         cases = {
             "not on GitHub": ("https://gitlab.com/owner/project.git", "", CI),
             "hosted CI wanted": (GITHUB, "- Wanted: hosted CI\n", CI),
+            "wanted, also with a no": (GITHUB, f"{NOT_WANTED}Wanted: hosted CI\n", CI),
             "no workflow on push": (GITHUB, "", "on:\n  workflow_call:\n"),
         }
-        self.gh(runs={self.head: [run(1, self.head, 5)]})
+        self.gh(runs={self.head: [run(1, self.head, 5)]}, workflows=[flow(7, "ci.yml")])
+        said = {
+            "check": "no hosted run has to be stopped",
+            "off": "nothing has to be switched off",
+            "stop": "no hosted run has to be stopped",
+        }
         for case, (url, environment, ci) in cases.items():
             with self.subTest(case):
                 git(self.repo, "remote", "set-url", "origin", url)
                 self.write("ENVIRONMENT.md", environment)
                 self.write(".github/workflows/ci.yml", ci)
-                for command in ("check", "stop"):
+                for command, text in said.items():
                     code, out = self.cli(command)
                     self.assertEqual(code, 0, out)
                     self.assertEqual(len(out.splitlines()), 1, out)
-                    self.assertIn("no hosted run has to be stopped", out)
+                    self.assertIn(text, out)
         self.assertEqual(self.calls(), [])
 
     def test_hosted_ci_check_takes_the_remote_of_git_push(self):
@@ -322,6 +553,7 @@ class HostedCiTest(unittest.TestCase):
             f"repos/owner/project/actions/runs/{n}/cancel" for n in (11, 12, 21)
         ]
         self.assertEqual(self.cancels(), expected)
+        self.assertEqual(self.switches(), [], "only after Not wanted: hosted CI")
         listing = f"repos/owner/project/actions/runs?head_sha={head}&per_page=100"
         self.assertIn(["api", "--hostname", "github.com", listing], self.calls())
 
@@ -335,7 +567,7 @@ class HostedCiTest(unittest.TestCase):
             'else echo "hostname $2"; fi\n'
         )
         stand_in.chmod(0o755)
-        asks = "ask the user before this push"
+        asks = "ask the user once before this push"
         for url in (
             "git@github-work:owner/project.git",
             "ssh://git@github-work/owner/project.git",

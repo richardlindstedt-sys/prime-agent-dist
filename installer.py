@@ -2,7 +2,7 @@
 """Preview or install the portable setup, with internal bootstrap commands.
 
 Linux only. Preview and install require an existing .prime and do not download
-software. Bootstrap and serena install pinned tools under .local. Stop other
+software. Bootstrap, serena and web install pinned tools under .local. Stop other
 writers before changing the selected home; hostile concurrent changes are not
 supported.
 """
@@ -44,7 +44,7 @@ sys.modules["setup_lib"] = package
 package_spec.loader.exec_module(package)
 
 from setup_lib.core import SetupError
-from setup_lib import agent_bootstrap, direct_install, serena, version
+from setup_lib import agent_bootstrap, direct_install, serena, version, web
 
 
 def main(argv=None):
@@ -66,7 +66,7 @@ def main(argv=None):
                 action="store_true",
                 help="accepted for compatibility; stop other writers before installation",
             )
-    for name in ("bootstrap", "prepare-home", "serena"):
+    for name in ("bootstrap", "prepare-home", "serena", "web"):
         command = commands.add_parser(name, help="internal setup launcher command")
         command.add_argument("--home", required=True, help="absolute selected home")
     commands.add_parser("resolve-native", help="internal setup launcher command")
@@ -86,6 +86,12 @@ def main(argv=None):
             return 0
         if args.command == "serena":
             print(serena.install(args.home))
+            return 0
+        if args.command == "web":
+            status, warning = web.install(args.home)
+            print(status)
+            if warning:
+                print(warning, file=sys.stderr)
             return 0
         if args.command == "preview":
             result = direct_install.preview(args.home, payload)

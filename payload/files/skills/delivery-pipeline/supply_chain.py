@@ -77,9 +77,10 @@ A "Not wanted:" line of ENVIRONMENT.md that names the vulnerability scan leaves 
 packages out at a push. A vulnerability in a package of a Linux distribution that has
 no fix for it yet is listed but does not stop a check: no image can avoid it.
 
-`setup --github` also writes a workflow for GitHub, for a user who wants it. `setup
---hook` writes a hook that does this check, then runs all checks of the project,
-`scripts/check --full`, and lets Git LFS upload its files.
+`setup --github` also writes a workflow for GitHub, for a user who wants it, and says
+that ENVIRONMENT.md then needs the line `Wanted: hosted CI`. `setup --hook` writes a hook
+that does this check, then runs all checks of the project, `scripts/check --full`, and
+lets Git LFS upload its files.
 
 Exit code: 0 nothing found, 1 something to fix, 2 the check could not run.
 To update a scanner, change its version and take the new SHA-256 values from the
@@ -3194,6 +3195,13 @@ def setup(options: argparse.Namespace) -> int:
                 path.chmod(0o755)
             print(f"written: {name}")
             written = True
+    if options.github:
+        print(
+            "The workflow runs on GitHub only where the user wants hosted CI: unless "
+            "ENVIRONMENT.md says `Wanted: hosted CI`, add that line. It replaces a line "
+            "`Not wanted: hosted CI`; then `gh workflow enable <file>` switches on again "
+            "the workflows that were switched off."
+        )
     if not written:
         return code
     if options.no_next:

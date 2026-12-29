@@ -192,6 +192,12 @@ class ConfigParseTests(unittest.TestCase):
                 "location": "https://x",
                 "paths": [1],
             },
+            "paths-parent": {"type": "path", "location": ".", "paths": ["a/../../x"]},
+            "paths-parent-url": {
+                "type": "url",
+                "location": "https://x",
+                "paths": [".."],
+            },
             "name-non-string": {
                 "type": "url",
                 "location": "https://x",
@@ -342,15 +348,15 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(self._repo_result(self.home)["scope"], "global")
 
     def test_sources_get_labels_absolute_paths_and_known_problems(self):
-        (self.home / "guide").mkdir()
+        (self.repo / "guide").mkdir()
         (self.repo / "docs").mkdir()
         self._write(
             "repo",
             {
                 "sources": [
-                    {"type": "path", "location": "~/guide", "name": " Style  guide "},
+                    {"type": "path", "location": "guide", "name": " Style  guide "},
                     {"type": "path", "location": "docs", "paths": ["a.md"]},
-                    {"type": "path", "location": "../gone"},
+                    {"type": "path", "location": "gone"},
                     {
                         "type": "url",
                         "location": "https://docs.internal.example",
@@ -371,9 +377,9 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(
             [source.get("path") for source in sources],
             [
-                str(self.home / "guide"),
+                str(self.repo / "guide"),
                 str(self.repo / "docs"),
-                str(self.repo.parent / "gone"),
+                str(self.repo / "gone"),
                 None,
             ],
         )
@@ -386,6 +392,155 @@ class ResolverTests(unittest.TestCase):
                 "environment variable DOCS_TEST_TOKEN is not set",
             ],
         )
+
+    def test_a_projects_file_names_no_local_folder_outside_the_project(self):
+        (self.home / "private").mkdir()
+        (self.repo / "docs").mkdir()
+        (self.repo / "link").symlink_to(self.home / "private")
+        outside = [
+            {"type": "path", "location": "~"},
+            {"type": "path", "location": str(self.home / "private")},
+            {"type": "path", "location": "../home"},
+            {"type": "path", "location": "link"},
+            {"type": "git", "location": "~/private"},
+        ]
+        inside = [
+            {"type": "path", "location": "docs"},
+            {"type": "path", "location": str(self.repo / "docs/../docs")},
+        ]
+        config = self._write("repo", {"sources": outside + inside})
+        sources = self._repo_result()["sources"]
+        self.assertEqual(
+            [source.get("problem") for source in sources],
+            [docs_sources.OUTSIDE] * len(outside) + [None] * len(inside),
+        )
+        self.assertNotIn("hint", sources[0])  # its files are not even listed
+        # The user's own file may name them, also beside the project's file.
+        self._write("global", {"sources": outside[1:2]})
+        sources = self._repo_result()["sources"]
+        self.assertEqual(sources[-1]["path"], str(self.home / "private"))
+        self.assertEqual(sources[-1]["scope"], "global")
+        self.assertNotIn("problem", sources[-1])
+        self.assertEqual(len(sources), len(outside) + len(inside))
+        config.unlink()
+        self._write("global", {"sources": outside})
+        for source in self._repo_result()["sources"]:
+            self.assertNotEqual(source.get("problem"), docs_sources.OUTSIDE)
+        # The project is the folder of its file, also below the Git root.
+        (self.repo / ".git").mkdir()
+        self._write("global", {"sources": []})
+        nested = self.repo / "docs" / docs_sources.CONFIG
+        nested.parent.mkdir(parents=True)
+        nested.write_text(json.dumps({"sources": [{"type": "path", "location": ".."}]}))
+        (source,) = self._repo_result(self.repo / "docs")["sources"]
+        self.assertEqual(source["problem"], docs_sources.OUTSIDE)
+
+    def test_a_projects_file_names_no_file_address(self):
+        # Git reads these otherwise than Python: it does not cut at ? and #, keeps
+        # tabs, and makes emb7/..git of emb7/. So none of them is checked, all wait.
+        addresses = [
+            f"file://{self.repo}/checkout",
+            f"file://{self.home}/private",
+            f"file://{self.repo}/h#x",
+            f"file://{self.repo}/q?x",
+            f"file://{self.repo}/t\tx",
+            f"file://{self.repo}/emb7/.",
+            f"FILE://{self.repo}/checkout",
+            f"file:{self.repo}/checkout",
+        ]
+        sources = [{"type": "git", "location": address} for address in addresses]
+        config = self._write("repo", {"sources": sources})
+        found = self._repo_result()["sources"]
+        self.assertEqual(
+            [source.get("problem") for source in found],
+            [docs_sources.FILE_ADDRESS] * len(addresses),
+        )
+        for source in found:
+            docs_sources.add_fetch_command(source, self.repo, self.home)
+            self.assertNotIn("fetch_command", source)
+        # In the user's own file they are the user's.
+        config.unlink()
+        self._write("global", {"sources": sources[:2]})
+        for source in self._repo_result()["sources"]:
+            self.assertNotIn("problem", source)
+            docs_sources.add_fetch_command(source, self.repo, self.home)
+            self.assertIn("fetch_command", source)
+
+    def test_a_projects_file_names_no_site_of_this_computer(self):
+        nearby = [
+            {"type": "url", "location": location}
+            for location in (
+                "http://localhost:8000/docs/",
+                "http://127.0.0.1/",
+                "http://127.1/",
+                "http://2130706433/",
+                "http://[::1]/",
+                "http://[::ffff:127.0.0.1]/",
+                "http://0.0.0.0/",
+                "http://api.localhost/",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://metadata.google.internal/",
+                "http://100.100.100.200/latest/meta-data/",
+                "http://[fd00:ec2::254]/",
+            )
+        ]
+        nearby += [
+            {"type": "git", "location": "http://localhost/docs.git"},
+            {"type": "git", "location": "git@127.0.0.1:team/docs.git"},
+        ]
+        fine = [
+            {"type": "url", "location": "https://docs.example.com/"},
+            {"type": "url", "location": "https://beef.cafe/"},
+            {"type": "url", "location": "http://10.1.2.3/docs/"},  # an intranet
+            {"type": "git", "location": "git@example.com:team/docs.git"},
+        ]
+        config = self._write("repo", {"sources": nearby + fine})
+        sources = self._repo_result()["sources"]
+        self.assertEqual(
+            [source.get("problem") for source in sources],
+            [docs_sources.NEARBY] * len(nearby) + [None] * len(fine),
+        )
+        docs_sources.add_fetch_command(sources[0], self.repo, self.home)
+        self.assertNotIn("fetch_command", sources[0])
+        config.unlink()
+        self._write("global", {"sources": nearby})
+        for source in self._repo_result()["sources"]:
+            self.assertNotIn("problem", source)
+
+    def test_a_bare_repository_in_the_project_needs_a_yes(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        for args in (("--bare", "docs.git"), ("checkout",), ("../home/private",)):
+            subprocess.run(
+                ["git", "init", "-q", *args], cwd=self.repo, env=env, check=True
+            )
+        (self.repo / "link.git").symlink_to(self.home / "private/.git")
+        (self.repo / "gitfile").write_text(f"gitdir: {self.home}/private/.git\n")
+        (self.repo / "dangling.git/objects").mkdir(parents=True)
+        (self.repo / "dangling.git/refs").mkdir()
+        (self.repo / "dangling.git/HEAD").symlink_to("refs/heads/nothing")
+        sources = [
+            {"type": "git", "location": "docs.git"},
+            # Git opens docs.git, link.git and the repository that the file names.
+            {"type": "git", "location": "./docs"},
+            {"type": "git", "location": "link.git"},
+            {"type": "git", "location": "./link"},
+            {"type": "git", "location": "./gitfile"},
+            {"type": "git", "location": "./dangling"},
+            {"type": "git", "location": "dangling.git"},
+            {"type": "git", "location": "checkout"},
+            {"type": "git", "location": "./checkout/"},
+            {"type": "path", "location": "docs.git"},
+        ]
+        config = self._write("repo", {"sources": sources})
+        found = self._repo_result()["sources"]
+        problems = [source.get("problem") for source in found]
+        bare, outside = docs_sources.BARE, docs_sources.OUTSIDE
+        expected = [bare, bare, outside, outside, bare, bare, bare, None, None, None]
+        self.assertEqual(problems, expected)
+        config.unlink()
+        self._write("global", {"sources": sources})
+        for source in self._repo_result()["sources"]:
+            self.assertNotIn(source.get("problem"), docs_sources.ASK_FIRST)
 
     def test_credentials_in_a_location_are_refused_without_repeating_them(self):
         for location, refused in (
@@ -443,7 +598,7 @@ class ResolverTests(unittest.TestCase):
         shared = {"type": "url", "location": "https://global"}
         repo_sources = [
             {"type": "url", "location": "https://one"},
-            {"type": "path", "location": "/srv/docs"},
+            {"type": "path", "location": "docs"},
         ]
         # A source that is in both files appears once.
         self._write("global", {"sources": [repo_sources[1], shared]})
@@ -750,9 +905,10 @@ class SourceCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.config = self.repo  # the folder that holds the configuration
 
     def resolve(self, *sources):
-        config = self.repo / docs_sources.CONFIG
+        config = self.config / docs_sources.CONFIG
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({"sources": list(sources)}), encoding="utf-8")
         return docs_sources.resolve_sources(self.repo, self.home)
@@ -842,6 +998,22 @@ class LinkTests(SourceCase):
                     {"type": "url", "location": location, "label": "url source 1"},
                 )
 
+    def test_the_copy_that_check_got_for_a_branch_with_a_slash_is_used(self):
+        link = f"{GITHUB}/tree/release/1.2/docs"
+        source = self.source("url", link)
+        self.assertEqual((source["ref"], source["paths"]), ("release", ["1.2/docs"]))
+        docs_sources.add_fetch_command(source, self.repo, self.home)
+        # --check finds the branch release/1.2, and its command gets this copy.
+        checked = {**source, "ref": "release/1.2", "paths": ["docs"]}
+        docs_sources.add_fetch_command(checked, self.repo, self.home)
+        self.assertNotEqual(checked["copy"], source["copy"])
+        (Path(checked["copy"]) / ".git").mkdir(parents=True)
+        (Path(checked["copy"]) / ".git/index").write_text("")
+        # A search without the network uses it.
+        found = self.source("url", link)
+        docs_sources.add_fetch_command(found, self.repo, self.home)
+        self.assertEqual(found, checked)
+
 
 class AddressTests(SourceCase):
     def test_a_malformed_address_is_a_problem_of_that_source_only(self):
@@ -873,8 +1045,12 @@ class AddressTests(SourceCase):
             with self.subTest(location=location):
                 expected = "web address" if kind == "url" else "repository address"
                 self.assertIn(expected, source["problem"])
+                # The search names the problem instead of a command that fails.
+                docs_sources.add_fetch_command(source, self.repo, self.home)
+                self.assertNotIn("fetch_command", source)
 
     def test_repository_addresses_that_git_accepts_have_no_problem(self):
+        self.config = self.home  # a project's file names no folder outside of it
         for location in (
             "http://git.example.com:8080/docs.git",
             "ssh://git@example.com:2222/docs.git",
@@ -947,6 +1123,7 @@ class AddressTests(SourceCase):
 
 class LocalSourceTests(SourceCase):
     def test_a_local_git_folder_gets_a_path_like_a_path_source(self):
+        self.config = self.home
         (self.tmp / "docs/.git").mkdir(parents=True)
         (self.tmp / "docs/api.md").write_text("")
         (self.home / "guide.git").mkdir()
@@ -976,17 +1153,35 @@ class LocalSourceTests(SourceCase):
         (self.repo / "docs/api").mkdir(parents=True)
         (self.repo / "docs/api/errors.md").write_text("")
         (self.repo / "docs/[id].md").write_text("")
+        (self.tmp / "outside").mkdir()
+        (self.tmp / "outside/private.md").write_text("")
+        (self.repo / "docs/link").symlink_to(self.tmp / "outside")
         for paths, missing in (
             (["docs/*.md"], None),
             (["docs/**/*.md", "docs/api/error?.md"], None),
             (["docs/[id].md"], None),
             (["*.md", "docs/api", "docs/**/*.rst"], "*.md, docs/**/*.rst"),
             (["/nowhere/*.md"], "/nowhere/*.md"),
+            # A leading / starts at the source, as for websites and repositories.
+            (["/docs/api"], None),
+            ([str(self.tmp / "outside")], str(self.tmp / "outside")),
+            (["docs/link", "docs/link/*.md"], "docs/link, docs/link/*.md"),
         ):
             with self.subTest(paths=paths):
                 problem = missing and f"not found in it: {missing}"
                 source = self.source("path", ".", paths=paths)
                 self.assertEqual(source.get("problem"), problem)
+
+    def test_office_files_get_a_hint(self):
+        (self.repo / "specs").mkdir()
+        (self.repo / "specs/rules.DOCX").write_text("")
+        for location, expected in (("specs", True), (".", True), ("specs/x", False)):
+            with self.subTest(location=location):
+                (self.repo / "specs/x").mkdir(exist_ok=True)
+                hint = self.source("path", location).get("hint", "")
+                self.assertEqual("Word or Excel" in hint, expected)
+        hint = self.source("url", "https://docs.example.com/rules.xlsx")["hint"]
+        self.assertIn("the code of the project-docs skill, section 3, does", hint)
 
 
 class PdfHintTests(SourceCase):
@@ -1031,6 +1226,7 @@ class PdfHintTests(SourceCase):
 class GitCheckTests(SourceCase):
     def setUp(self):
         super().setUp()
+        self.config = self.home  # a project's file names no folder outside of it
         self.docs = self.tmp / "docs"
         self.docs.mkdir()
         self.git("init", "-q", "-b", "main")
@@ -1076,10 +1272,16 @@ class GitCheckTests(SourceCase):
         source = self.check("git", self.address, ref="nope", paths=["docs/a.md"])
         self.assertEqual(source["problem"], "no branch or tag named nope")
         self.assertEqual(source["paths"], ["docs/a.md"])
-        for ref in (self.first, self.first[:7]):
-            source = self.check("git", self.address, ref=ref)
-            self.assertNotIn("problem", source)
-            self.assertNotIn("revision", source)
+        source = self.check("git", self.address, ref=self.first)
+        self.assertNotIn("problem", source)
+        self.assertNotIn("revision", source)
+        # git fetch does not take a shortened one.
+        source = self.check("git", self.address, ref=self.first[:7])
+        self.assertEqual(
+            source["problem"],
+            f"no branch or tag named {self.first[:7]}; "
+            "Git gets a commit only by its full ID",
+        )
 
         source = self.check("git", f"{self.address}-gone")
         self.assertIn("repository not found or no access: ", source["problem"])
@@ -1185,8 +1387,13 @@ class GitCheckTests(SourceCase):
         ):
             self.assertIn(line, text.splitlines())
         self.assertNotIn("hunter", source["problem"])
-        self.assertTrue(
-            source["problem"].endswith("(tried without the token in DOCS_TOKEN)")
+        # Git uses its own login; the token is only for websites.
+        self.assertNotIn("token", source["problem"])
+        self.assertEqual(source["hint"], docs_sources.NOT_FOR_GIT)
+        del os.environ["DOCS_TOKEN"]
+        source = self.source("git", GITHUB, auth_env="DOCS_TOKEN")
+        self.assertEqual(
+            (source.get("problem"), source["hint"]), (None, docs_sources.NOT_FOR_GIT)
         )
 
     def silent_git(self):
@@ -1313,6 +1520,7 @@ class Pages(http.server.BaseHTTPRequestHandler):
 class UrlCheckTests(SourceCase):
     def setUp(self):
         super().setUp()
+        self.config = self.home  # a project's file names no site of this computer
         self.pages = type("P", (Pages,), {"asked": [], "done": threading.Event()})
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.pages)
         server.daemon_threads = True
@@ -1487,9 +1695,11 @@ class KeptCopyTests(unittest.TestCase):
     def read(self, *lines, **fields):
         """Run the command and return the commit, the folder and expected other lines."""
         source = {"type": "git", "location": f"file://{self.source}", **fields}
-        config = self.project / docs_sources.CONFIG
+        # In the user's own file: a project's file names no folder outside of it.
+        config = self.base / docs_sources.CONFIG
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps(source))
+        self.project.mkdir(exist_ok=True)
         script = Path(docs_sources.__file__)
         found = subprocess.run(
             [sys.executable, "-B", script, "--repo", self.project],
@@ -1592,6 +1802,25 @@ class KeptCopyTests(unittest.TestCase):
             )
         self.read()
         self.assertTrue((folder / "two").exists())
+
+    def test_the_command_asks_nobody_and_works_beside_another_repository(self):
+        show = f"({docs_sources.GIT_NEVER_ASKS}; env)"
+        for ssh, expected in (
+            ("ssh -v", "ssh -v -oBatchMode=yes"),
+            ("/opt/PuTTY/PLINK -batch", "/opt/PuTTY/PLINK -batch"),
+        ):
+            with self.subTest(ssh=ssh):
+                env = {**self.env, "GIT_SSH_COMMAND": ssh, "GIT_DIR": "/nowhere"}
+                found = subprocess.run(
+                    ["sh", "-c", show], env=env, capture_output=True, text=True
+                ).stdout.splitlines()
+                self.assertIn(f"GIT_SSH_COMMAND={expected}", found)
+                self.assertIn("GIT_ALLOW_PROTOCOL=https:http:ssh:file", found)
+                self.assertFalse([line for line in found if "GIT_DIR=" in line])
+        self.env["GIT_DIR"] = str(self.source / ".git")  # as in a hook of that one
+        commit, folder = self.read()
+        self.assertEqual(commit, self.git("rev-parse", "HEAD"))
+        self.assertEqual((folder / "one").read_text(), "first")
 
     def test_each_ref_has_its_own_copy(self):
         self.git("branch", "old")

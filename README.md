@@ -12,6 +12,9 @@ It installs rules, skills, scripts, roles for subagents and settings below
   result reviewed before it calls it finished.
 - **UI testing:** it runs web pages in a real browser and terminal programs in a real
   terminal, uses them and looks at pictures of them, without a window or your help.
+- **Web search:** the agent searches the web and reads pages, also pages that need
+  JavaScript or check for bots, with two servers on your computer: no hosted service
+  and no key.
 - **Documentation:** name a website, Git repository, folder or PDF file, and the agent
   searches and follows it.
 - **Script library:** steps that come back become tested scripts for all your
@@ -32,9 +35,9 @@ It installs rules, skills, scripts, roles for subagents and settings below
 
 You need Linux x86_64 or aarch64 with glibc 2.35 or later, Bash, CPython 3.11 or
 later, and a normal user account. Use a normal terminal, not a Prime Agent
-session. On WSL, work on the Linux filesystem. It is in use on WSL 2 with
-Ubuntu 26.04; WSL 1, aarch64 and systems with SELinux such as Fedora have not been
-tested.
+session. On Windows, use WSL 2 and work on its Linux filesystem; WSL 1 is not supported. A
+clean install was tested on WSL 2 with Ubuntu 26.04 on 2026-12-29; aarch64 and
+systems with SELinux such as Fedora have not been tested.
 
 ```sh
 tar -xzf prime-agent-setup.tar.gz
@@ -70,7 +73,7 @@ Setup shows one line per step and prints the output of a step that fails.
 3. **Running sessions.** After you confirm, stops every Prime Agent session of
    your user with `prime-agent shutdown --force`. Active work is interrupted and
    not resumed; transcripts stay.
-4. **The harness.** Writes the packaged files, [settings](docs/SETTINGS.md) and
+4. **The harness.** Writes the packaged files, [settings](docs/SETTINGS.md) and <!-- link-check: ignore -->
    harness entries below `~/.prime/agent`, and removes what older versions of
    this setup left there. A leftover that you changed is kept and named.
 5. **Serena 2.1.0**, for code navigation. Downloads it and its packages from PyPI
@@ -80,11 +83,20 @@ Setup shows one line per step and prints the output of a step that fails.
    only a warning, because everything else works without it. Language servers that
    Serena downloads later go into the same folder. A Serena that you installed
    yourself and `~/.serena` stay untouched.
-6. **agent-browser 0.45.1**, when there is a browser. Downloads this one program
+6. **Web search**: duckduckgo-mcp-server 0.8.0 and Scrapling 0.5.4 with their
+   packages from PyPI (60 packages, about 110 MB download, 320 MB installed, each
+   checked against a hash in this archive), and Chrome for Testing 161.0.8219.4 from
+   Playwright's download server (218 MB, checked against its size and SHA-256 before
+   it is unpacked), into `~/.local/share/prime-agent-web`. Setup then starts both
+   servers once as Prime Agent does, and checks that the browser starts. It never
+   uses `sudo` for this: when the browser lacks system libraries, a warning names
+   them, and searching works without the browser. Any other failure is only a warning
+   too. A second run with unchanged pins does nothing.
+7. **agent-browser 0.45.1**, when there is a browser. Downloads this one program
    (about 26 MB, checked against a hash) into `~/.local/share/agent-browser`, with a
    link in `~/.local/bin`, because no system has a package of it. A failure is only a
    warning; the agent can install it later.
-7. **Old histories.** Deletes saved sessions whose project folder was deleted, as
+8. **Old histories.** Deletes saved sessions whose project folder was deleted, as
    described below.
 
 At the end, setup tells you if you have to log out and in again, for example to
@@ -112,7 +124,7 @@ for you to look at. Is something urgent or tiny? Say "without a review".
 - **There is no backup and no undo.** Setup replaces packaged files
   and harness entries with the same kind and ID. Other files, settings
   and entries, and your login, stay. The first update from version 0.7.0 or older sets
-  the values in [settings](docs/SETTINGS.md) once more. Copy `~/.prime/agent` first if you changed
+  the values in [settings](docs/SETTINGS.md) once more. Copy `~/.prime/agent` first if you changed <!-- link-check: ignore -->
   packaged files that you want to keep. An `AGENTS.md` that you
   wrote yourself is moved to `~/.prime/agent/APPEND_SYSTEM.md`, which Prime Agent
   reads as well. Put your own rules there; no update touches them. Text that you add
@@ -142,6 +154,19 @@ for you to look at. Is something urgent or tiny? Say "without a review".
 - **To remove Serena,** delete `~/.local/share/prime-agent-serena` and the entry
   `mcpServers.serena` in `~/.prime/agent/settings.json`. The next setup run
   installs both again.
+- **Web search sends data out.** Search words go to DuckDuckGo, or to Bing when
+  DuckDuckGo blocks or finds nothing, and opened pages are fetched from their sites, from your IP
+  address. While it runs, the browser also contacts Google by itself, as Chrome does. Sites' terms may forbid automated
+  access; you are responsible for how the agent uses it. The browser runs without
+  Chromium's sandbox.
+- **Internal servers and proxies.** The web servers read internal servers by DNS name,
+  trust the CA certificates of the system, and use a proxy only when you add it to
+  their entries in `~/.prime/agent/settings.json` (README, Web search). The browser
+  accepts any certificate; `make_request` checks them against the system's store.
+- **To switch web search off,** set `"enabled": false` in `mcpServers.duckduckgo`
+  and `mcpServers.scrapling` in `~/.prime/agent/settings.json`; setup keeps it, but
+  still installs and updates `~/.local/share/prime-agent-web`. To remove it, delete
+  that folder and both entries; the next setup run installs them again.
 
 ## Preview
 
@@ -182,7 +207,8 @@ disappears together with its drive looks like a deleted folder.
 
 The cleaner also deletes these leftovers, by the same rules for deleted projects:
 
-- copies of documentation sources in `~/.cache/prime-agent-docs`, once every project
+- copies of documentation sources in `~/.cache/prime-agent-docs`, or in
+  `$XDG_CACHE_HOME/prime-agent-docs` when that is an absolute path, once every project
   that used them was deleted. Copies of sources in `~/.prime/agent/docs-source.json`,
   your list for all projects, stay, also when nothing used them yet. The cleaner never
   changes a list of sources;
@@ -224,10 +250,10 @@ share `~/.prime` with such a container, or run setup with those paths present.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE.md): free for personal use and other
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free for personal use and other <!-- link-check: ignore -->
 noncommercial purposes. Commercial use needs a separate license; ask in the
 [issues](https://github.com/richardlindstedt-sys/prime-agent-dist/issues).
-[THIRD-PARTY.md](THIRD-PARTY.md) names the software that setup downloads, which has
+[THIRD-PARTY.md](THIRD-PARTY.md) names the software that setup downloads, which has <!-- link-check: ignore -->
 its own licenses.
 
 What the setup puts into your repositories is free for everyone, also at work:

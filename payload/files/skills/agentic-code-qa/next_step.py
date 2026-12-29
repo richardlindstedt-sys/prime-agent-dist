@@ -1981,7 +1981,8 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
 
     `scan` looks for secrets. It is left out when the hook or the check that runs now has
     one: one that only hosted CI runs, or a hook that is off, is too late. Workflows on
-    GitHub that the push would start are stopped after it, unless they are wanted."""
+    GitHub that the push would start are switched off before it or stopped after it,
+    unless they are wanted."""
     ran = "The checks of this task ran on these files: do not repeat them"
     ask = "Does the project require other checks before a push? Run those."
     first, check = [], ""
@@ -2016,47 +2017,74 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
             "too: say so in the final answer."
         )
     command = " && ".join([*first, f"git push {push}"])
-    if hosted := task.attempt([], _workflows, task.root):
+    hosted, said = task.attempt(([], ""), _workflows, task.root, remote)
+    if hosted:
         where = f"--remote {_word(remote)}"
         kept = [path for path in hosted if path in task.hosted_ci]
         keep = "".join(f" --keep {shlex.quote(path)}" for path in kept)
+        before = f"off {where}{keep}" if said else f"check {where}"
         stop = f"{HOSTED_CMD} stop HEAD {where}{keep}"
-        command = f"{HOSTED_CMD} check {where} && {command} && {stop}"
-        do.append(_hosted_point(task, hosted, kept))
+        command = f"{HOSTED_CMD} {before} && {command} && {stop}"
+        do.append(_hosted_point(task, hosted, kept, said))
     if Path.cwd().resolve() != task.root.resolve():  # or it pushes another repository
         command = f"(cd {_word(str(task.root))} && {command})"
     return [*do, f"`{command}`"]
 
 
-def _hosted_point(task: Task, hosted: list[str], kept: list[str]) -> str:
-    """What the push does with the workflows on GitHub that it starts."""
+def _hosted_point(task: Task, hosted: list[str], kept: list[str], said: str) -> str:
+    """What the push does with the workflows on GitHub that it starts. `said` is the
+    answer of the user in ENVIRONMENT.md, "" before the question."""
+    if not said:
+        return (
+            f"This push would start {_files(hosted)} on GitHub, and ENVIRONMENT.md does "
+            "not say whether hosted CI is wanted here, so the command below stops at "
+            "once. Ask the user once, best in the opening message, so that the answer "
+            "goes into the commit: switch them off on GitHub (the default; they are "
+            "then off for everyone who uses the repository) or let them run? Write the "
+            "answer into ENVIRONMENT.md, `Not wanted: hosted CI` or `Wanted: hosted CI`, "
+            "and take the next step again. In a repository that belongs to others, or "
+            "when nobody can answer, switch nothing off and write nothing: ask whether "
+            "they may run, if somebody can answer; after a no, or without an answer, run "
+            "the command without its first part (`hosted_ci.py check ... &&`), and its "
+            "`stop` cancels their runs; after a yes, also without `stop`. Does `stop` "
+            "name a run that it could not cancel? Tell the user."
+        )
     stopped = [path for path in hosted if path not in kept]
-    said = f"This push would start {_files(hosted)} on GitHub. After it, the command "
-    said += f"below cancels {_files(stopped) or 'none of them'}"
+    text = (
+        f"ENVIRONMENT.md says `{said}`, so before the push the command below switches "
+        f"off on GitHub the workflows that the push would start: "
+        f"{_files(stopped) or 'none'}"
+    )
     if kept:
-        said += f" and keeps {_files(kept)}, which this task needs (`--hosted-ci`)"
-    said += "."
+        text += (
+            f". It keeps {_files(kept)}, which this task needs (`--hosted-ci`), and "
+            "switches it on if it is off; it stays on until a push without it"
+        )
+    text += "."
     if unknown := [path for path in task.hosted_ci if path not in hosted]:
-        said += (
+        text += (
             f" `--hosted-ci` names {_files(unknown)}, which this push does not start: "
             "check the path."
         )
     return (
-        f"{said} Hosted CI runs only when the user asked for it in this repository "
-        "(`Wanted: hosted CI` in ENVIRONMENT.md keeps that answer, and then all "
-        "workflows run), or for the one workflow that a requested result needs, such "
-        "as a release: then take the next step with `--hosted-ci <its path>`, which is "
-        "remembered for the task. Does the check say to ask the user, or can it not "
-        "tell (exit 2)? Ask the user before the push. Does `stop` name a run that it "
-        "could not cancel? Tell the user."
+        f"{text} After the push, `stop` cancels the run of a workflow that GitHub did "
+        "not know yet, and switches that off too. Does a result that the user asked "
+        "for, such as a release, need one of them? Take the next step with "
+        "`--hosted-ci <its path>`, which is remembered for the task. Does `off` say "
+        "that it could not switch one off? Then `stop` cancels its runs: tell the "
+        "user. Does it say to ask the user, or can it not tell (exit 2)? Ask before "
+        "the push. Does `stop` name a run that it could not cancel? Tell the user."
     )
 
 
-def _workflows(root: Path) -> list[str]:
-    """The workflows on GitHub that a push starts and that nobody wants here."""
+def _workflows(root: Path, remote: str) -> tuple[list[str], str]:
+    """The workflows on GitHub that a push to this remote starts, unless the user wants
+    them, and the answer that ENVIRONMENT.md keeps (`hosted_ci.py`)."""
     hosted = runpy.run_path(str(HOSTED_SCRIPT))
-    found: list[str] = [] if hosted["wanted"](root) else hosted["workflows"](root)
-    return found
+    found = hosted["target"](root, None if remote == "<remote>" else remote)
+    if isinstance(found, str):
+        return [], ""
+    return hosted["workflows"](root), found[2]
 
 
 def committed_step(task: Task, commit: str) -> Step:
@@ -2549,8 +2577,8 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         metavar="WORKFLOW",
         help="A workflow on GitHub that the push lets run, because a requested result "
-        "needs it, such as a release (.github/workflows/<file>; repeatable). It is "
-        "remembered for the contract",
+        "needs it, such as a release (.github/workflows/<file>; repeatable), also where "
+        "hosted CI is not wanted. It is remembered for the contract",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON")
     args = parser.parse_args(argv)

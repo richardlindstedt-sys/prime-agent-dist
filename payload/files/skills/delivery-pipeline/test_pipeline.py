@@ -181,6 +181,13 @@ class PipelineTest(unittest.TestCase):
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
+        # The libraries of this computer do not matter: ICU is there.
+        self.cache = self.temp / "ld.so.cache"
+        self.cache.write_text("/usr/lib/libicuuc.so.78\0", encoding="utf-8")
+        scan = pipeline.SCAN["without_icu"].__globals__  # the scan's own globals
+        patch = mock.patch.dict(scan, {"LOADER_CACHE": str(self.cache)})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def write(self, files: dict[str, str], root: Path | None = None) -> None:
         for name, text in files.items():
@@ -1026,6 +1033,32 @@ class RunnerTest(PipelineTest):
         code, text = self.check('"one", "nowhere-to-find -x", FAST')
         self.assertEqual(code, 1)
         self.assertIn("nowhere-to-find is not installed. Run `npm ci`", text)
+
+    def test_on_wsl_no_check_runs_the_tools_of_windows(self) -> None:
+        found: dict[str, object] = {"__name__": "check", "__file__": "scripts/check"}
+        exec(pipeline.CHECK.replace("@CHECKS@", ""), found)  # our own template
+        linux = ["/usr/bin", "/mnt/data/bin", "/home/me/.local/bin"]
+        windows = [
+            "/mnt/c/Windows/system32",
+            "/mnt/c/Program Files/PowerShell/7",
+            "/mnt/d",
+        ]
+        os.environ["PATH"] = os.pathsep.join([linux[0], *windows, *linux[1:]])
+        for release, kept in (
+            ("6.18.58.1-microsoft-standard-WSL2", linux),
+            ("6.12.9-arch1-1", [linux[0], *windows, *linux[1:]]),
+        ):
+            with self.subTest(release=release):
+                with mock.patch("platform.release", return_value=release):
+                    self.assertEqual(found["own_path"]().split(os.pathsep), kept)
+        with (
+            mock.patch(
+                "platform.release", return_value="5.15.1-microsoft-standard-WSL2"
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            found["main"]([])
+        self.assertEqual(os.environ["PATH"], os.pathsep.join(linux))
 
     def test_a_tool_that_only_prints(self) -> None:
         for output, code in (("", 0), ("shop.go", 1)):
@@ -2717,11 +2750,21 @@ class SetupTest(PipelineTest):
             text,
         )
         self.assertIn("install Pester, which the checks need", text)
+        self.assertNotIn("ICU", text)
         with mock.patch.dict(os.environ, {"PATH": f"/usr/bin{os.pathsep}/bin"}):
             text = self.setup_text()
         for tool in tools:
             self.assertIn(f"install {tool}, which the checks need: ", text)
         self.assertFalse(log.exists())
+        self.cache.write_text("/usr/lib/libz.so.1\0", encoding="utf-8")
+        text = self.setup_text()
+        # Once for PowerShell, Bicep and .NET, before the packages.
+        self.assertEqual(text.count("install the ICU library"), 1)
+        self.assertIn(
+            ". install the ICU library, without which .NET programs such as pwsh and "
+            "bicep do not start: system package `libicuNN` on Ubuntu and Debian ",
+            text,
+        )
 
     def test_setup_new_languages_text_checks(self) -> None:
         self.write({"scripts/check_text.py": pipeline.TEXT})

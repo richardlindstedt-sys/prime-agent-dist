@@ -7,6 +7,7 @@ Other Prime Agent processes and configuration writers should be stopped.
 import json
 import os
 from dataclasses import dataclass
+from typing import Any
 from uuid import uuid4
 from pathlib import Path
 
@@ -42,7 +43,16 @@ UNUSED = {
 }
 # The shell fills in the home folder, so the entry is the same for every user.
 # The first start can take a while, because Serena downloads language servers.
-SERVERS = {
+# Prime Agent passes on only HOME, PATH and TMPDIR, so other variables go into the
+# shell command. The web servers trust the CA certificates of the system, a
+# company's own included, instead of only those that come with their packages.
+# Getting past a bot filter can take a minute.
+SYSTEM_CAS = (
+    "for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt"
+    ' /etc/ssl/ca-bundle.pem; do [ -r "$f" ] && export SSL_CERT_FILE="$f" && break;'
+    " done; "
+)
+SERVERS: dict[str, dict[str, Any]] = {
     "serena": {
         "type": "stdio",
         "command": "/bin/sh",
@@ -52,7 +62,32 @@ SERVERS = {
         ],
         "startupTimeoutMs": 60000,
         "callTimeoutMs": 300000,
-    }
+    },
+    "duckduckgo": {
+        "type": "stdio",
+        "command": "/bin/sh",
+        "args": [
+            "-c",
+            SYSTEM_CAS
+            + 'exec "$HOME/.local/share/prime-agent-web/venv/bin/duckduckgo-mcp-server"'
+            " --parse-mode markdown",
+        ],
+        "startupTimeoutMs": 30000,
+        "callTimeoutMs": 60000,
+    },
+    "scrapling": {
+        "type": "stdio",
+        "command": "/bin/sh",
+        "args": [
+            "-c",
+            'export PLAYWRIGHT_BROWSERS_PATH="$HOME/.local/share/prime-agent-web/browsers"'
+            ' SCRAPLING_STATE_DIR="$HOME/.local/share/prime-agent-web/state"; '
+            + SYSTEM_CAS
+            + 'exec "$HOME/.local/share/prime-agent-web/venv/bin/scrapling-mcp"',
+        ],
+        "startupTimeoutMs": 30000,
+        "callTimeoutMs": 120000,
+    },
 }
 STATE = "harness/harness_state.json"
 CLEANUP_TARGET = ".local/bin/prime-agent-clean"

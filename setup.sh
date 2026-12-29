@@ -243,7 +243,7 @@ case ${BASH_SOURCE[0]} in
 esac
 [[ -n $root ]] || root=/
 root=$(CDPATH='' cd -P -- "$root" && pwd -P) || fail 'cannot locate the installer'
-[[ -f $root/installer.py && -r $root/installer.py && -f $root/cleanup.py && -r $root/cleanup.py && -d $root/setup_lib && -d $root/serena && -d $root/payload/files && -d $root/payload/harness && -r $root/payload/manifest.json ]] || fail 'installer files are missing'
+[[ -f $root/installer.py && -r $root/installer.py && -f $root/cleanup.py && -r $root/cleanup.py && -d $root/setup_lib && -d $root/serena && -d $root/web && -d $root/payload/files && -d $root/payload/harness && -r $root/payload/manifest.json ]] || fail 'installer files are missing'
 "$python" -I -B -c 'import json, sys; sys.exit(0 if sys.implementation.name == "cpython" and sys.version_info >= (3, 11) and sys.platform.startswith("linux") else 1)' || fail 'Linux and CPython 3.11 or later are required'
 
 trap cleanup EXIT
@@ -498,6 +498,14 @@ if spin 'Installing Serena (code navigation)' "$python" -I -B "$root/installer.p
     ok 'Serena ready (code navigation)'
 else
     warn 'Serena (code navigation) was not installed; Prime Agent works without it. Run setup again to retry'
+    step_output
+fi
+# The same holds for web search; a browser that lacks system libraries is a warning too.
+if spin 'Installing web search (about 750 MB once)' "$python" -I -B "$root/installer.py" web --home "$HOME"; then
+    ok 'Web search ready (search, web pages and a browser)'
+    [[ ! -s $work/err ]] || warn "$(<"$work/err")"
+else
+    warn 'Web search was not installed; Prime Agent works without it. Run setup again to retry'
     step_output
 fi
 # Without a browser there is nothing to do yet: Prime Agent offers it when it needs one.

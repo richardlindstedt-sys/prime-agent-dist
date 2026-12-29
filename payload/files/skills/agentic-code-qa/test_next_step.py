@@ -2423,21 +2423,40 @@ class PushTests(StepBase):
         ahead = self.sh("cd ../other && git rev-list --count up/main..HEAD")
         self.assertEqual(ahead, "1\n")
 
+    def on_github(self) -> None:
+        """The pushes of this clone go to GitHub, as far as next_step.py sees, and a
+        stand-in for gh that is not logged in keeps every call away from there."""
+        self.sh("git remote set-url --push up https://github.com/owner/project.git")
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "gh").write_text(f'#!/bin/sh\necho "$*" >> {self.tmp}/gh\nexit 1\n')
+        (bin_dir / "gh").chmod(0o755)
+        path = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+
     def test_hosted_ci_runs_only_when_asked(self) -> None:
         self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
         self.write(".github/workflows/by-hand.yml", "on: workflow_dispatch\n")
         self.sh("git add -A && git commit -qm workflows")
         first = self.committed()
         hosted = f"{SKILLS}/version-control-workflows/hosted_ci.py"
-        said = "\n".join(first["do"])
+        # The remote is not on GitHub.
+        self.assertNotIn("hosted_ci.py", "\n".join(first["do"]))
+        self.on_github()
+        step = self.step("--contract", "task")
+        said = "\n".join(step["do"])
         self.assertIn(
-            "This push would start .github/workflows/ci.yml on GitHub. After it, the "
-            "command below cancels .github/workflows/ci.yml.",
+            "This push would start .github/workflows/ci.yml on GitHub, and "
+            "ENVIRONMENT.md does not say whether hosted CI is wanted here, so the "
+            "command below stops at once. Ask the user once, best in the opening "
+            "message",
             said,
         )
-        self.assertIn("or can it not tell (exit 2)? Ask the user before the push", said)
+        self.assertIn("then off for everyone who uses the repository", said)
+        self.assertIn("In a repository that belongs to others, or when nobody", said)
         self.assertNotIn("by-hand.yml", said)
-        command = first["do"][-1]
+        command = step["do"][-1]
         self.assertTrue(command.startswith(f"`{hosted} check --remote up && "), command)
         self.assertTrue(
             command.endswith(
@@ -2445,13 +2464,30 @@ class PushTests(StepBase):
             ),
             command,
         )
+        # Its first part stops the push until ENVIRONMENT.md has the answer.
+        self.push(step, expect=1)
+        self.assertFalse(self.pushed())
+        # The user does not want hosted CI here.
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\n- Not wanted: hosted CI\n")
+        step = self.step("--contract", "task")
+        self.assertIn(
+            "ENVIRONMENT.md says `Not wanted: hosted CI`, so before the push the command "
+            "below switches off on GitHub the workflows that the push would start: "
+            ".github/workflows/ci.yml. After the push, `stop` cancels",
+            step["do"][-2],
+        )
+        command = step["do"][-1]
+        self.assertTrue(command.startswith(f"`{hosted} off --remote up && "), command)
+        self.assertTrue(command.endswith(f" && {hosted} stop HEAD --remote up`"))
         # The user wants hosted CI in this repository.
         self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\n- Wanted: hosted CI\n")
         self.assertNotIn(
             "hosted_ci.py", "\n".join(self.step("--contract", "task")["do"])
         )
+        calls = (self.tmp / "gh").read_text()
+        self.assertEqual(calls, "auth status --hostname github.com\n", "of the check")
         (self.repo / "ENVIRONMENT.md").unlink()
-        # This remote is not on GitHub, so both commands let the push go.
+        self.sh("git config --unset remote.up.pushurl")
         self.push(first)
         self.assertTrue(self.pushed())
 
@@ -2460,16 +2496,27 @@ class PushTests(StepBase):
         self.write(".github/workflows/release.yml", "on: [push]\njobs: {}\n")
         self.sh("git add -A && git commit -qm workflows")
         self.committed()
+        self.on_github()
         release = ".github/workflows/release.yml"
         hosted = f"{SKILLS}/version-control-workflows/hosted_ci.py"
-        stop = f"{hosted} stop HEAD --remote up --keep {release}`"
+        keep = f"--remote up --keep {release}"
+        # Before the question, too, the command keeps it after the push.
+        step = self.step("--contract", "task", "--hosted-ci", release)
+        self.assertTrue(step["do"][-1].startswith(f"`{hosted} check --remote up && "))
+        self.assertTrue(step["do"][-1].endswith(f" && {hosted} stop HEAD {keep}`"))
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\nNot wanted: hosted CI\n")
         for options in (("--hosted-ci", release), ()):  # it is remembered
             step = self.step("--contract", "task", *options)
             self.assertEqual(step["step"], "push")
-            self.assertTrue(step["do"][-1].endswith(f" && git push up main && {stop}"))
+            command = step["do"][-1]
+            self.assertTrue(command.startswith(f"`{hosted} off {keep} && "), command)
+            self.assertTrue(
+                command.endswith(f" && git push up main && {hosted} stop HEAD {keep}`")
+            )
             self.assertIn(
-                "the command below cancels .github/workflows/ci.yml and keeps "
-                f"{release}, which this task needs (`--hosted-ci`).",
+                "the push would start: .github/workflows/ci.yml. It keeps "
+                f"{release}, which this task needs (`--hosted-ci`), and switches it on if "
+                "it is off; it stays on until a push without it.",
                 step["do"][-2],
             )
         step = self.step("--contract", "task", "--hosted-ci", ".github/release.yml")
@@ -2478,7 +2525,8 @@ class PushTests(StepBase):
             step["do"][-2],
         )
         self.assertTrue(step["do"][-1].endswith("stop HEAD --remote up`"))
-        # This remote is not on GitHub, so both commands let the push go.
+        self.assertFalse((self.tmp / "gh").exists(), "no call of gh")
+        self.sh("git config --unset remote.up.pushurl")
         self.push(self.step("--contract", "task", "--hosted-ci", release))
         self.assertTrue(self.pushed())
 

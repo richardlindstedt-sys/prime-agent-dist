@@ -1,0 +1,18 @@
+{
+  "comment": "The Chrome for Testing build that this patchright expects: chromium revision and browserVersion of patchright/driver/package/browsers.json. Setup downloads and checks it itself, because Patchright checks no hashes.",
+  "patchright": "1.66.1",
+  "revision": "1260",
+  "browserVersion": "161.0.8219.4",
+  "x86_64": {
+    "url": "https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux64/chrome-linux64.zip",
+    "size": 218035902,
+    "sha256": "bab3d35844e4db61a3393fef2347fb6c8f41d2e8a5eaafb2aa87e4696684d859",
+    "executable": "chrome-linux64/chrome"
+  },
+  "aarch64": {
+    "url": "https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux-arm64/chrome-linux-arm64.zip",
+    "size": 210960393,
+    "sha256": "bf01cb7c4e50570e919d53017cd5f546c65879fe7c68ff84698ef836b2944174",
+    "executable": "chrome-linux-arm64/chrome"
+  }
+}

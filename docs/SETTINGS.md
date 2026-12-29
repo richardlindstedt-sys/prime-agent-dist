@@ -52,6 +52,19 @@ This setup also relies on defaults of Prime Agent, so do not switch these off:
 | --- | --- | --- |
 | `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Language servers that run code of the project while they load it (Rust, Java, C#, Ruby, Vue, Svelte, Astro), and its own `.serena/project.yml`, are used once the project was built or its dependencies were installed on your computer, or after `start_serena.py --trust yes` in its folder. Programs named in that file are never started, unless you name the folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. |
 
+## Web search
+
+| Setting | Value | Effect |
+| --- | --- | --- |
+| `mcpServers.duckduckgo` | starts `duckduckgo-mcp-server --parse-mode markdown` from `~/.local/share/prime-agent-web` | Searches DuckDuckGo. 30 seconds to start, 60 per call. |
+| `mcpServers.scrapling` | starts `scrapling-mcp` from the same folder | Reads pages over HTTP or in its browser. 30 seconds to start, 120 per call, because getting past a bot check can take a minute. Its browser and saved logins stay in that folder (`PLAYWRIGHT_BROWSERS_PATH`, `SCRAPLING_STATE_DIR`), not in the project. Both entries use the CA certificates of the system (`SSL_CERT_FILE`). |
+
+Prime Agent starts both in the background with every main session, and for a subagent
+at its first use. Setup adds an entry only when there is none of that name, so
+`"enabled": false` or your own entry stays. When the servers are not installed, a
+session starts as usual and a call fails with "MCP stdio server failed during
+startup ... not found".
+
 ## Privacy
 
 | Setting | Value | Effect |

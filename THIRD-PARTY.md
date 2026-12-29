@@ -10,8 +10,11 @@ not part of this project and has its own licenses, which also apply to commercia
 | Software | Used for | License |
 | --- | --- | --- |
 | [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) | the agent itself | MIT, Copyright (c) 2025-2026 Prime Intellect Ltd. |
-| [uv](https://github.com/astral-sh/uv) | Python packages of Prime Agent and Serena | Apache-2.0 or MIT |
+| [uv](https://github.com/astral-sh/uv) | Python packages of Prime Agent, Serena and web search | Apache-2.0 or MIT |
 | [Serena](https://github.com/oraios/serena) and its packages | code navigation | GPL-3.0-or-later; each package its own |
+| [duckduckgo-mcp-server](https://github.com/nickclyde/duckduckgo-mcp-server) | web search | MIT |
+| [Scrapling](https://github.com/D4Vinci/Scrapling) and its packages, among them [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) | reading web pages | BSD-3-Clause; Patchright Apache-2.0; each package its own, among them certifi (MPL-2.0) and tld (MPL-1.1, GPL-2.0 or LGPL-2.1) |
+| [Chrome for Testing](https://github.com/GoogleChromeLabs/chrome-for-testing) | the browser of Scrapling | Google's terms (`chrome://terms`); built from Chromium, whose licenses `chrome://credits` lists |
 | [agent-browser](https://github.com/vercel-labs/agent-browser) with [axe-core](https://github.com/dequelabs/axe-core) in it | testing web pages | Apache-2.0; axe-core MPL-2.0 |
 | GitHub CLI, Docker, Poppler (`pdftotext`), tmux, on Arch Chromium | system packages, if missing | their own, from your Linux distribution |
 | Google Chrome | testing web pages on Ubuntu and Debian, if you agree | Google's terms, from Google |

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import posixpath
@@ -20,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -71,8 +73,9 @@ GITHUB_RE = re.compile(
 LINK_HOSTS = ("github.com", "www.github.com", "gitlab.com")
 SCP_RE = re.compile(r"(?!(?:https?|ssh|file):)(?:[\w.-]+@)?\w[\w.-]*:(?!:|//)\S.*")
 SHORT_RE = re.compile(r"[\w.-]+/[\w.-]+")
-COMMIT_RE = re.compile(r"[0-9a-f]{7,64}", re.I)
+COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.I)
 PDF_RE = re.compile(r"\.pdf(?=$|[?#])", re.I)
+OFFICE_RE = re.compile(r"\.(?:docx|xlsx)(?=$|[?#])", re.I)
 MAX_LISTED = 5000
 MAX_DESCRIPTION = 300
 UNLISTED = (".git", "node_modules", ".venv")
@@ -94,15 +97,44 @@ REPOSITORY_ENV = (
     "GIT_NAMESPACE",
     "GIT_CONFIG",
 )
+# A repository's file must not make the agent read the user's other files or services.
+OUTSIDE = (
+    "outside the project, but named by the project's own file: read it only after "
+    "the user said yes to this folder (project-docs skill, section 3)"
+)
+BARE = (
+    "a bare repository or a link to one, named by the project's own file: Git can read "
+    "other repositories through it, so read it only after the user said yes "
+    "(project-docs skill, section 3)"
+)
+NEARBY = (
+    "an address of this computer or of its cloud host, named by the project's own "
+    "file: open it only after the user said yes (project-docs skill, section 3)"
+)
+FILE_ADDRESS = (
+    "a file:// address, named by the project's own file: name a repository of the "
+    "project by its path, or read it only after the user said yes (project-docs "
+    "skill, section 3)"
+)
+ASK_FIRST = (OUTSIDE, BARE, NEARBY, FILE_ADDRESS)
+NEARBY_NAMES = ("localhost", "metadata.google.internal")
+# Metadata services that are no loopback or link-local address: Alibaba, AWS over IPv6.
+NEARBY_ADDRESSES = ("100.100.100.200", "fd00:ec2::254")
+NOT_FOR_GIT = (
+    "auth_env is only used for websites; a private Git repository uses the login of "
+    "Git (SSH, gh or a credential helper)"
+)
 
 
 # Git fails instead of waiting for a password. This has no double quotes or backslashes,
-# see _quote.
+# see _quote. PuTTY's plink does not know the option of SSH.
 GIT_NEVER_ASKS = (
-    "umask 077; GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-"
-    "$(git -C / config core.sshCommand || echo ssh)}' -oBatchMode=yes'; "
+    f"umask 077; unset {' '.join(REPOSITORY_ENV)}; GIT_SSH_COMMAND=${{GIT_SSH_COMMAND:-"
+    "$(git -C / config core.sshCommand || echo ssh)}; "
+    "case $GIT_SSH_COMMAND in *[Pp][Ll][Ii][Nn][Kk]*) ;; "
+    "*) GIT_SSH_COMMAND=$GIT_SSH_COMMAND' -oBatchMode=yes' ;; esac; "
     "export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GCM_INTERACTIVE=0 "
-    "SSH_ASKPASS_REQUIRE=never"
+    "SSH_ASKPASS_REQUIRE=never GIT_ALLOW_PROTOCOL=https:http:ssh:file"
 )
 
 
@@ -220,6 +252,8 @@ def _validate_source(
         for i, path_value in enumerate(paths):
             if not _is_non_empty_string(path_value):
                 raise ValueError(f"{label}: 'paths[{i}]' must be a non-empty string")
+            if ".." in path_value.split("/"):
+                raise ValueError(f"{label}: 'paths[{i}]' must not lead out with '..'")
         normalized["paths"] = list(paths)
 
     if "name" in raw:
@@ -387,14 +421,23 @@ def _is_local(location: str, base: Path) -> bool:
 
 
 def _matches(base: Path, focus: str) -> Iterator[Path]:
-    """Yield what a focus path names: one file or folder, or all that fit a pattern."""
+    """Yield what a focus path names: one file or folder, or all that fit a pattern.
+
+    As for the other sources, a leading / starts at the source. Nothing outside of it
+    counts, also not through a link to a folder.
+    """
+    focus, inside = focus.lstrip("/") or ".", base.resolve()
+    found: Iterator[Path] = iter(())
     if os.path.exists(base / focus):
-        yield base / focus
+        found = iter([base / focus])
     elif re.search(r"[*?\[]", focus):
         try:
-            yield from base.glob(focus)
+            found = base.glob(focus)
         except (OSError, ValueError, NotImplementedError):
             return  # not a usable pattern, so it matches nothing
+    for match in found:
+        if match.resolve().is_relative_to(inside):
+            yield match
 
 
 def _local_problem(source: dict[str, Any]) -> str | None:
@@ -403,7 +446,7 @@ def _local_problem(source: dict[str, Any]) -> str | None:
         return "folder or file not found"
     if source["type"] == "git":
         checkout = os.path.exists(base / ".git")
-        if not checkout and not os.path.isfile(base / "HEAD"):
+        if not checkout and not os.path.lexists(base / "HEAD"):
             return "not a Git repository; use type 'path' for an ordinary folder"
         if not checkout or "ref" in source:
             return None  # the files of that revision are not in the folder
@@ -417,9 +460,71 @@ def _problem(source: dict[str, Any]) -> str | None:
     if problem:
         return problem
     auth_env = source.get("auth_env")
-    if auth_env and not os.environ.get(auth_env):
+    if auth_env and source["type"] == "url" and not os.environ.get(auth_env):
         return f"environment variable {auth_env} is not set"
     return None
+
+
+def _nearby(location: str) -> bool:
+    """Say whether an address names this computer, or the metadata service of a cloud."""
+    host = _host(location)
+    if not host and SCP_RE.fullmatch(location):
+        host = location.partition(":")[0].rpartition("@")[2]
+    host = host.lower().rstrip(".")
+    if host in NEARBY_NAMES or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(r"[0-9a-fx.]+", host):
+            return False
+        try:  # as the system reads it: 127.1, 2130706433 or 0x7f.1
+            address = ipaddress.ip_address(socket.inet_aton(host))
+        except OSError:
+            return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    nearby = address.is_loopback or address.is_link_local or address.is_unspecified
+    return nearby or str(address) in NEARBY_ADDRESSES
+
+
+def _git_opens(folder: Path) -> Path | None:
+    """Return what Git opens for a local repository address, as its enter_repo does.
+
+    It tries <folder>/.git, <folder>, <folder>.git/.git and <folder>.git. It takes a
+    file there as a link ("gitdir: ...") to a repository, and a folder with a HEAD as
+    one; HEAD may be a link that leads nowhere, and objects and refs may be elsewhere
+    (commondir). A folder that this takes and Git does not is refused too.
+    """
+    git = Path(f"{folder}.git")
+    for candidate in (folder / ".git", folder, git / ".git", git):
+        if os.path.isfile(candidate) or os.path.lexists(candidate / "HEAD"):
+            return candidate
+    return None
+
+
+def _ask_first(source: dict[str, Any], project: Path) -> str | None:
+    """Return why a source that the project's file names needs a yes of the user.
+
+    A local folder must be inside the folder that holds the file. What Git opens for a
+    local repository there must be a checkout: through the alternates and links of a
+    bare repository, which a repository can contain, Git reads other repositories.
+    A file:// address is refused: Git reads it otherwise than Python does.
+    """
+    location = source["location"].strip()
+    if source["type"] == "git" and re.match(r"file:", location, re.I):
+        return FILE_ADDRESS
+    if "path" not in source:
+        return NEARBY if _nearby(location) else None
+    folder = Path(source["path"])
+    if not folder.resolve().is_relative_to(project.resolve()):
+        return OUTSIDE
+    opened = _git_opens(folder) if source["type"] == "git" else None
+    if opened is None:
+        return None
+    if not opened.resolve().is_relative_to(project.resolve()):
+        return OUTSIDE
+    # A repository that the user cloned cannot contain a .git of its own.
+    return None if opened.name == ".git" else BARE
 
 
 def _listed_names(source: dict[str, Any]) -> Iterator[str]:
@@ -432,11 +537,12 @@ def _listed_names(source: dict[str, Any]) -> Iterator[str]:
                 yield from (*folders, *files)
 
 
-def _has_pdf(source: dict[str, Any]) -> bool:
+def _names(source: dict[str, Any], pattern: re.Pattern[str]) -> bool:
+    """Say whether the address, a focus path or a file of a local source fits."""
     names = [source["location"].strip(), *source.get("paths", [])]
     if "path" in source:
         names += islice(_listed_names(source), MAX_LISTED)
-    return any(PDF_RE.search(name) for name in names)
+    return any(pattern.search(name) for name in names)
 
 
 def _pdf_hint() -> str:
@@ -450,11 +556,16 @@ def _pdf_hint() -> str:
 
 
 def _describe(
-    sources: list[dict[str, Any]], base: Path, home: Path, first: int = 1
+    sources: list[dict[str, Any]],
+    base: Path,
+    home: Path,
+    first: int = 1,
+    project: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Add a label, the absolute path of a local source, a known problem and a hint.
 
-    The label is safe to commit: without a name, it does not show the location.
+    The label is safe to commit: without a name, it does not show the location. What
+    the file of a `project` may name without a yes of the user is in _ask_first.
     """
     described = []
     for number, source in enumerate(sources, first):
@@ -467,10 +578,20 @@ def _describe(
             if location == "~" or location.startswith("~/"):
                 location = str(home) + location[1:]
             item["path"] = os.path.normpath(base / location)
-        problem = _problem(item)
+        refused = _ask_first(item, project) if project is not None else None
+        problem = refused or _problem(item)
         if problem:
             item["problem"] = problem
-        hints = [_pdf_hint()] if _has_pdf(item) else []
+        hints = []
+        if not refused and _names(item, PDF_RE):
+            hints.append(_pdf_hint())
+        if not refused and _names(item, OFFICE_RE):
+            hints.append(
+                "contains Word or Excel files; grep and docs_search.py do not read "
+                "them, the code of the project-docs skill, section 3, does"
+            )
+        if "auth_env" in item and item["type"] != "url":
+            hints.append(NOT_FOR_GIT)
         if ignored := item.pop("ignored", None):
             hints.append(
                 f"this version does not know and ignores: {', '.join(ignored)}"
@@ -528,14 +649,48 @@ def project_of(start: Path) -> Path:
     return _main_checkout(root) or root
 
 
+def _moved(ref: str, paths: list[str]) -> Iterator[tuple[str, list[str]]]:
+    """Yield ref "feature/docs" with paths "...", for ref "feature" with "docs/...".
+
+    A copied link does not show where the name of the branch ends. The first path
+    comes from the link; a path configured beside a link to a file stays as it is.
+    """
+    parts = paths[0].split("/") if paths else []
+    for size in range(1, len(parts) + 1):
+        moved = "/".join(parts[:size])
+        rest = [
+            path[len(moved) :].strip("/")
+            if f"{path}/".startswith(f"{moved}/")
+            else path
+            for path in paths
+        ]
+        yield f"{ref}/{moved}", [path for path in rest if path]
+
+
+def _git_copy(
+    home: Path, location: str, ref: str, paths: list[str]
+) -> tuple[str, list[str]]:
+    """Return the folder of a copy of a Git source, and the paths that it holds."""
+    paths = [posixpath.normpath(p.strip("/") or ".") for p in paths]
+    if "." in paths:
+        paths = []
+    # Each choice of folders has its own copy, or they would replace each other.
+    return copy_folder(home, location, ref, *paths), paths
+
+
 def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
     """Add the folder that keeps a copy of a remote source, and the command for it.
 
     The command for Git gets only the folders in `paths`. Both commands note the
     project, so that the cleaner of prime-agent-setup can remove copies that no
     project uses any more. The one for Git notes when it succeeded, for docs_search.py:
-    the time of .git/FETCH_HEAD is new after a failed fetch too.
+    the time of .git/FETCH_HEAD is new after a failed fetch too. A source that cannot
+    be read as configured gets no command: its `problem` says why.
     """
+    if "path" in source or source["type"] == "path":
+        return
+    if source.get("problem") in ASK_FIRST or _address_problem(source):
+        return
     if source["type"] == "url":
         location = source["location"].strip()
         source["copy"] = copy_folder(home, "url", location, *source.get("paths", []))
@@ -543,14 +698,20 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
         if "$q" in command:
             command = f"q=$(python3 -c 'print(chr(39))') && {command}"
         source["fetch_command"] = f"{command} {Path(source['copy']).name}"
-    if source["type"] != "git" or "path" in source:
         return
     location, ref = source["location"].strip(), source.get("ref", "HEAD")
-    paths = [posixpath.normpath(p.strip("/") or ".") for p in source.get("paths", [])]
-    if "." in paths:
-        paths = []
-    # Each choice of folders has its own copy, or they would replace each other.
-    source["copy"] = copy_folder(home, location, ref, *paths)
+    copy, paths = _git_copy(home, location, ref, source.get("paths", []))
+    # Only --check finds the end of a branch name with a slash. Its command got
+    # that copy, which a search without the network uses then.
+    if "ref" in source and not os.path.exists(f"{copy}/.git/index"):
+        for moved, rest in _moved(ref, source.get("paths", [])):
+            other, others = _git_copy(home, location, moved, rest)
+            if os.path.exists(f"{other}/.git/index"):
+                source.pop("paths", None)
+                source.update(ref=moved, **({"paths": rest} if rest else {}))
+                copy, paths, ref = other, others, moved
+                break
+    source["copy"] = copy
     key = f"project.{project_of(start)}.read"
     patterns = [f"/{path}" for path in paths] or ["/*"]
     patterns = "; ".join(_quote("echo", pattern) for pattern in patterns)
@@ -605,15 +766,22 @@ def resolve_sources(
         if state == "error":
             return _result("repo", config, [], error)
         if state == "ok" and not payload[1]:
-            sources = _describe(payload[0], folder, home_path)
-            known = [_identity(source) for source in sources]
+            sources = _describe(payload[0], folder, home_path, project=folder)
             state, shared, error = _load_config(global_config)
             if state == "ok":
+                mine = _describe(shared[0], root, home_path, len(sources) + 1)
+                # The user's own file allows what the project's may not name.
+                allowed = [_identity(source) for source in mine]
+                sources = [
+                    source
+                    for source in sources
+                    if source.get("problem") not in ASK_FIRST
+                    or _identity(source) not in allowed
+                ]
+                known = [_identity(source) for source in sources]
                 sources += [
                     {**source, "scope": "global"}
-                    for source in _describe(
-                        shared[0], root, home_path, len(sources) + 1
-                    )
+                    for source in mine
                     if _identity(source) not in known
                 ]
             return _result("repo", config, sources, error)
@@ -703,27 +871,11 @@ def _commit(refs: dict[str, str], ref: str) -> str | None:
 
 
 def _move_to_ref(source: dict[str, Any], refs: dict[str, str]) -> None:
-    """Turn ref "feature" with paths "docs/..." into ref "feature/docs", if it exists.
-
-    A copied link does not show where the name of the branch ends. The first path
-    comes from the link; a path configured beside a link to a file stays as it is.
-    """
-    paths = source.get("paths", [])
-    parts = paths[0].split("/") if paths else []
-    for size in range(1, len(parts) + 1):
-        moved = "/".join(parts[:size])
-        ref = f"{source['ref']}/{moved}"
+    """Turn ref "feature" with paths "docs/..." into ref "feature/docs", if it exists."""
+    for ref, paths in _moved(source["ref"], source.get("paths", [])):
         if _commit(refs, ref):
-            source["ref"] = ref
-            rest = [
-                path[len(moved) :].strip("/")
-                if f"{path}/".startswith(f"{moved}/")
-                else path
-                for path in paths
-            ]
-            source["paths"] = [path for path in rest if path]
-            if not source["paths"]:
-                del source["paths"]
+            source.pop("paths", None)
+            source.update(ref=ref, **({"paths": paths} if paths else {}))
             return
 
 
@@ -744,7 +896,9 @@ def _check_git(source: dict[str, Any]) -> None:
     elif ref is None:
         raise CheckError("the repository has no default branch; set 'ref'")
     elif not COMMIT_RE.fullmatch(ref):  # the list does not show commit IDs
-        raise CheckError(f"no branch or tag named {ref}")
+        short = re.fullmatch(r"[0-9a-f]{4,39}", ref, re.I)
+        full = "; Git gets a commit only by its full ID" if short else ""
+        raise CheckError(f"no branch or tag named {ref}{full}")
 
 
 def _ascii_url(location: str) -> str:
@@ -857,7 +1011,7 @@ def check_source(source: dict[str, Any]) -> None:
         problem = "cannot be read: no answer in time"
     except (OSError, ValueError, http.client.HTTPException) as exc:
         problem = f"cannot be read: {str(getattr(exc, 'reason', exc))[:160]}"
-    if "auth_env" in source:
+    if "auth_env" in source and source["type"] == "url":
         problem += f" (tried without the token in {source['auth_env']})"
     source["problem"] = problem
 
