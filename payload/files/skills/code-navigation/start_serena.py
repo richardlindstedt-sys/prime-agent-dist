@@ -49,6 +49,8 @@ LANGUAGES: dict[str, tuple[set[str], tuple[tuple[str, ...], ...]]] = {
     "php": ({".php"}, NODE),
     "ruby": ({".rb"}, (("ruby",),)),
     "cpp": ({".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp"}, ()),
+    "bash": ({".sh", ".bash"}, NODE),
+    "powershell": ({".ps1", ".psm1", ".psd1"}, (("pwsh",),)),
 }
 # These also read the JavaScript and TypeScript files of their project.
 FRAMEWORKS = ("vue", "svelte", "astro")
@@ -65,6 +67,10 @@ MADE_HERE = {".venv", "venv", ".serena", "vendor", "deps", "_build", ".build"}
 MADE_HERE = MADE_HERE.union({".dart_tool"}, *RUNS_CODE.values())
 NOT_BUILT = "can run code of the project, which was not built here yet"
 NOT_TRUSTED = "can run code of the project, which the user does not trust"
+# PSScriptAnalyzer, which checks PowerShell files, reads this file in the folder where
+# the server starts, the project's, and loads the rule modules that it names.
+ANALYZER_SETTINGS = "psscriptanalyzersettings.psd1"
+NAMES_RULES = "its PSScriptAnalyzerSettings.psd1 can load code of the project"
 SKIP_DIRS = {"node_modules", "vendor", "third_party", "dist", "build", "target"}
 SKIP_DIRS |= {"venv", "__pycache__"}
 MAX_FILES = 50_000
@@ -259,6 +265,8 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
             others[name] = f"not installed: {', '.join(missing)}"
         elif name in not_built:
             others[name] = NOT_TRUSTED if said == "no" else NOT_BUILT
+        elif name == "powershell" and said != "yes" and _names_rules(root):
+            others[name] = NOT_TRUSTED if said == "no" else NAMES_RULES
         elif name == "cpp" and _is_redirected(root):
             others[name] = ".serena is a link, and Serena would write to its target"
         elif len(chosen) == MAX_LANGUAGES:
@@ -271,6 +279,10 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
 def _folder(root: Path) -> Path:
     """Where Serena keeps its data for this project; CONFIG says the same."""
     return DATA / "projects" / root.relative_to("/")
+
+
+def _names_rules(root: Path) -> bool:
+    return any(path.name.lower() == ANALYZER_SETTINGS for path in root.iterdir())
 
 
 def _left_out(root: Path) -> list[str]:
@@ -369,6 +381,11 @@ def status(root: Path | None) -> str:
             "project, unless an earlier commit has that folder too, or with `--trust "
             "yes` when the user says that they trust it. Then restart the server."
         )
+    if NAMES_RULES in others.values():
+        lines.append(
+            "PowerShell comes with `--trust yes`, when the user says that they trust "
+            "the project. Then restart the server."
+        )
     if others:
         lines.append(
             "For these, Serena finds nothing and may not say so: use a search."
@@ -457,6 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     # Pyright installs Node with `python -m`, which looks in the project first.
     environment["PYTHONSAFEPATH"] = "1"
+    # pwsh sends usage data to Microsoft and looks for a newer version once a day.
+    environment.update(POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
     programs = environment_of(root)
     if programs and "UVX" not in os.environ and shutil.which("uvx", path=path):
         _write(DATA / "uvx", UVX)

@@ -14,6 +14,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parent / "start_serena.py"
 FAKE = """#!/bin/sh
 printf '%s\\n' "$@"
+printf 'pwsh %s %s\\n' "$POWERSHELL_TELEMETRY_OPTOUT" "$POWERSHELL_UPDATECHECK"
 printf 'env %s\\n' "$SERENA_HOME" "$SERENA_USAGE_REPORTING"
 printf 'uvx %s %s\\n' "$UVX" "$PROJECT_PROGRAMS"
 """
@@ -97,6 +98,34 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("rust (not installed: rust-analyzer or rustup)", out)
         self.start()
         self.assertEqual(self.served(), ["python"])
+
+    def test_shell_scripts_and_powershell_are_served_before_a_build(self):
+        self.tools("node")
+        self.files("a.sh", "b.bash", "c.sh", "d.ps1", "e.psm1", "f.psd1")
+        self.git("init", "-q")
+        out = self.status()
+        self.assertIn("bash (not installed: npm)", out)
+        self.assertIn("powershell (not installed: pwsh)", out)
+        self.tools("npm", "pwsh")
+        self.status("--trust", "no")  # their servers run nothing of the project
+        out = self.start()
+        self.assertEqual(sorted(self.served()), ["bash", "powershell"])
+        # pwsh sends usage data and looks for updates unless told not to.
+        self.assertIn("pwsh 1 Off", out)
+        out = self.status("--without", "powershell")
+        self.assertIn("powershell (switched off with --without)", out)
+
+    def test_powershell_waits_for_trust_when_the_project_names_analyzer_rules(self):
+        self.tools("pwsh")
+        self.files("a.ps1", "b.ps1", "tools/PSScriptAnalyzerSettings.psd1")
+        self.assertIn("shop: powershell from", self.status())  # only its top folder
+        self.files("PSScriptAnalyzerSettings.psd1")
+        out = self.status()
+        self.assertIn("powershell (its PSScriptAnalyzerSettings.psd1 can load", out)
+        self.assertIn("PowerShell comes with `--trust yes`, when the user", out)
+        no = "powershell (can run code of the project, which the user does not trust)"
+        self.assertIn(no, self.status("--trust", "no"))
+        self.assertIn("shop: powershell from", self.status("--trust", "yes"))
 
     def test_languages_are_chosen_again_at_each_start(self):
         self.tools("uv", "node", "npm")

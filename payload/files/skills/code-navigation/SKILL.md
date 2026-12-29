@@ -54,16 +54,21 @@ Paths are relative to the repository. A name path is `Class/method` or `function
 
 ## Languages
 
-The languages are chosen when the server starts: those that the project uses and whose tools are installed. The servers for Rust, Java, C#, Ruby, Vue, Svelte and Astro run code of the project while they load it. They start once the project was built or its dependencies were installed here, so that a repository runs nothing just because it was opened.
+The languages are chosen when the server starts: those that the project uses and whose tools are installed. The servers for Rust, Java, C#, Ruby, Vue, Svelte and Astro run code of the project while they load it. They start once the project was built or its dependencies were installed here, so that a repository runs nothing just because it was opened. PowerShell waits for `--trust yes` when the project has a `PSScriptAnalyzerSettings.psd1` in its top folder, because its analyzer loads the rule modules that this file names.
 
 ```sh
-python3 ~/.prime/agent/skills/code-navigation/start_serena.py --status          # which are served, which are not and why
-python3 ~/.prime/agent/skills/code-navigation/start_serena.py --without go      # after "Failed to start ... go"; --with go undoes it
-python3 ~/.prime/agent/skills/code-navigation/start_serena.py --trust yes       # serve everything before a build; only when the user says that they trust this project (no: never)
+python3 ~/.prime/agent/skills/code-navigation/start_serena.py --status              # which are served, which are not and why
+python3 ~/.prime/agent/skills/code-navigation/start_serena.py --without powershell  # after "Failed to start ... powershell"; --with powershell undoes it
+python3 ~/.prime/agent/skills/code-navigation/start_serena.py --trust yes           # serve everything before a build; only when the user says that they trust this project (no: never)
 ```
 
-Run it in the project folder. After it, after installing a missing tool, after the first build of the project, and after adding the first files of a new language, restart the server with `await mcp.reload("serena")`. One language that fails stops all of them, so switch it off and go on with the others. A missing tool that the project needs anyway belongs in the question about missing tools that `AGENTS.md` describes.
+Run it in the project folder. After it, after installing a missing tool, after the first build of the project, and after adding the first files of a new language, restart the server with `await mcp.reload("serena")`. One language that fails stops all of them, so switch it off and go on with the others. PowerShell, for example, fails when `pwsh` finds no ICU library ("Couldn't find a valid ICU package"; the package `libicu` with a version number on Debian and Ubuntu). A missing tool that the project needs anyway belongs in the question about missing tools that `AGENTS.md` describes.
 
-`start_serena.py` starts no language server for Blood, Bicep, PowerShell or shell scripts. For Blood, its own compiler finds uses: `blood show --callers <symbol>` (or `--sig`), and `blood map --outline <path>` for the modules and their outline. For the others, use a text search.
+Shell scripts need `node` and `npm`, PowerShell needs `pwsh`.
+
+- **Shell scripts:** `find_referencing_symbols` finds uses in all files, but `rename_symbol` changes only the files that load the one with the definition through `source` or `.`. Compare the two and edit the other uses yourself.
+- **PowerShell:** definitions and uses are found across files, but `rename_symbol` fails with "Method not found": the server that Serena brings (PowerShellEditorServices 4.4.0) cannot rename. Rename with `find_referencing_symbols` and an edit of each use.
+
+`start_serena.py` starts no language server for Blood or Bicep. For Blood, its own compiler finds uses: `blood show --callers <symbol>` (or `--sig`), and `blood map --outline <path>` for the modules and their outline. For Bicep, use a text search.
 
 Serena keeps its data in `~/.local/share/prime-agent-serena/`, not in the repository. Do not commit a `.serena/` folder unless the project already uses one.

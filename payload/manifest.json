@@ -299,19 +299,19 @@
     {
       "path": "files/skills/code-navigation/SKILL.md",
       "role": "source",
-      "sha256": "5a006eec23e56c748538d4dd7e672ff6be1e74550baff3842522dfb500482eeb",
+      "sha256": "4e804534723d0b771a68692ff3a04b2296ad17aa025389bc0e35a1eb8250256b",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/start_serena.py",
       "role": "source",
-      "sha256": "7dbcecd5183fc23b0ef6487b103383caf2db5f559c9c418a40779e60efba53c7",
+      "sha256": "542b70a3868088253680bd1ddb7104a53f0192be003bc4a5421194e1e1eeee6e",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/test_start_serena.py",
       "role": "source",
-      "sha256": "00fe07e6bfb57344f89223892adfce2aee3ea65b4d90aeceb2e54a21705414a3",
+      "sha256": "16395752c9a915cc7b8eed86aecb856fcab675ab5159beec20f769904140e42e",
       "source": "project-authored"
     },
     {

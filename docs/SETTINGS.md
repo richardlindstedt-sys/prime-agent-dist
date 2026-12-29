@@ -50,7 +50,7 @@ This setup also relies on defaults of Prime Agent, so do not switch these off:
 
 | Setting | Value | Effect |
 | --- | --- | --- |
-| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Language servers that run code of the project while they load it (Rust, Java, C#, Ruby, Vue, Svelte, Astro), and its own `.serena/project.yml`, are used once the project was built or its dependencies were installed on your computer, or after `start_serena.py --trust yes` in its folder. Programs named in that file are never started, unless you name the folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. |
+| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Language servers that run code of the project while they load it (Rust, Java, C#, Ruby, Vue, Svelte, Astro), and its own `.serena/project.yml`, are used once the project was built or its dependencies were installed on your computer, or after `start_serena.py --trust yes` in its folder. Programs named in `.serena/project.yml` are never started, unless you name the folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. PowerShell in a project with a `PSScriptAnalyzerSettings.psd1` in its top folder waits for `--trust yes` alone. Serena gets `POWERSHELL_TELEMETRY_OPTOUT=1` and `POWERSHELL_UPDATECHECK=Off`. |
 
 ## Web search
 
@@ -72,7 +72,8 @@ startup ... not found".
 | `telemetry.enabled` | `false` | No usage telemetry. |
 | `agentTraces.enabled` | `false` | No upload of agent traces. |
 
-Serena's usage reports and its dashboard are switched off as well.
+Serena's usage reports and its dashboard are switched off as well, and so are the
+telemetry and update check of the PowerShell that Serena starts.
 These settings do not prove that no other data is collected.
 
 ## Sources
