@@ -58,11 +58,15 @@ class StartSerenaTests(unittest.TestCase):
         self.data = self.home / ".local/share/prime-agent-serena/home"
         self.settings = self.data / "projects" / self.project.relative_to("/")
         # Setup installed the pinned language servers.
-        self.marks = [
-            self.data / "language_servers/static" / folder / START.PINNED_MARK
-            for folder in START.PINNED.values()
-        ]
-        for mark in self.marks:
+        self.marks = {
+            name: self.data / "language_servers/static" / folder / START.PINNED_MARK
+            for name, folder in START.PINNED.items()
+        }
+        node = START.PYRIGHT_NODE.relative_to(START.STATIC)
+        self.marks["node"] = (
+            self.data / "language_servers/static" / node / START.PINNED_MARK
+        )
+        for mark in self.marks.values():
             mark.parent.mkdir(parents=True)
             mark.touch()
         # Short, as in most homes; the temporary folders of the gate are deep.
@@ -122,7 +126,7 @@ class StartSerenaTests(unittest.TestCase):
         return json.loads(text.removeprefix("language_servers: "))
 
     def test_every_used_language_with_its_tools_is_served(self):
-        self.tools("uv", "node", "npm")
+        self.tools("node", "npm")
         self.files("api/a.py", "api/b.py", "web/a.ts", "web/b.tsx", "web/c.js")
         out = self.start()
         self.assertEqual(self.served(), ["typescript", "python"])
@@ -134,15 +138,15 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("web_dashboard: false", config)
 
     def test_a_language_without_its_tools_does_not_stop_the_others(self):
-        self.tools("uv", "node")
-        self.files("a.py", "b.ts", "c.go", "d.rs")
+        self.tools("pwsh")
+        self.files("a.ps1", "b.ts", "c.go", "d.rs")
         out = self.status()
-        self.assertIn("shop: python from the next start on", out)
-        self.assertIn("typescript (not installed: npm)", out)
+        self.assertIn("shop: powershell from the next start on", out)
+        self.assertIn("typescript (not installed: node, npm)", out)
         self.assertIn("go (not installed: go, gopls)", out)
         self.assertIn("rust (not installed: rust-analyzer or rustup)", out)
         self.start()
-        self.assertEqual(self.served(), ["python"])
+        self.assertEqual(self.served(), ["powershell"])
 
     def test_shell_scripts_and_powershell_are_served_before_a_build(self):
         self.tools("node")
@@ -163,17 +167,22 @@ class StartSerenaTests(unittest.TestCase):
     def test_a_server_without_its_pinned_installation_is_left_out(self):
         self.tools("node", "npm", "pwsh")
         self.files("a.sh", "b.sh", "c.sh", "d.ps1", "e.ps1", "f.ts", "g.ts", "h.ts")
-        for mark in self.marks:
+        self.files("i.py", "j.py", "k.py")
+        for mark in self.marks.values():
             mark.unlink()
         out = self.status()
         # Serena would install the newest versions itself, unpinned.
-        for name in ("bash", "powershell", "typescript"):
+        for name in ("bash", "powershell", "typescript", "python"):
             self.assertIn(f"{name} ({START.NOT_PINNED})", out)
         self.start()
         self.assertEqual(self.served(), [])
-        self.marks[0].touch()
+        self.marks["bash"].touch()
+        self.marks["python"].touch()  # Pyright, but not its Node.js
         self.start()
         self.assertEqual(self.served(), ["bash"])
+        self.marks["node"].touch()
+        self.start()
+        self.assertEqual(sorted(self.served()), ["bash", "python"])
 
     def started(self, **more):
         return json.loads(self.start(fake=TEMP_FAKE, **more)[0])
@@ -268,7 +277,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("shop: powershell from", self.status("--trust", "yes"))
 
     def test_languages_are_chosen_again_at_each_start(self):
-        self.tools("uv", "node", "npm")
+        self.tools("node", "npm")
         self.start()
         self.assertEqual(self.served(), [])
         (self.settings / "project.yml").unlink()
@@ -284,43 +293,60 @@ class StartSerenaTests(unittest.TestCase):
             (self.settings / "project.yml").read_text(), "rewritten: true\n"
         )
 
-    def test_pyright_asks_the_python_of_the_project_for_its_packages(self):
-        self.tools("uv")
+    def test_serena_runs_the_pinned_pyright_with_the_python_of_the_project(self):
+        # Without node on PATH: Pyright has the pinned node of setup.
         self.files("a.py", ".venv/pyvenv.cfg", ".venv/bin/python3")
         (self.project / ".venv/bin/python3").chmod(0o755)
         own = str(self.project / ".venv/bin")
-        none = "uvx  "
-        self.assertEqual(self.start()[-1], none)  # without Git, it can be from anyone
+        uvx = f"uvx {self.data / 'uvx'} "
+        self.assertEqual(self.start()[-1], uvx)  # without Git, it can be from anyone
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
-        self.assertEqual(self.start()[-1], none)  # Serena uses `uv tool run` then
-        self.tools("uvx")
-        self.assertEqual(self.start()[-1], f"uvx {self.data / 'uvx'} {own}")
-        # The real uvx puts the folder of its tool first and runs the command.
-        tool = self.home / "tool"
-        tool.mkdir()
+        self.assertEqual(self.start()[-1], uvx + own)
+        self.assertEqual(self.served(), ["python"])
+        static = self.data / "language_servers/static"
+        pyright = (
+            static / START.PINNED["python"] / "node_modules/.bin/pyright-langserver"
+        )
+        node = self.marks["node"].parent / "bin/node"
+        tools = self.base / "tools"
         for path, text in (
-            (
-                self.bin / "uvx",
-                f'echo "$@" | head -1; PATH={tool}:$PATH; shift 4; "$@"',
-            ),
-            (tool / "pyright-langserver", 'echo "$0 $1 ${PATH%%:*}"'),
+            (pyright, ""),
+            (node, 'echo node "$1" "$2" "${PATH%%:*}"'),
+            # The user's own node, which Pyright does not use.
+            (tools / "node", "echo the user's node"),
+            (tools / "uvx", 'echo uvx "$@"'),
         ):
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"#!/bin/sh\n{text}\n")
             path.chmod(0o755)
-        server = ["-p", "3.13", "--from", "pyright==1", "pyright-langserver", "--stdio"]
-        done = subprocess.run(
-            [str(self.data / "uvx"), *server],
-            env={"PATH": f"{self.bin}:/usr/bin:/bin", "PROJECT_PROGRAMS": own},
-            capture_output=True,
-            text=True,
-            check=True,
+
+        def serena_runs(*args, **more):
+            done = subprocess.run(
+                [str(self.data / "uvx"), *args],
+                env={"PATH": f"{tools}:/usr/bin:/bin", **more},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return done.stdout.strip()
+
+        server = ["-p", "3.13", "--from", "pyright==1.1.403", "pyright-langserver"]
+        self.assertEqual(
+            serena_runs(*server, "--stdio", PROJECT_PROGRAMS=own),
+            f"node {pyright} --stdio {own}",
         )
-        said = done.stdout.splitlines()
-        self.assertTrue(said[0].startswith("-p 3.13 --from pyright==1 sh -c"), said)
-        self.assertEqual(said[-1], f"{tool}/pyright-langserver --stdio {own}")
+        self.assertEqual(
+            serena_runs(*server, "--stdio"), f"node {pyright} --stdio {tools}"
+        )
+        # Without the pinned one, uvx runs what Serena names, as for other servers.
+        pyright.unlink()
+        said = serena_runs(*server, "--stdio")
+        self.assertEqual(said, "uvx " + " ".join([*server, "--stdio"]))
+        said = serena_runs(*server, "--stdio", PROJECT_PROGRAMS=own)
+        self.assertTrue(said.startswith("uvx -p 3.13 --from pyright==1.1.403 sh -c"))
         # What came with the repository is not run just because it was opened.
         subprocess.run(["git", "add", ".venv/bin"], cwd=self.project, check=True)
-        self.assertEqual(self.start()[-1], none)
+        self.assertEqual(self.start()[-1], uvx)
 
     def test_a_repository_cannot_name_the_programs_that_serena_starts(self):
         self.files("a.py")
@@ -362,7 +388,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("shop: vue from", self.status())
 
     def test_a_cloned_project_runs_nothing_before_it_was_built_here(self):
-        self.tools("uv", "rustup")
+        self.tools("node", "npm", "rustup")
         self.files("a.py", "b.rs", ".serena/project.yml", ".gitignore")
         (self.project / ".gitignore").write_text("target/\n")
         self.git("init", "-q")
@@ -503,7 +529,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("cpp (.serena is a link", self.status())
 
     def test_few_ignored_and_foreign_files_do_not_count(self):
-        self.tools("uv", "node", "npm")
+        self.tools("node", "npm")
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
         self.files(".gitignore", *(f"m{n}.py" for n in range(30)), "docs/theme.js")
         (self.project / ".gitignore").write_text("out/\n")
@@ -514,7 +540,7 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn("typescript (only 1 of 31 code files)", out)
 
     def test_a_language_can_be_switched_off_and_on(self):
-        self.tools("uv", "node", "npm")
+        self.tools("node", "npm")
         self.files("a.py", "b.ts")
         out = self.status("--without", "typescript")
         self.assertIn("typescript (switched off with --without)", out)
@@ -523,21 +549,21 @@ class StartSerenaTests(unittest.TestCase):
         self.assertNotIn("left out", self.status("--with", "typescript"))
 
     def test_the_whole_repository_is_the_project(self):
-        self.tools("uv")
+        self.tools("node", "npm")
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
         self.files("a.py", "deep/down/b.py")
         out = self.start(self.project / "deep/down")
         self.assertEqual(out[out.index("--project") + 1], str(self.project))
 
     def test_a_home_folder_is_not_a_project(self):
-        self.tools("uv")
+        self.tools("node", "npm")
         self.files("a.py")
         for folder in (self.home, self.base):
             self.assertNotIn("--project", self.start(folder))
         self.assertIn("No project", self.run_script("--status", cwd=self.home).stdout)
 
     def test_the_settings_of_a_project_are_kept(self):
-        self.tools("uv")
+        self.tools("node", "npm")
         self.files("a.py", ".serena/project.yml", ".serena/project.local.yml")
         self.git("init", "-q")
         self.start()

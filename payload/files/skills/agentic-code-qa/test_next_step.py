@@ -2542,6 +2542,93 @@ class PushTests(StepBase):
         self.assertNotIn(self.PASSED, "\n".join(said))
         self.assertIn("`./scripts/check --full && ", said[-1])
 
+    def test_a_passed_local_ci_counts_as_the_check_before_the_push(self) -> None:
+        self.add_check()
+        self.write("scripts/ci", "#!/bin/sh\necho ci > ../ran\n")
+        (self.repo / "scripts/ci").chmod(0o755)
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}CI: `./scripts/ci`\n")
+        self.sh("git add -A && git commit -qm check")
+        step = self.committed("run task c1,c2 -- ./scripts/ci")
+        self.assertEqual(self.ran(), "ci")
+        self.assertIn(
+            "`./scripts/ci` passed on these files already", "\n".join(step["do"])
+        )
+        self.assertNotIn("scripts/", step["do"][-1])
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}CI: `./scripts/ci`\nMore\n")
+        said = self.step("--contract", "task")["do"]
+        self.assertTrue(said[-1].startswith("`./scripts/ci && "), said[-1])
+
+    def after_commit(self, *criteria: str, proof: str = "") -> dict:
+        """Commit and push a change whose contract has these criteria after the commit;
+        returns the step after the push."""
+        contract = f"{SKILLS}/agentic-code-qa/contract.py"
+        options = " ".join(f"--criterion {shlex.quote(text)}" for text in criteria)
+        if options:
+            self.sh(f"{contract} add task --after-commit {options} >&2")
+        self.change()
+        self.sh(f"{contract} set task c1 passed --evidence seen >&2")
+        if proof:
+            self.sh(f"{contract} {proof} >&2")
+        self.sh("git add -A")
+        self.approve()
+        step = self.step("--contract", "task", "--until", "push")
+        self.sh(self.commands(step)[-1].replace("<message>", "Change"))
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "push", step)
+        self.push(step)
+        self.assertTrue(self.pushed())
+        return self.step("--contract", "task")
+
+    def test_what_comes_after_the_commit_is_led_to_after_the_push(self) -> None:
+        self.new()
+        step = self.after_commit("the release v1 exists")
+        self.assertEqual(step["step"], "after")
+        self.assertIn("c2 (pending): the release v1 exists", step["do"])
+        self.set("c2", "passed", "the draft release has both files")
+        step = self.step("--contract", "task")
+        self.assertEqual(step["step"], "done")
+        self.assertIn("stays uncommitted: say so in the final answer", step["do"][0])
+        self.assertNotIn("Not committed", "\n".join(step["do"]))
+
+    def test_a_blocked_part_and_what_comes_after_the_commit_let_it_go(self) -> None:
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
+        self.sh("git add -A && git commit -qm environment")
+        plan = {
+            "title": "T",
+            "request": ["X is 2", "Y is there"],
+            "criteria": [
+                {"for": "r1", "text": "X is 2", "check": "look"},
+                {"for": "r2", "text": "Y is there", "check": "look"},
+            ],
+        }
+        new = f"{SKILLS}/agentic-code-qa/contract.py new task --from - --until push"
+        self.sh(new, stdin=json.dumps(plan))
+        self.set("c2", "blocked", "needs the key of the user")
+        step = self.after_commit("the release v1 exists")
+        self.assertEqual(step["step"], "after")
+        commit = self.steps[-3]
+        self.assertNotIn("--contract-exception", "\n".join(commit["do"]))
+        self.assertNotIn("Blocked:", "\n".join(commit["notes"]))
+
+    def test_the_hosted_run_replaces_the_local_check(self) -> None:
+        self.add_check()
+        self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\nWanted: hosted CI\n")
+        self.sh("git add -A && git commit -qm check")
+        contract = f"{SKILLS}/agentic-code-qa/contract.py"
+        self.sh(f"{contract} new task --title T --criterion 'X is 2' --until push")
+        step = self.after_commit(proof="run task c2 -- ./scripts/check")
+        self.assertEqual(self.ran(), "", "no local full check before the push")
+        self.assertIn(
+            "the hosted run of this commit replaces the local full check",
+            "\n".join(self.steps[-2]["do"]),
+        )
+        commit = self.sh("git rev-parse HEAD").strip()
+        wait = f"hosted_ci.py wait {commit}`"
+        self.assertEqual(step["step"], "after")
+        self.assertIn("run task c3 -- python3 ~/.prime/agent/skills/", step["do"][2])
+        self.assertIn(wait, step["do"][2])
+
     def test_documentation_is_pushed_after_the_secret_scan_alone(self) -> None:
         self.add_check()
         self.hook("#!/bin/sh\n./scripts/check --full\n", ".githooks/pre-push")

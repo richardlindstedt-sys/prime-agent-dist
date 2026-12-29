@@ -9,7 +9,13 @@ documentation source that the project-docs skill finds, one for the checks that
 repo_scan.py finds and one for a missing ENVIRONMENT.md. `run` executes a check and
 stores its result; `set` takes evidence that was seen by hand. What it needs to repeat
 a check, and to notice that files changed since, stays in the Git directory and is never
-committed. After a change, next_step.py adds the next step of the task to the output.
+committed; so does the whole output of each run, whose file the evidence names. After a
+change, next_step.py adds the next step of the task to the output.
+
+A criterion with "after": "commit" is one that only a step after the commit can prove,
+such as a push, a release, the hosted CI run of the pushed commit or a mirror. It stays
+open past the commit: `report --staged`, which commit_guard.py runs before the commit,
+passes without it, and next_step.py leads to it after the push.
 
 Two rules look at the uncommitted change itself, so that nobody has to remember them:
 a changed interface needs a look (`set --seen`), and project_drift.py names what the
@@ -56,6 +62,7 @@ STATUSES = ("pending", "passed", "failed", "blocked", "unknown", "n/a")
 DONE_STATUSES = ("passed", "n/a")
 # A gap that waits for the user must not come back, so a blocked criterion settles it too.
 SETTLED = (*DONE_STATUSES, "blocked")
+AFTER_COMMIT = "commit"  # the value of "after": proven only after the commit
 TEXT_MAX = 300
 SLUG_MAX = 64
 ABANDONED_AFTER = timedelta(days=14)
@@ -173,6 +180,14 @@ WORDS_AROUND_REVIEW = set(
 CHECK_CRITERION = "the project's check command passes with --full"
 PROOF_CRITERION = "pipeline.py prove says that the checks stop every planted mistake"
 PACKAGES_CRITERION = "supply_chain.py --worktree finds nothing in the changed packages"
+# With `Wanted: hosted CI`, the run on GitHub replaces the local full check before a push.
+HOSTED_CRITERION = "the hosted CI run of the pushed commit passes"
+HOSTED_SCRIPT = (
+    Path(__file__).resolve().parents[1] / "version-control-workflows" / "hosted_ci.py"
+)
+HOSTED_WAIT = (
+    "python3 ~/.prime/agent/skills/version-control-workflows/hosted_ci.py wait {}"
+)
 TAKEOVER_RE = re.compile(r"repo_scan\.py\S*\s+--takeover\b")
 PACKAGES_RE = re.compile(
     rf"supply_chain\.py\S*\s+--worktree\b|{re.escape(PACKAGES_CRITERION)}"
@@ -209,13 +224,14 @@ AUTOMATIC_TEXTS = (
     CHECK_CRITERION,
     PROOF_CRITERION,
     PACKAGES_CRITERION,
+    HOSTED_CRITERION,
 )
 DRIFT_SCRIPT = Path(__file__).resolve().parent / "project_drift.py"
 CHAIN_FILE = "scripts/supply_chain.py"  # where setup puts its scan, as in repo_scan.py
 # The files that say which checks a project has: its check command, the hook, the scan
 # of this setup, and ENVIRONMENT.md with what the user did not want.
 SETTINGS_RE = re.compile(
-    r"ENVIRONMENT\.md|scripts/(?:check[^/]*|supply_chain\.py)|\.githooks/[^/]+"
+    r"ENVIRONMENT\.md|scripts/(?:check[^/]*|ci|supply_chain\.py)|\.githooks/[^/]+"
 )
 CHECKED_STAMP = ".checked"  # what `library.py check` writes beside a saved script
 UI_CHECK = "interface check"  # "Not wanted: interface check" switches the rule off
@@ -241,6 +257,7 @@ RUNS_DIR = "prime-agent-contract"  # in the Git directory
 STATED_DIR = "prime-agent-stated"  # there too: the files when `set` said passed
 NEXT_DIR = "prime-agent-next"  # there too: what next_step.py remembers
 SEEN_DIR = "prime-agent-seen"  # there too: the looks at the interface, `set --seen`
+OUTPUT_DIR = "prime-agent-output"  # there too: the whole output of each run
 UNKNOWN_FILES = "(unknown, the tested commit is gone)"
 STATED_KEYS = {"evidence", "head", "files"}
 LOOK_KEYS = {"criteria", "files", "pictures"}
@@ -287,7 +304,9 @@ NUMBER_WORDS_RE = re.compile(
 TASKS_KEPT = timedelta(days=365)
 SIMILAR_SHOWN = 3
 GAPS_SHOWN = 20
-RUN_EVIDENCE_RE = re.compile(r"`.+`(?: in .+)?: exit 0, [\d-]{10} [\d:]{8}")
+RUN_EVIDENCE_RE = re.compile(
+    r"`.+`(?: in .+)?: exit 0, [\d-]{10} [\d:]{8}(?:; whole output: .+)?"
+)
 OUTPUT_LINES = 40
 OUTPUT_BYTES = 64_000
 NAMES_SHOWN = 5
@@ -534,16 +553,18 @@ def parse_contract(data: Any) -> dict[str, Any]:
     if not isinstance(criteria, list):
         raise ContractError("'criteria' must be an array")
     seen: set[str] = set()
-    optional = {"for", "check"} if planned else set()
+    optional = {"for", "check", "after"} if planned else {"after"}
     for index, item in enumerate(criteria):
         label = f"criteria[{index}]"
         if not isinstance(item, dict) or set(item) - optional != set(CRITERION_KEYS):
             raise ContractError(
                 f"{label} must be an object with keys {', '.join(CRITERION_KEYS)}"
-                + (" and optionally for, check" if planned else "")
+                + (" and optionally for, check, after" if planned else "")
             )
         if not all(isinstance(value, str) for value in item.values()):
             raise ContractError(f"{label}: all values must be strings")
+        if item.get("after", AFTER_COMMIT) != AFTER_COMMIT:
+            raise ContractError(f"{label}: 'after' can only be {AFTER_COMMIT!r}")
         if "for" in item:
             try:
                 parse_for(item["for"], len(data.get("request", [])))
@@ -567,6 +588,15 @@ def parse_contract(data: Any) -> dict[str, Any]:
 
 def open_criteria(contract: dict[str, Any]) -> list[dict[str, Any]]:
     return [c for c in contract["criteria"] if c["status"] not in DONE_STATUSES]
+
+
+def is_after_commit(criterion: dict[str, Any]) -> bool:
+    return criterion.get("after") == AFTER_COMMIT
+
+
+def after_commit_open(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """The open criteria that only a step after the commit can prove."""
+    return [c for c in open_criteria(contract) if is_after_commit(c)]
 
 
 def _for(criterion: dict[str, Any]) -> list[str]:
@@ -613,16 +643,25 @@ def plan_gaps(contract: dict[str, Any]) -> list[str]:
     return gaps
 
 
-def finished(contract: dict[str, Any], gaps: list[str]) -> bool:
+def finished(contract: dict[str, Any], gaps: list[str], commit: bool = False) -> bool:
     """Every criterion is passed or n/a and nothing else is open. Done is more: that
-    the report passes, see verdict()."""
-    return bool(contract["criteria"]) and not open_criteria(contract) and not gaps
+    the report passes, see verdict(). For the `commit`, what comes after it may be open."""
+    return bool(contract["criteria"]) and not _open_now(contract, commit) and not gaps
 
 
-def only_blocked(contract: dict[str, Any], gaps: list[str]) -> bool:
-    """Everything is finished except what waits for the user."""
-    statuses = {c["status"] for c in open_criteria(contract)}
+def only_blocked(
+    contract: dict[str, Any], gaps: list[str], commit: bool = False
+) -> bool:
+    """Everything is finished except what waits for the user, and for the `commit`
+    what comes after it."""
+    statuses = {c["status"] for c in _open_now(contract, commit)}
     return statuses == {"blocked"} and not gaps
+
+
+def _open_now(contract: dict[str, Any], commit: bool) -> list[dict[str, Any]]:
+    """The open criteria; for the `commit`, without what comes after it."""
+    left = open_criteria(contract)
+    return [c for c in left if not is_after_commit(c)] if commit else left
 
 
 def takeover_criterion(contract: dict[str, Any]) -> str | None:
@@ -807,6 +846,8 @@ def _criterion_text(criterion: dict[str, Any]) -> str:
         notes.append(f"for {criterion['for']}")
     if "check" in criterion:
         notes.append(f"check: {criterion['check']}")
+    if is_after_commit(criterion):
+        notes.append("after the commit")
     return criterion["text"] + (f" ({'; '.join(notes)})" if notes else "")
 
 
@@ -840,6 +881,8 @@ def render_short(
     ]
     for c in criteria:
         state = "open" if c["status"] == "pending" else c["status"]
+        if is_after_commit(c) and c["status"] not in SETTLED:
+            state += " after the commit"
         if state == "passed":
             if earlier.get(c["id"]):
                 state = "stated on an earlier version, not run"
@@ -904,19 +947,30 @@ def render_report(
         cells = (c["id"], c["status"] + proof, _criterion_text(c), c["evidence"])
         lines.append("| " + " | ".join(_cell(v) for v in cells) + " |")
     lines += [*_command_lines(commands), ""]
+    after = [f"{c['id']} ({c['status']})" for c in after_commit_open(contract)]
     if finished(contract, gaps):
         lines.append(_done_line(contract))
+    elif staged and finished(contract, gaps, commit=True):
+        lines.append(
+            f"**Done for the commit:** only what comes after it is open: "
+            f"{', '.join(after)}. It stays open past the commit."
+        )
     elif not contract["criteria"]:
         lines.append("**Open:** the contract has no criteria.")
     else:
         names = [f"{c['id']} ({c['status']})" for c in open_criteria(contract)]
         lines.append(f"**Open:** {', '.join(names + gaps)}.")
-        if only_blocked(contract, gaps):
+        if after:
+            lines.append(f"After the commit: {', '.join(after)}.")
+        if only_blocked(contract, gaps, staged):
             lines.append("Only blocked work remains.")
     return "\n".join(lines)
 
 
-def _summary(contract: dict[str, Any], gaps: list[str], done: bool) -> dict[str, Any]:
+def _summary(
+    contract: dict[str, Any], gaps: list[str], done: bool, commit: bool = False
+) -> dict[str, Any]:
+    """With `commit`, what comes after the commit does not count as open."""
     total = len(contract["criteria"])
     done_count = total - len(open_criteria(contract))
     return {
@@ -926,9 +980,10 @@ def _summary(contract: dict[str, Any], gaps: list[str], done: bool) -> dict[str,
         "done": done,
         "criteria_done": done_count,
         "criteria_total": total,
-        "open": [c["id"] for c in open_criteria(contract)],
+        "open": [c["id"] for c in _open_now(contract, commit)],
+        "after_commit": [c["id"] for c in after_commit_open(contract)],
         "gaps": gaps,
-        "only_blocked": only_blocked(contract, gaps),
+        "only_blocked": only_blocked(contract, gaps, commit),
         "takeover": takeover_criterion(contract),
     }
 
@@ -1050,6 +1105,21 @@ def gate_criteria(
         f"warning: project checks: {reason}; if the project has checks, add a "
         "criterion for them"
     ]
+
+
+def hosted_criteria(repo: Repo, pushes: bool, warnings: list[str]) -> list[str]:
+    """The criterion for the hosted CI run of the pushed commit, when the task pushes
+    and ENVIRONMENT.md wants hosted CI for the workflows that a push starts: that run
+    replaces the local full check."""
+    if not pushes:
+        return []
+    try:
+        hosted = _load(HOSTED_SCRIPT)
+        if hosted["answer"](repo.root) == hosted["WANTED"]:
+            return [HOSTED_CRITERION] if hosted["workflows"](repo.root) else []
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        warnings.append(f"warning: cannot tell whether hosted CI is wanted: {exc}")
+    return []
 
 
 def starts_project(
@@ -1513,22 +1583,25 @@ def plan_lists(
 def _plan_criterion(repo: Repo, item: Any, what: str, parts: int) -> dict[str, str]:
     if (
         not isinstance(item, dict)
-        or set(item) != set(PLAN_KEYS)
+        or set(item) - {"after"} != set(PLAN_KEYS)
         or not all(isinstance(value, str) for value in item.values())
+        or item.get("after", AFTER_COMMIT) != AFTER_COMMIT
     ):
         raise ContractError(
             f"plan: {what} needs exactly the strings for, text and check, such as "
-            '{"for": "r1", "text": "...", "check": "..."}'
+            '{"for": "r1", "text": "...", "check": "..."}, and "after": "commit" when '
+            "only a step after the commit can prove it"
         )
     try:
         names = parse_for(item["for"], parts)
     except ContractError as exc:
         raise ContractError(f"plan: {what}: {exc}") from None
-    return {
+    criterion = {
         "for": ", ".join(names),
         "text": given_text(repo, item["text"], what),
         "check": given_text(repo, item["check"], f"{what} check"),
     }
+    return criterion | ({"after": AFTER_COMMIT} if "after" in item else {})
 
 
 def _numbered(items: list[dict[str, str]], first: int) -> list[dict[str, Any]]:
@@ -1538,9 +1611,12 @@ def _numbered(items: list[dict[str, str]], first: int) -> list[dict[str, Any]]:
     ]
 
 
-def _short_items(repo: Repo, criteria: list[str]) -> list[dict[str, str]]:
+def _short_items(
+    repo: Repo, criteria: list[str], after_commit: bool = False
+) -> list[dict[str, str]]:
+    after = {"after": AFTER_COMMIT} if after_commit else {}
     return [
-        {"text": given_text(repo, text, f"criterion {number}")}
+        {"text": given_text(repo, text, f"criterion {number}"), **after}
         for number, text in enumerate(criteria, 1)
     ]
 
@@ -1655,8 +1731,10 @@ def cmd_new(
     lists: dict[str, list[Any]] | None,
     issue: str | None,
     docs_start: Path | None,
+    pushes: bool = False,
 ) -> Result:
-    """Create a contract. lists are those of a plan, None for the short form."""
+    """Create a contract. lists are those of a plan, None for the short form. A task that
+    `pushes` can get a criterion after the commit for hosted CI."""
     validate_slug(slug)
     docs, warnings = docs_criteria(docs_start) if docs_start else ([], [])
     if dated := DATED_SLUG_RE.match(slug):  # the file name gets the date
@@ -1668,14 +1746,16 @@ def cmd_new(
     # The short form is for small tasks, which need not start the file.
     env = environment_criteria(repo, items, starts) if lists is not None else []
     proofs = pipeline_criteria(repo, items, starts)
-    for name, texts in (
-        ("docs", docs),
-        ("gate", gate),
-        ("environment", env),
-        ("gate", proofs),
+    hosted = hosted_criteria(repo, pushes, warnings)
+    for name, texts, after in (
+        ("docs", docs, {}),
+        ("gate", gate, {}),
+        ("environment", env, {}),
+        ("gate", hosted, {"after": AFTER_COMMIT}),
+        ("gate", proofs, {}),
     ):
         extra = {} if lists is None else {"for": name}
-        items = items + [{**extra, "text": text} for text in texts]
+        items = items + [{**extra, "text": text, **after} for text in texts]
     contract: dict[str, Any] = {
         "version": 1 if lists is None else 2,
         "title": given_text(repo, title, "title"),
@@ -1768,12 +1848,17 @@ def _load_worktree(repo: Repo, ref: str) -> tuple[str, dict[str, Any]]:
 
 
 def cmd_add(
-    repo: Repo, ref: str, criteria: list[str], plan: dict[str, Any] | None
+    repo: Repo,
+    ref: str,
+    criteria: list[str],
+    plan: dict[str, Any] | None,
+    after_commit: bool = False,
 ) -> Result:
-    """Add criteria or, with a plan, also request parts and the other lists."""
+    """Add criteria or, with a plan, also request parts and the other lists. Criteria
+    `after_commit` stay open past the commit."""
     with locked(repo):
         name, contract = _load_worktree(repo, ref)
-        items = _short_items(repo, criteria)
+        items = _short_items(repo, criteria, after_commit)
         if plan is not None:
             lists = plan_lists(repo, plan, len(contract.get("request", [])))
             if not any(lists.values()):
@@ -1988,8 +2073,9 @@ def _has_secret(argv: list[str]) -> bool:
     return any(SECRET_RE.search(part) for part in (text, *pairs))
 
 
-def _shown_job(repo: Repo, job: Job) -> str:
-    """The command as evidence shows it. Refuses one that contains a secret."""
+def _shown_job(repo: Repo, job: Job, room: int = 0) -> str:
+    """The command as evidence shows it, shorter by `room` for what follows it when it
+    would be too long. Refuses one that contains a secret."""
     if _has_secret(job.argv):
         raise ContractError(
             "the command looks like it contains a secret, so it was not run; let "
@@ -1998,6 +2084,10 @@ def _shown_job(repo: Repo, job: Job) -> str:
     shown = f"`{_short_command(repo, job.argv, job.folder)}`"
     if job.folder != ".":
         shown += f" in {_cut(_printable(job.folder), SHOWN_FOLDER_MAX)}"
+    # The rest of the evidence: ": ended by signal 15, 2026-12-25 10:00:00".
+    if (over := len(shown) + 40 + room - TEXT_MAX) > 0:
+        command = _short_command(repo, job.argv, job.folder)
+        shown = shown.replace(command, _cut(command, max(20, len(command) - over)), 1)
     return validate_text(shown, "command")
 
 
@@ -2085,19 +2175,22 @@ def _command(part: str) -> str:
 
 
 def execute(
-    argv: list[str], folder: Path, env: dict[str, str] | None = None
+    argv: list[str],
+    folder: Path,
+    env: dict[str, str] | None = None,
+    keep: Path | None = None,
 ) -> tuple[int, str]:
     """Run a command without a shell and return its exit code and last output.
 
-    The output goes to a file: with a pipe, a process that the command leaves in
-    the background would keep us waiting.
+    The output goes to a file, `keep` or a temporary one: with a pipe, a process that
+    the command leaves in the background would keep us waiting.
     """
     if not folder.is_dir():
         return 127, (
             f"the folder of this check no longer exists: {folder}\nRun the check "
             "again with its command: contract.py run SLUG IDS -- COMMAND"
         )
-    with tempfile.TemporaryFile() as output:
+    with _output_file(keep) as output:
         try:
             code = subprocess.run(  # noqa: S603 - the caller's own check, no shell
                 argv,
@@ -2124,6 +2217,24 @@ def execute(
                 + _last_lines(output.fileno())
             ) from None
         return code, _last_lines(output.fileno())
+
+
+def _output_file(keep: Path | None) -> Any:
+    """A new file for the output. It can hold what a check prints about secrets, so
+    only the user may read it."""
+    if keep is None:
+        return tempfile.TemporaryFile()
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    keep.unlink(missing_ok=True)  # another user's file or a link is not written into
+    return os.fdopen(os.open(keep, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "w+b")
+
+
+def _output_path(repo: Repo, name: str, ids: list[str]) -> Path | None:
+    """Where the whole output of a run for these criteria stays, in the Git directory."""
+    if not repo.is_git:
+        return None
+    ordered = sorted(ids, key=lambda i: int(i[1:]))
+    return _runs_path(repo, f"{Path(name).stem}/{'-'.join(ordered)}.log", OUTPUT_DIR)
 
 
 def _last_lines(output: int) -> str:
@@ -2380,24 +2491,26 @@ def _store_result(
 
 
 def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Result:
-    commands = [_shown_job(repo, job) for job in jobs]
+    kept = [_output_path(repo, name, job.ids) for job in jobs]
+    whole = [f"; whole output: {portable(repo, str(k))}" if k else "" for k in kept]
+    commands = [_shown_job(repo, job, len(end)) for job, end in zip(jobs, whole)]
     results, lines = [], []
     # So that a check which scans the contracts can leave out the one it proves.
     env = dict(os.environ, **{CONTRACT_ENV: str(repo.contracts_dir / name)})
-    for job, command in zip(jobs, commands):
+    for job, command, keep, end in zip(jobs, commands, kept, whole):
         before = {}
         if repo.is_git:
             with suppress(ContractError):  # storing the result reports the problem
                 before = untracked_times(repo, read_changes(repo))
         started = time.monotonic()
         try:
-            code, output = execute(job.argv, repo.root / job.folder, env)
+            code, output = execute(job.argv, repo.root / job.folder, env, keep)
         except ContractError as exc:  # keep the results of the checks before it
             raise ContractError("\n".join([*lines, str(exc)])) from None
         seconds = time.monotonic() - started
         when = _now()
         ending = f"exit {code}" if code >= 0 else f"ended by signal {-code}"
-        evidence = f"{command}: {ending}, {when:%Y-%m-%d %H:%M:%S}"
+        evidence = f"{command}: {ending}, {when:%Y-%m-%d %H:%M:%S}{end}"
         lines += [output] if output else []
         stored = (repo, name, job, code, evidence, when, before, seconds)
         try:
@@ -2482,12 +2595,14 @@ def _reads(
     try:
         scan = _load(SCAN_SCRIPT)
         script = scan["check_script"](scan["check_command"](repo.root)[0])
+        local_ci = scan["local_ci_command"](repo.root).removeprefix("./")
     except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
         raise _broken(exc) from None
     shown = [
         (s, options)
         for s, options in (
             (script, ()),
+            (local_ci, ()),
             ("pipeline.py", ("prove",)),
             ("supply_chain.py", ("--worktree",)),
         )
@@ -2858,10 +2973,13 @@ def _not_taken(
 
 
 def _commit_of(repo: Repo, name: str) -> str:
-    """The commit that has the contract as it is now, or ""."""
+    """The commit that has the contract as it is now, but for the results of what came
+    after it, or ""."""
     rel = _rel(name)
     then = _git(repo.root, "rev-parse", "-q", "--verify", f"HEAD:{rel}").stdout.strip()
-    if not then or then != _worktree_blob(repo, rel):
+    if not then or (
+        then != _worktree_blob(repo, rel) and not changed_after_commit(repo, name)
+    ):
         return ""
     return _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout.strip()
 
@@ -2876,6 +2994,8 @@ class Proof:
     text: str  # of the criterion to add for it
     criterion: dict[str, Any] | None  # that is for it already
     matters: Callable[[str], bool]  # whether a change of this file asks for a new run
+    # Another script whose passed run counts too: the project's local CI runs all checks.
+    instead: str = ""
 
 
 def _missing_proofs(
@@ -2902,7 +3022,10 @@ def _missing_proofs(
         if proof.criterion and proof.criterion["status"] == "blocked":
             continue  # the final answer lists it
         found = {
-            i: r for i, r in runs if shows(r, proof.script, proof.options, repo.root)
+            i: r
+            for i, r in runs
+            if shows(r, proof.script, proof.options, repo.root)
+            or (proof.instead and shows(r, proof.instead, (), repo.root))
         }
         # The same files as for `run --again`, which repeats only what they outdate.
         changed = {
@@ -2978,11 +3101,13 @@ def proof_gaps(
         scan = _load(SCAN_SCRIPT)
         command, _ = scan["check_command"](repo.settings)
         declined = scan["is_declined"](repo.settings, "scripts/check")
+        local_ci = scan["local_ci_command"](repo.settings)
     except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
         raise _broken(exc) from None
     if not command or declined:
         return []
     script = scan["check_script"](command)
+    instead = local_ci.removeprefix("./")
 
     def code(path: str) -> bool:  # the scan of this setup runs at the push, not here
         return _is_code(path) and path != CHAIN_FILE
@@ -3002,8 +3127,16 @@ def proof_gaps(
             if c["text"] == PROOF_CRITERION and c is not _first(gates)
         ]
         full = command.split()[-1]
+        check = Proof(
+            command, script, (full,), CHECK_CRITERION, _first(gates), code, instead
+        )
+        # The hosted run of the pushed commit replaces the local full check.
+        hosted = any(
+            c["text"] == HOSTED_CRITERION and c["status"] != "n/a"
+            for c in contract["criteria"]
+        )
         proofs = [
-            Proof(command, script, (full,), CHECK_CRITERION, _first(gates), code),
+            *([] if hosted else [check]),
             Proof(
                 prove,
                 "pipeline.py",
@@ -3024,9 +3157,13 @@ def proof_gaps(
     if not gate:
         return []
     quick = command.rpartition(" ")[0]
-    proofs = [Proof(quick, script, (), "", gate, code)]
+    proofs = [Proof(quick, script, (), "", gate, code, instead)]
     what = f"{gate['id']}, the project's own checks,"
     otherwise = (
+        f"A passed `{local_ci}` counts too, and the push needs it anyway. "
+        if local_ci
+        else ""
+    ) + (
         "Does only that fail which failed before this task? Then `contract.py set "
         f'{_slug_of(name)} {gate["id"]} n/a --evidence "<its names>"`. Can it only run '
         "in a container? That run counts too: `contract.py run "
@@ -3384,13 +3521,39 @@ def verdict(repo: Repo, name: str, contract: dict[str, Any]) -> tuple[bool, list
     return not gaps, gaps
 
 
+def changed_after_commit(repo: Repo, name: str) -> bool:
+    """Whether the contract differs from its copy in HEAD only in the results of the
+    criteria that only a step after that commit can prove."""
+    if not repo.is_git:
+        return False
+    rel = _rel(name)
+    proc = _git(repo.root, "cat-file", "blob", f"HEAD:{rel}")
+    if proc.returncode != 0:
+        return False
+    try:
+        then = _load_text(proc.stdout, rel)
+        now = load_contract(repo.contracts_dir / name, rel)
+    except ContractError:
+        return False
+
+    def without_results(contract: dict[str, Any]) -> dict[str, Any]:
+        criteria = [
+            c | {"status": "", "evidence": ""} if is_after_commit(c) else c
+            for c in contract["criteria"]
+        ]
+        return contract | {"criteria": criteria}
+
+    return then != now and without_results(then) == without_results(now)
+
+
 def _committed(repo: Repo, name: str) -> str:
     """The commit of a contract whose file, staged copy and copy in HEAD are the same,
-    else ""."""
+    but for the results of what came after the commit, else ""."""
     if not repo.is_git:
         return ""
     rel = _rel(name)
-    if _worktree_blob(repo, rel) != _index_blobs(repo).get(rel):
+    staged = _worktree_blob(repo, rel) == _index_blobs(repo).get(rel)
+    if not staged and not changed_after_commit(repo, name):
         return ""
     return _commit_of(repo, name)
 
@@ -3437,14 +3600,14 @@ def cmd_report(repo: Repo, ref: str, staged: bool, short: bool = False) -> Resul
     found = judge(repo, name, contract, staged)
     warnings += found.warnings
     gaps = found.gaps
-    done = finished(contract, gaps)
+    done = finished(contract, gaps, commit=staged)
     shown = (contract, _rel(name), staged, found.proofs, gaps)
     runs = _recorded(contract, found.stored)
     reads = {i: run["reads"] for i, run in runs.items() if run.get("reads")}
     text = render_report(*shown, cut_commands(repo, runs), reads, found.commit)
     data = {"ok": done, "path": _rel(name), "staged": staged, "warnings": warnings}
     data["at_commit"] = found.commit or None
-    data.update(_summary(contract, gaps, done))
+    data.update(_summary(contract, gaps, done, staged))
     data["criteria"] = contract["criteria"]
     data["of_task"] = found.of_task  # gaps that stay after a commit
     data["proofs"] = found.proofs
@@ -3687,6 +3850,12 @@ def _parser() -> argparse.ArgumentParser:
     what = add.add_mutually_exclusive_group(required=True)
     what.add_argument("--from", dest="source", metavar="FILE|-", help="Plan, no title")
     what.add_argument("--criterion", action="append")
+    add.add_argument(
+        "--after-commit",
+        action="store_true",
+        help="The criteria of --criterion can only be proven after the commit, such as "
+        "a push, a release or a hosted CI run: they stay open past the commit",
+    )
     set_ = sub.add_parser("set", parents=[common], help="Set a criterion status")
     set_.add_argument("contract", help="Slug, unique suffix, or file name")
     set_.add_argument("criterion_ids", metavar="c1[,c2]")
@@ -3779,6 +3948,8 @@ def _usage_error(
             return "new: --from cannot be combined with --title or --criterion"
         if args.source is None and not (args.title is not None and args.criterion):
             return "new: give --from FILE|-, or --title and --criterion"
+    if args.command == "add" and args.after_commit and not args.criterion:
+        return 'add: --after-commit is for --criterion; a plan says "after": "commit"'
     if args.command == "run":
         if args.again and (args.criterion_ids or command or args.reads):
             return "run: --again takes no criteria, no command and no --reads"
@@ -3795,9 +3966,12 @@ def _usage_error(
 
 def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
     docs_start = None if args.no_docs_sources else start
+    pushes = args.until == "push"
     if args.source is None:
         items = _short_items(repo, args.criterion)
-        return cmd_new(repo, args.slug, args.title, items, None, args.issue, docs_start)
+        return cmd_new(
+            repo, args.slug, args.title, items, None, args.issue, docs_start, pushes
+        )
     plan = read_plan(args.source, {"title", "issue", "criteria", *PLAN_LISTS})
     issue = args.issue if args.issue is not None else plan.get("issue")
     if not isinstance(plan.get("title"), str):
@@ -3812,7 +3986,14 @@ def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
             raise ContractError(f"plan: {key!r} is missing, {meaning}: {PLAN_FORM}")
     lists = plan_lists(repo, plan)
     return cmd_new(
-        repo, args.slug, plan["title"], lists["criteria"], lists, issue, docs_start
+        repo,
+        args.slug,
+        plan["title"],
+        lists["criteria"],
+        lists,
+        issue,
+        docs_start,
+        pushes,
     )
 
 
@@ -3832,7 +4013,8 @@ def run(args: argparse.Namespace, command: list[str]) -> Result:
         plan = None
         if args.source is not None:
             plan = read_plan(args.source, {"criteria", *PLAN_LISTS})
-        return cmd_add(repo, args.contract, args.criterion or [], plan)
+        criteria = args.criterion or []
+        return cmd_add(repo, args.contract, criteria, plan, args.after_commit)
     if args.command == "set":
         ids = _split_ids(args.criterion_ids)
         return cmd_set(repo, args.contract, ids, args.status, args.evidence, args.seen)

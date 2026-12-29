@@ -2648,6 +2648,40 @@ class PipelineTests(Base):
         self.set("demo", "c2", "n/a", "only test_old fails, as before")
         self.assertEqual(self.gaps(), [])
 
+    def test_a_passed_local_ci_counts_as_the_complete_check(self):
+        self.start()
+        self.with_pipeline()
+        self.write("scripts/ci", "#!/bin/sh\nexit 0\n", executable=True)
+        environment = self.FILES["ENVIRONMENT.md"] + "`./scripts/ci`\n"
+        self.write("ENVIRONMENT.md", environment)
+        self.ok("--repo", str(self.repo), "add", "demo", "--criterion", "checks pass")
+        self.run_check("c3", "./scripts/ci")
+        self.run_check("c2", sys.executable, str(self.pipeline), "prove")
+        self.assertEqual(self.gaps(), [], "no ./scripts/check --full after it")
+        self.set("demo", "c1", "passed")
+        self.write("app.py", "x = 2\n")
+        self.assertIn("files changed: app.py; repeat it", *self.gaps())
+        self.ok("--repo", str(self.repo), "run", "demo", "--again")
+        self.assertEqual(self.gaps(), [])
+
+    def test_the_hosted_run_replaces_the_local_full_check(self):
+        self.with_pipeline()
+        self.write(".github/workflows/ci.yml", "on: push\n")
+        wanted = self.FILES["ENVIRONMENT.md"] + "\nWanted: hosted CI\n"
+        self.write("ENVIRONMENT.md", wanted)
+        args = ["--repo", str(self.repo), "new", "demo", "--title", "Demo"]
+        self.ok(*args, "--criterion", "works", "--until", "push")
+        criteria = self.read(next((self.repo / contract.CONTRACTS_DIR).iterdir()))
+        *_, hosted, prove = criteria["criteria"]
+        self.assertEqual(hosted["text"], contract.HOSTED_CRITERION)
+        self.assertEqual(hosted["after"], "commit")
+        self.write("app.py", "x = 1\n")
+        self.set("demo", "c1", "passed")
+        self.run_check(prove["id"], sys.executable, str(self.pipeline), "prove")
+        self.assertEqual(self.gaps(), [], "no local full check before the push")
+        self.set("demo", hosted["id"], "n/a", "nothing is pushed")
+        self.assertIn("./scripts/check --full", *self.gaps())
+
     def test_a_finished_contract_of_another_clone_needs_no_runs(self):
         self.start()
         self.with_pipeline()
@@ -3040,6 +3074,90 @@ class PipelineTests(Base):
         self.assertTrue(contract.shows(run, "scripts/check", (), self.repo))
 
 
+class AfterCommitTests(Base):
+    """Criteria that only a step after the commit can prove."""
+
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo, "init")
+        self.path = self.new("demo", "works")
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "add",
+            "demo",
+            "--after-commit",
+            "--criterion",
+            "the release v1 exists",
+        )
+        self.write("app.py", "x = 2\n")
+        self.set("demo", "c1", "passed")
+        git(self.repo, "add", "-A")
+
+    def test_they_stay_open_past_the_commit(self):
+        self.assertEqual(self.read(self.path)["criteria"][1]["after"], "commit")
+        staged = self.report("demo", "--staged")
+        self.assertEqual((staged["ok"], staged["after_commit"]), (True, ["c2"]))
+        self.assertIn(
+            "**Done for the commit:** only what comes after it is open: c2 (pending).",
+            staged["markdown"],
+        )
+        self.assertFalse(self.report()["ok"])
+        git(self.repo, "commit", "-qm", "work")
+        self.assertFalse(
+            contract.changed_after_commit(contract.find_repo(self.repo), self.path.name)
+        )
+        self.set("demo", "c2", "passed", "the draft release has both files")
+        self.assertTrue(self.report()["ok"])
+        self.assertTrue(
+            contract.changed_after_commit(contract.find_repo(self.repo), self.path.name)
+        )
+        self.ok("--repo", str(self.repo), "edit", "demo", "c1", "--text", "runs")
+        self.assertFalse(
+            contract.changed_after_commit(contract.find_repo(self.repo), self.path.name)
+        )
+
+    def test_the_next_task_does_not_reopen_them(self):
+        git(self.repo, "commit", "-qm", "work")
+        commit = git(self.repo, "rev-parse", "HEAD").strip()
+        self.set("demo", "c2", "passed", "the draft release has both files")
+        self.write("app.py", "x = 3\n")  # the next task
+        report = self.report()
+        self.assertEqual((report["ok"], report["at_commit"]), (True, commit))
+
+    def test_a_blocked_part_does_not_stop_the_commit(self):
+        plan = {
+            "request": ["export", "import"],
+            "criteria": [
+                {"for": "r1", "text": "CSV export works", "check": "a test"},
+                {"for": "r2", "text": "CSV import works", "check": "a test"},
+            ],
+        }
+        self.plan("add", "demo", plan)
+        self.set("demo", "c3", "passed")
+        self.set("demo", "c4", "blocked", "needs a sample file of the user")
+        git(self.repo, "add", "-A")
+        staged = self.report("demo", "--staged")
+        self.assertEqual(staged["open"], ["c4"])
+        self.assertEqual((staged["ok"], staged["only_blocked"]), (False, True))
+
+    def test_a_plan_can_name_them(self):
+        plan = {
+            "criteria": [
+                {"for": "r1", "text": "pushed", "check": "git log", "after": "commit"}
+            ],
+            "request": ["push"],
+        }
+        self.plan("add", "demo", plan)
+        self.assertEqual(self.read(self.path)["criteria"][2]["after"], "commit")
+        plan["criteria"][0]["after"] = "push"
+        code, _, err = self.plan("add", "demo", plan)
+        self.assertEqual(code, 1)
+        self.assertIn('"after": "commit"', err)
+
+
 class SimilarTaskTests(Base):
     def setUp(self):
         super().setUp()
@@ -3172,7 +3290,10 @@ class RunTests(Base):
     def test_success_and_failure(self):
         code, out, err = self.run_check("c1, c3", "printf", r"%s\n", "--json", "--")
         self.assertEqual((code, err), (0, ""))
-        evidence = r"`printf '%s\n' --json --`: exit 0, 2026-12-25 10:00:00"
+        evidence = (
+            r"`printf '%s\n' --json --`: exit 0, 2026-12-25 10:00:00; whole output: "
+            "./.git/prime-agent-output/2026-12-25-demo/c1-c3.log"
+        )
         self.assertEqual(out, f"--json\n--\nc1, c3 passed: {evidence}\n")
         self.assertRegex(
             self.pointer, r"^python3 ~/\S+/next_step\.py --contract demo\n$"
@@ -3216,7 +3337,8 @@ class RunTests(Base):
                     "criteria": ["c2"],
                     "status": "passed",
                     "exit_code": 0,
-                    "evidence": "`printf hi`: exit 0, 2026-12-25 10:00:00",
+                    "evidence": "`printf hi`: exit 0, 2026-12-25 10:00:00; whole "
+                    "output: ./.git/prime-agent-output/2026-12-25-demo/c2.log",
                     "output": "hi",
                 }
             ],
@@ -3268,6 +3390,18 @@ class RunTests(Base):
         _, out, _ = self.run_check("c1", "bash", "-o", "pipefail", "-c", one_line)
         self.assertLess(len(out), contract.OUTPUT_BYTES + 1000)
 
+    def test_the_whole_output_stays_in_the_file_that_the_evidence_names(self):
+        self.run_check("c1", "seq", "100")
+        evidence = self.criterion(1)["evidence"]
+        self.assertTrue(contract.RUN_EVIDENCE_RE.fullmatch(evidence), evidence)
+        path = evidence.partition("; whole output: ")[2]
+        self.assertEqual(path, "./.git/prime-agent-output/2026-12-25-demo/c1.log")
+        kept = self.repo / path
+        self.assertEqual(kept.read_text().split(), [str(n) for n in range(1, 101)])
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
+        status = git(self.repo, "status", "--porcelain", "--ignored", "-uall")
+        self.assertEqual(status, f"?? {contract.CONTRACTS_DIR}/{self.path.name}\n")
+
     def test_a_background_process_does_not_hang_it(self):
         start = time.monotonic()
         code, out, _ = self.run_check("c1", "sh", "-c", "sleep 20 & echo ready")
@@ -3290,7 +3424,8 @@ class RunTests(Base):
         self.assertEqual(
             self.criterion(1)["evidence"],
             r"`printf ./app.py --root=. ~/x -I~/include /home/site/wwwroot "
-            r"'C:\Users\anna\z' 'two lines'`: exit 0, 2026-12-25 10:00:00",
+            r"'C:\Users\anna\z' 'two lines'`: exit 0, 2026-12-25 10:00:00; whole "
+            "output: ./.git/prime-agent-output/2026-12-25-demo/c1.log",
         )
         self.assertNotIn(str(self.tmp), self.path.read_text(encoding="utf-8"))
         self.run_check("c1", "printf", "x" * 5000)
@@ -3690,7 +3825,7 @@ class RunTests(Base):
         """Repeat outdated checks with this PATH; returns what is said before them."""
         seen = []
 
-        def execute(argv, folder, env):
+        def execute(argv, folder, env, keep):
             seen.append(sys.stderr.getvalue())
             return exit_code, ""
 

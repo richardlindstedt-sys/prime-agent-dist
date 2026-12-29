@@ -25,8 +25,8 @@ GITHUB = "https://github.com/owner/project.git"
 CI = "name: CI\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n"
 NOT_WANTED = "# Environment\n\n- Not wanted: hosted CI (it costs money)\n"
 # Answers like `gh api` from STATE: the workflows that GitHub knows, and runs by
-# head_sha, each visible from its "from_call"-th listing on; a cancelled run is
-# completed afterwards. What "deny" names fails as without the right to do it.
+# head_sha, each visible from its "from_call"-th listing on and completed as "ends_as"
+# from its "ends_at_call"-th; a cancelled run is completed afterwards. What "deny" names fails as without the right to do it.
 GH = """#!PYTHON
 import json, sys
 from pathlib import Path
@@ -72,6 +72,8 @@ else:
         if run.get("from_call", 1) <= state["listings"]:
             if run["id"] in state["cancelled"]:
                 run = dict(run, status="completed", conclusion="cancelled")
+            elif run.get("ends_at_call", 0) and run["ends_at_call"] <= state["listings"]:
+                run = dict(run, status="completed", conclusion=run["ends_as"])
             runs.append(run)
     print(json.dumps({"total_count": len(runs), "workflow_runs": runs}))
 state_path.write_text(json.dumps(state))
@@ -656,6 +658,48 @@ class HostedCiTest(unittest.TestCase):
         )
         listings = [call for call in self.calls() if "POST" not in call]
         self.assertGreater(len(listings), 3)
+
+    def wait(self) -> tuple[int, str]:
+        hosted_ci = load()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        out = io.StringIO()
+        times = {"POLL_SECONDS": 0.05, "QUIET_SECONDS": 0.3}
+        with (
+            mock.patch.multiple(hosted_ci, **times),
+            redirect_stdout(out),
+            redirect_stderr(out),
+        ):
+            code = hosted_ci.main(["wait", "--timeout", "30"])
+        return code, out.getvalue()
+
+    def test_hosted_ci_wait_gives_the_result_of_the_runs_of_the_push(self):
+        ends = {"ends_at_call": 3, "ends_as": "success"}
+        late = run(82, self.head, 0, from_call=2, **ends)
+        by_hand = run(83, self.head, 0, event="workflow_dispatch")
+        self.gh(runs={self.head: [run(81, self.head, 5, **ends), late, by_hand]})
+        code, out = self.wait()
+        self.assertEqual(code, 0, out)
+        self.assertIn("success: run 81: workflow 81 (push)", out)
+        self.assertIn("success: run 82: workflow 82 (push)", out)
+        self.assertNotIn("run 83", out)
+        failed = run(84, self.head, 5, ends_at_call=2, ends_as="failure")
+        self.gh(runs={self.head: [run(81, self.head, 5, **ends), failed]})
+        code, out = self.wait()
+        self.assertEqual(code, 1, out)
+        self.assertIn("failure: run 84: workflow 84 (push)", out)
+        self.assertEqual(self.cancels(), [])
+        skipped = {"ends_at_call": 1, "ends_as": "skipped"}
+        self.gh(runs={self.head: [run(85, self.head, 5, **skipped)]})
+        code, out = self.wait()
+        self.assertEqual(code, 1, out)
+        self.assertIn("no hosted run of this commit succeeded", out)
+        code, out = self.cli("wait", "--timeout", "0")
+        self.assertEqual(code, 1, out)
+        git(self.repo, "remote", "set-url", "origin", "https://example.com/a/b.git")
+        code, out = self.cli("wait")
+        self.assertEqual(code, 2, out)
+        self.assertIn("origin is not on GitHub", out)
 
 
 if __name__ == "__main__":

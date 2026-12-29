@@ -695,7 +695,12 @@ def contract_step(task: Task) -> Step | None:
             ],
         )
     waiting = [c for c in report["criteria"] if c["id"] in report["open"]]
-    todo = [c for c in waiting if c["status"] != "blocked"]
+    # What comes after the commit waits for it: committed_step() leads there.
+    todo = [
+        c
+        for c in waiting
+        if c["status"] != "blocked" and not CONTRACT["is_after_commit"](c)
+    ]
     if todo:
         _count_anew(task)
         if step := pipeline_first(task, gaps):
@@ -1718,9 +1723,11 @@ def _commit(
         with suppress(CONTRACT["ContractError"]):  # `verify` warns about that one
             if CONTRACT["cmd_report"](task.repo, name, True).data["ok"]:
                 options += f" --contract {CONTRACT['_slug_of'](name)}"
-    if report.get("open") and not GUARD["_only_parts_blocked"](report):
+    blocked = [i for i in report.get("open", []) if i not in report["after_commit"]]
+    only_parts = report | {"open": blocked, "only_blocked": True}
+    if blocked and not GUARD["_only_parts_blocked"](only_parts):
         notes.append(
-            f"Blocked: {', '.join(report['open'])}. A blocked check of the project or a "
+            f"Blocked: {', '.join(blocked)}. A blocked check of the project or a "
             "documented rule stops the commit. Only the user can allow an exception; "
             'then add `--contract-exception "<their reason>"`.'
         )
@@ -1884,7 +1891,10 @@ def _push_hook(root: Path) -> tuple[str, bool]:
 
 
 def _full_check(root: Path) -> str:
-    """The project's command for all checks, or "" when no file says which it is."""
+    """The project's command for local CI, else its command for all checks, or "" when
+    no file says which it is."""
+    if local_ci := SCAN["local_ci_command"](root):
+        return str(local_ci)
     command, _ = SCAN["check_command"](root)
     if not command:
         return ""
@@ -2002,6 +2012,12 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
         ]
     elif checks:
         do = [f"{ran}, and {hook} runs at the push by itself. {ask}"]
+    elif hosted_run := task.attempt("", _hosted_criterion, task):
+        do = [
+            f"ENVIRONMENT.md says `Wanted: hosted CI`: the hosted run of this commit "
+            f"replaces the local full check, so the command below runs none. After the "
+            f"push, the next step leads to {hosted_run}, which that run proves. {ask}"
+        ]
     elif not (check := task.attempt("", _full_check, task.root)):
         do = [f"{ran}. {ask}"]
     elif task.attempt(False, _passed_before, task, check):
@@ -2099,6 +2115,64 @@ def _workflows(root: Path, remote: str) -> tuple[list[str], str]:
     return hosted["workflows"](root), found[2]
 
 
+def _results_after_commit(task: Task) -> bool:
+    """Whether the contract has changed since its commit only in what came after it."""
+    return bool(
+        task.attempt(False, CONTRACT["changed_after_commit"], task.repo, task.name)
+    )
+
+
+def _hosted_criterion(task: Task) -> str:
+    """The open criterion for the hosted run of the pushed commit, which replaces the
+    local full check while ENVIRONMENT.md wants hosted CI, or ""."""
+    if not task.name:
+        return ""
+    hosted = runpy.run_path(str(HOSTED_SCRIPT))
+    if hosted["answer"](task.root) != hosted["WANTED"]:
+        return ""
+    return next(
+        (
+            c["id"]
+            for c in task.report["criteria"]
+            if c["text"] == CONTRACT["HOSTED_CRITERION"]
+            and c["id"] in task.report["after_commit"]
+            and c["status"] != "blocked"
+        ),
+        "",
+    )
+
+
+def _after_commit(task: Task, commit: str) -> Step | None:
+    """What only a step after the commit can prove, while it is open."""
+    if not task.name:
+        return None
+    waiting = [
+        c
+        for c in task.report["criteria"]
+        if c["id"] in task.report["after_commit"] and c["status"] != "blocked"
+    ]
+    if not waiting:
+        return None
+    do = [f"Open after commit {commit[:12]}:"]
+    for c in waiting:
+        do.append(f"{c['id']} ({c['status']}): {c['text']}")
+        if c["text"] == CONTRACT["HOSTED_CRITERION"]:
+            wait = CONTRACT["HOSTED_WAIT"].format(commit)
+            do.append(
+                f"It waits for the runs on GitHub: `{CONTRACT_CMD} run {task.slug} "
+                f"{c['id']} -- {wait}`. Does one fail? Fix the cause as a new change of "
+                "this task."
+            )
+    do += [
+        "Take the step that each names, then prove it: `contract.py run "
+        f"{task.slug} <id> -- <command>`, or `contract.py set {task.slug} <id> passed "
+        '--evidence "<what you saw>"` when no command can show it.',
+        "Does this task not take that step? Then set it to n/a with the reason, or to "
+        "blocked when only the user can take it.",
+    ]
+    return Step("after", "prove what comes after the commit", do)
+
+
 def committed_step(task: Task, commit: str) -> Step:
     """The change is in `commit`."""
     root, head = task.root, GUARD["head_commit"](task.root)
@@ -2169,6 +2243,9 @@ def committed_step(task: Task, commit: str) -> Step:
     staged = [path for _, path in GUARD["staged_changes"](root, head)]
     # The plan and what was changed before the task were named when it was staged.
     named = {task.state.get("plan"), *task.state.get("before", [])}
+    results = bool(task.name) and _results_after_commit(task)
+    if results:  # they came after the commit, so it cannot have them
+        named.add(task.path)
     left = sorted({*staged, *_unstaged(root)} - named)
     merging = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
     if left and not merging:  # an open merge has the files of others in the index
@@ -2186,7 +2263,14 @@ def committed_step(task: Task, commit: str) -> Step:
         )
     if task.until == "commit" or pushed:
         title = f"commit {commit[:12]} is {'pushed' if pushed else 'made'}"
-        step = final(title, checked, task)
+        step = _after_commit(task, commit) or final(title, checked, task)
+        if results and step.id == "done":
+            step.do.insert(
+                0,
+                f"The results after the commit are in {task.path}, which stays "
+                "uncommitted: say so in the final answer. The commit of the next task "
+                "takes it.",
+            )
         step.do[:0] = first
         return step
     branch = _git(root, "symbolic-ref", "--short", "-q", "HEAD")
@@ -2377,10 +2461,13 @@ def work_step(task: Task, changed: list[str]) -> Step:
         still_open = [
             c
             for c in task.report["criteria"]
-            if c["id"] in task.report["open"] and c["status"] != "blocked"
+            if c["id"] in task.report["open"]
+            and c["status"] != "blocked"
+            and not CONTRACT["is_after_commit"](c)
         ]
         finished = not still_open and not task.report["of_task"]
-        if task.repo.is_git and task.name not in changed and finished:
+        committed = task.name not in changed or _results_after_commit(task)
+        if task.repo.is_git and committed and finished:
             commit = _git(root, "log", "-1", "--format=%H", "--", task.path)
             if task.until == "finish":
                 return _committed_by_somebody(task, commit)

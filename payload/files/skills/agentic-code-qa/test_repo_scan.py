@@ -1232,14 +1232,13 @@ class TakeoverTests(Base):
         command = "./scripts/check --full"
         write(self.repo / hook, chain["HOOK"].replace("CHECK", command), 0o755)
         self.assertEqual(self.gaps(), {})
-        # The hook that v0.9.0 to v0.10.2 wrote had a shorter comment at its start.
-        start, _, rest = chain["HOOK"].partition("# run all checks of the project.")
-        older = (
-            f"{start}# run all checks of the project. Each clone turns this on once "
-            "with\n# git config --local core.hooksPath .githooks\nexec >&2"
-            + rest.partition("exec >&2")[2]
-        )
-        self.assertIn(hashlib.sha256(older.encode()).hexdigest(), chain["OLD_HOOKS"])
+        # A hook that an earlier version wrote. test_supply_chain.py shows that OLD_HOOKS
+        # has the digests of the released ones.
+        older = chain["HOOK"].replace("# Before a push:", "# Before each push:")
+        digest = hashlib.sha256(older.encode()).hexdigest()
+        known = mock.patch.dict(chain["_ours"].__globals__, OLD_HOOKS={digest})
+        known.start()
+        self.addCleanup(known.stop)
         write(self.repo / hook, older.replace("CHECK", command), 0o755)
         script = "scripts/supply_chain.py"
         write(self.repo / script, f"{self.PIPELINE[script]}# changed here\n")
@@ -2452,6 +2451,21 @@ class CheckCommandTests(InterfaceBase):
         installed |= {"next": "16"}
         return json.dumps({"scripts": scripts, "devDependencies": installed})
 
+    def test_the_local_ci_command_when_environment_md_names_it(self):
+        named = "## Commands\n\n| `./scripts/ci` | The complete CI job |\n"
+        ci = {"scripts/ci": "#!/bin/sh\n"}
+        for files, mode, expected in (
+            ({**ci, "ENVIRONMENT.md": named}, 0o755, "./scripts/ci"),
+            ({**ci, "ENVIRONMENT.md": named}, 0o644, ""),
+            ({**ci, "ENVIRONMENT.md": "## Tools\n\n`./scripts/ci`\n"}, 0o755, ""),
+            ({"ENVIRONMENT.md": named}, None, ""),
+        ):
+            with self.subTest(files=sorted(files), mode=mode):
+                root = self.project(files)
+                if mode is not None:
+                    (root / "scripts/ci").chmod(mode)
+                self.assertEqual(repo_scan.local_ci_command(root), expected)
+
     def test_what_nothing_runs_does_not_count(self):
         lint = {"eslint.config.js": "", "package.json": self.node(lint="eslint .")}
         lint["playwright.config.ts"] = ""
@@ -3414,6 +3428,17 @@ class NewLanguageTests(InterfaceBase):
         run = "python3 scripts/check_text.py"
         self.assertEqual(missing(f"ruff check .\n{run} whitespace\n"), ["link check"])
         self.assertEqual(missing(f"{run} whitespace\n{run} links\n"), [])
+        # A check script in Python can build the arguments in a loop, as ours does.
+        loop = (
+            "#!/usr/bin/env python3\n"
+            "def text_check(python, root):\n"
+            '    script = root / "scripts/check_text.py"\n'
+            '    for name in ("whitespace", "links"):\n'
+            '        subprocess.run([str(python), "-I", "-B", str(script), name])\n'
+        )
+        self.assertEqual(missing(None, **{"scripts/check": loop}), [])
+        only = loop.replace('"whitespace", ', "")
+        self.assertEqual(missing(None, **{"scripts/check": only}), both[:1])
         ci = ".github/workflows/ci.yml"
         self.assertEqual(missing(None, **{ci: "- run: git diff --check\n"}), both[1:])
         self.assertEqual(missing(None, **{ci: "trim_trailing_whitespace\n"}), both)

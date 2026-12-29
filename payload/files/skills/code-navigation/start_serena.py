@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -42,11 +43,20 @@ DATA = BASE / "home"
 # Without them, Serena would install the newest versions itself.
 STATIC = DATA / "language_servers/static"
 PINNED = {
+    "python": "PyrightServer/pyright-lsp",
     "bash": "BashLanguageServer/bash-lsp",
     "typescript": "TypeScriptLanguageServer/ts-lsp",
+    "vue": "VueLanguageServer/vue-lsp",
+    "svelte": "SvelteLanguageServer/svelte-lsp-0.18.0",
+    "astro": "AstroLanguageServer/astro-lsp-2.17.0",
+    "php": "Intelephense/php-lsp",
     "powershell": "PowerShellLanguageServer/powershell/PowerShellEditorServices/"
     "PSScriptAnalyzer/1.25.0",
 }
+# Serena would run Pyright with uvx (UVX below). This is the pinned one, which runs
+# with the pinned Node.js of setup, whatever node the user has.
+PYRIGHT = STATIC / PINNED["python"] / "node_modules/.bin/pyright-langserver"
+PYRIGHT_NODE = STATIC / "PyrightServer/node"
 PINNED_MARK = ".prime-agent-pinned"
 NOT_PINNED = "its server is not installed from pinned downloads: run setup again"
 TEMPORARY = "prime-agent-serena-"
@@ -56,7 +66,7 @@ NODE = (("node",), ("npm",))
 # server needs: one of each group. Serena downloads the servers themselves, apart
 # from those in PINNED.
 LANGUAGES: dict[str, tuple[set[str], tuple[tuple[str, ...], ...]]] = {
-    "python": ({".py", ".pyi"}, (("uv",),)),
+    "python": ({".py", ".pyi"}, ()),
     "typescript": (SCRIPT, NODE),
     "vue": ({".vue"}, NODE),
     "svelte": ({".svelte"}, NODE),
@@ -109,11 +119,17 @@ trusted_project_path_patterns: []
 TRUST_ALL = re.compile(
     r"^trusted_project_path_patterns:\n- ['\"]\*\*['\"]\n(?!- )", re.M
 )
-# Serena starts language servers with uvx, which puts its own Python first in PATH.
-# Pyright asks the first one for the packages, and reports those of the project missing.
+# Serena starts Pyright and other language servers with uvx. This runs the pinned
+# Pyright instead, with the pinned node. Pyright asks the first Python in PATH for the
+# packages, and uvx would put its own first: so the project's environment goes first.
 UVX = """\
 #!/bin/sh
-[ "$1" = -p ] && [ "$3" = --from ] || exec uvx "$@"
+if [ "$1" = -p ] && [ "$3" = --from ] && [ "$5" = pyright-langserver ] &&
+    [ -x {node} ] && [ -e {pyright} ]; then
+    shift 5
+    PATH=${{PROJECT_PROGRAMS:+$PROJECT_PROGRAMS:}}$PATH exec {node} {pyright} "$@"
+fi
+[ -n "$PROJECT_PROGRAMS" ] && [ "$1" = -p ] && [ "$3" = --from ] || exec uvx "$@"
 python=$2 package=$4
 shift 4
 exec uvx -p "$python" --from "$package" sh -c '
@@ -282,7 +298,7 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
             others[name] = f"only {count} of {total} code files"
         elif missing:
             others[name] = f"not installed: {', '.join(missing)}"
-        elif name in PINNED and not (STATIC / PINNED[name] / PINNED_MARK).is_file():
+        elif not _is_pinned(name):
             others[name] = NOT_PINNED
         elif name in not_built:
             others[name] = NOT_TRUSTED if said == "no" else NOT_BUILT
@@ -295,6 +311,13 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
         else:
             chosen.append(name)
     return chosen, others
+
+
+def _is_pinned(language: str) -> bool:
+    """Whether setup installed its pinned server, if it has one, and what it needs."""
+    folders = [STATIC / PINNED[language]] if language in PINNED else []
+    folders += [PYRIGHT_NODE] if language == "python" else []
+    return all((folder / PINNED_MARK).is_file() for folder in folders)
 
 
 def _folder(root: Path) -> Path:
@@ -313,13 +336,14 @@ def _left_out(root: Path) -> list[str]:
         return []
 
 
-def _write(path: Path, text: str) -> None:
+def _write(path: Path, text: str, mode: int = 0o600) -> None:
     """Replace a file at once: other sessions may be reading it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(text)
+        os.chmod(temp, mode)
         os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
@@ -548,10 +572,13 @@ def main(argv: list[str] | None = None) -> int:
     # pwsh sends usage data to Microsoft and looks for a newer version once a day.
     environment.update(POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
     programs = environment_of(root)
-    if programs and "UVX" not in os.environ and shutil.which("uvx", path=path):
-        _write(DATA / "uvx", UVX)
-        (DATA / "uvx").chmod(0o755)
-        environment.update(UVX=str(DATA / "uvx"), PROJECT_PROGRAMS=programs)
+    node, pyright = (
+        shlex.quote(str(path)) for path in (PYRIGHT_NODE / "bin/node", PYRIGHT)
+    )
+    _write(DATA / "uvx", UVX.format(node=node, pyright=pyright), 0o755)
+    environment["UVX"] = str(DATA / "uvx")
+    if programs:
+        environment["PROJECT_PROGRAMS"] = programs
     environment["TMPDIR"] = private_temp()
     os.execve(serena, command, environment)  # noqa: S606 - fixed program, no shell
 

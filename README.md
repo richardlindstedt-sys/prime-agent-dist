@@ -78,11 +78,14 @@ Setup shows one line per step and prints the output of a step that fails.
    this setup left there. A leftover that you changed is kept and named.
 5. **Serena 2.1.0**, for code navigation. Downloads it and its packages from PyPI
    (about 90 MB, each checked against a hash in this archive) into
-   `~/.local/share/prime-agent-serena`, and Python 3.13 with uv if you have neither
+   `~/.local/share/prime-agent-serena` (uv's cache stays in a temporary folder), and Python 3.13 with uv if you have neither
    3.12 nor 3.13. Serena is separate software under GPL-3.0-or-later. A failure is
-   only a warning, because everything else works without it. With `node` and `npm`,
-   setup also installs the language servers for shell scripts and TypeScript (about
-   35 MB) with `npm ci`, which checks each package against a SHA-512 in this archive;
+   only a warning, because everything else works without it. Pyright, the language server for
+   Python, comes with a Node.js 26.15.1 of its own (a 35 MB download checked against
+   its size and SHA-256, about 230 MB unpacked), whatever `node` you have; it is
+   never on your `PATH`. With `node` and `npm`, setup also installs the language
+   servers for shell scripts, TypeScript, Vue, Svelte, Astro and PHP (about 390 MB).
+   All of them come with `npm ci`, which checks each package against a SHA-512 in this archive;
    with `pwsh`, PSScriptAnalyzer 1.25.0 for PowerShell (a 15 MB download checked
    against its size and SHA-256, about 290 MB unpacked, also if you never open
    PowerShell files). A language server that fails is a warning of its own, and its

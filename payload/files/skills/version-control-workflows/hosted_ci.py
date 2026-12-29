@@ -31,6 +31,12 @@ they are: a `[skip ci]` would also skip the workflows of a later tag.
         cancelled: one that GitHub did not know before the push, or that `off` could
         not switch off. Exit 0: all of them were cancelled, or none started. Exit 1: one
         could not be cancelled; tell the user which.
+    hosted_ci.py wait [COMMIT] [--timeout SECONDS] [--remote NAME]
+        After the push, when hosted CI is wanted: its run replaces the local full check.
+        Waits until the runs that a push or pull request started for the commit (default
+        HEAD) have ended, and names each with its result. Exit 0: all of them passed and
+        at least one succeeded, not only skipped. Exit 1: one failed or was cancelled,
+        all were skipped, or none started or ended in time (default 3600 s).
 
 Exit 2: it could not run. The remote is the one that `git push` without arguments
 uses; an SSH host name counts after ~/.ssh/config (`ssh -G` connects nowhere). The
@@ -84,6 +90,8 @@ HOST_NAMES = {"ssh.github.com": "github.com", "www.github.com": "github.com"}
 POLL_SECONDS = 3
 QUIET_SECONDS = 10  # after the last new run
 BEFORE_SECONDS = 120  # runs created this long before `stop` started are new
+WAIT_SECONDS = 3600
+PASSED = {"success", "skipped", "neutral"}  # the conclusions of a run that passed
 
 
 class Failure(Exception):
@@ -347,6 +355,13 @@ def off(root: Path, name: str | None, keep: list[str]) -> int:
 
 def _open_runs(host: str, repo: str, sha: str) -> list[tuple[float, dict[str, Any]]]:
     """The runs of a commit that have not ended, with the time they were created."""
+    return [
+        item for item in _runs(host, repo, sha) if item[1].get("status") != "completed"
+    ]
+
+
+def _runs(host: str, repo: str, sha: str) -> list[tuple[float, dict[str, Any]]]:
+    """The runs of a commit, with the time they were created."""
     path = f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"
     done = _api(host, path)
     if done.returncode:
@@ -361,7 +376,6 @@ def _open_runs(host: str, repo: str, sha: str) -> list[tuple[float, dict[str, An
                 run,
             )
             for run in runs
-            if run.get("status") != "completed"
         ]
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Failure(f"gh api {path}: unexpected answer ({exc})") from exc
@@ -439,6 +453,44 @@ def stop(
     return 1 if failed else 0
 
 
+def wait(root: Path, name: str | None, commit: str, timeout: float) -> int:
+    remote = _remote(root, name)
+    site = github(_git(root, "remote", "get-url", "--push", "--", remote))
+    if site is None:
+        raise Failure(f"{remote} is not on GitHub, so no hosted run can prove {commit}")
+    host, repo = site
+    if why := _no_gh(host):
+        raise Failure(f"{why}, so the hosted runs cannot be seen")
+    sha = _git(root, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    deadline = time.monotonic() + timeout
+    seen, last = 0, time.monotonic()
+    while True:
+        runs = [
+            run for _, run in _runs(host, repo, sha) if run.get("event") in PUSH_EVENTS
+        ]
+        now = time.monotonic()
+        if len(runs) != seen:  # one that starts later still counts
+            seen, last = len(runs), now
+        ended = all(run.get("status") == "completed" for run in runs)
+        if runs and ended and now - last >= QUIET_SECONDS:
+            break
+        if now >= deadline:
+            what = "ended" if runs else "started"
+            print(f"no hosted run of {sha[:12]} {what} within {timeout:g} s")
+            return 1
+        time.sleep(min(POLL_SECONDS, deadline - now))
+    failed = 0
+    for run in runs:
+        result = run.get("conclusion") or "unknown"
+        failed += result not in PASSED
+        about = f"run {run['id']}: {run.get('name')} ({run.get('event')})"
+        print(f"{result}: {about} {run.get('html_url', '')}".rstrip())
+    if not any(run.get("conclusion") == "success" for run in runs):
+        print("no hosted run of this commit succeeded, so none checked it")
+        failed += 1
+    return 1 if failed else 0
+
+
 def _switch_off(host: str, repo: str, run: dict[str, Any]) -> None:
     """The workflow of a run that was cancelled: GitHub did not know it before the
     push, or `off` could not switch it off."""
@@ -478,6 +530,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     after.add_argument("--wait", type=float, default=45, metavar="SECONDS")
     after.add_argument("--remote", help="the remote of the push")
+    result = commands.add_parser(
+        "wait", help="after a push: wait for its hosted runs and their result"
+    )
+    result.add_argument("commit", nargs="?", default="HEAD", metavar="COMMIT")
+    result.add_argument(
+        "--timeout", type=float, default=WAIT_SECONDS, metavar="SECONDS"
+    )
+    result.add_argument("--remote", help="the remote of the push")
     return parser
 
 
@@ -490,6 +550,8 @@ def main(argv: list[str] | None = None) -> int:
             return check(root, args.remote)
         if args.command == "off":
             return off(root, args.remote, args.keep)
+        if args.command == "wait":
+            return wait(root, args.remote, args.commit, args.timeout)
         return stop(root, args.remote, args.commits, args.wait, started, args.keep)
     except (Failure, OSError) as exc:
         print(f"hosted_ci.py: error: {exc}", file=sys.stderr)

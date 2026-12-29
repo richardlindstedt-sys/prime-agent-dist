@@ -1819,6 +1819,35 @@ class HookTests(Base):
         self.assertEqual(ran, [self.scan(third, address), "check --full"], out)
         self.assertEqual(code, 0, out)
 
+    def test_documentation_alone_is_scanned_but_not_checked(self):
+        self.set_up()
+        self.push("origin", "main")
+        for name in (
+            "README.md",
+            "docs/guide.md",
+            "docs/screen.png",
+            "LICENSE",
+            ".prime/agent/contracts/2026-12-29-task.json",
+        ):
+            self.write(name, "text")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "documents")
+        documents = git(self.repo, "rev-parse", "HEAD")
+        # No check sees the files here, so a change that is not committed does not stop it.
+        self.write("README.md", "more text")
+        code, out, ran = self.push("origin", "main")
+        self.assertEqual((code, ran), (0, [self.scan(documents)]), out)
+        self.assertIn("change no file besides documentation, so the checks of the", out)
+        git(self.repo, "checkout", "-q", "--", "README.md")
+        # Agents follow these as instructions; and other files are code.
+        for name in ("AGENTS.md", "skills/review/guide.md", "app.py"):
+            with self.subTest(name=name):
+                commit = self.commit(name)
+                code, out, ran = self.push("origin", "main")
+                expected = (0, [self.scan(commit), "check --full"])
+                self.assertEqual((code, ran), expected, out)
+                self.assertNotIn("pre-push:", out)
+
     def test_a_new_branch_that_is_not_checked_out_is_pushed_with_a_note(self):
         first = self.set_up()
         git(self.repo, "branch", "old")
@@ -1886,9 +1915,10 @@ class HookTests(Base):
         code, out, ran = self.push("origin", "main:new", path=path)
         expected = [self.scan(third), "check --full", lfs, listed]
         self.assertEqual((code, ran), (0, expected), out)
-        # The pushed commit does not have the rule, but the files here do.
+        # The pushed commit does not have the rule, but the files here do. The remote has
+        # it already, so the checks do not run.
         code, out, ran = self.push("origin", f"{first}:refs/heads/old", path=path)
-        self.assertEqual((code, ran[2:3]), (0, [lfs]), out)
+        self.assertEqual((code, ran[1:2]), (0, [lfs]), out)
         # The files here do not have the rule, but the pushed commit does.
         git(self.repo, "rm", "-q", "art/.gitattributes")
         self.commit("four")
@@ -1896,7 +1926,7 @@ class HookTests(Base):
         self.assertEqual((code, ran[2:3]), (0, [lfs]), out)
         self.write("unreachable")
         code, out, ran = self.push("origin", "HEAD^:refs/heads/y", path=path)
-        self.assertEqual((code, ran[2:3]), (1, [lfs]))
+        self.assertEqual((code, ran[1:2]), (1, [lfs]))
         self.assertIn(failed, out)
         (self.repo / "unreachable").unlink()
         # Only a commit before the pushed one has the rule.
@@ -1953,6 +1983,9 @@ class HookTests(Base):
         code, out, ran = self.push("deploy", "main")  # only origin has it
         self.assertEqual((code, len(ran)), (1, 1), out)
         self.assertIn("stopped the push: commit or stash these first", out)
+        self.write("other")
+        git(self.repo, "add", "other")
+        git(self.repo, "commit", "-q", "-m", "other")
         code, out, ran = self.push("origin", "main:new")
         self.assertEqual((code, len(ran)), (0, 2), out)
         # Nothing is known about this one, so what the others have counts.
@@ -2152,7 +2185,13 @@ class HookTests(Base):
 
     def test_an_older_copy_is_brought_up_to_date(self):
         self.set_up()
-        # The hook as v0.9.0 to v0.10.2 wrote it.
+        new = self.hook.read_text()
+        # The hook as v0.11.0 to v0.15.0 wrote it ran the checks for every push.
+        start, end = new.index("theirs=--remotes\n"), new.index("changed() {")
+        rule, said = new.index("# A file of the push"), new.index("# The checks run on")
+        released = new[:start] + new[said:end] + new[start:rule] + new[end:]
+        first = released.index('if [ -z "$code" ]')
+        skipped = released[first : released.index("elif ")]
         now = (
             "# run all checks of the project. When these commits change a file that "
             "names packages,\n# the packages are also checked for known vulnerabilities "
@@ -2160,23 +2199,45 @@ class HookTests(Base):
             "be downloaded over a slow connection. Each\n# clone turns this hook on once "
             "with git config --local core.hooksPath .githooks\n"
         )
+        for changed, before in (
+            (
+                "# run all checks of the project, unless these commits change only "
+                "documentation. When\n# they change a file that names packages, the "
+                "packages are also checked for known\n# vulnerabilities and malware. That "
+                "takes some seconds, and minutes when their list has\n# to be downloaded "
+                "over a slow connection. Each clone turns this hook on once with\n# git "
+                "config --local core.hooksPath .githooks\n",
+                now,
+            ),
+            (skipped + "elif ", "if "),
+            ('[ -z "$code" ] || (\n', "(\n"),
+            (
+                'if [ -n "$code" ] && { [ "$tips" != "$(git rev-parse HEAD)" ] ||\n    '
+                '[ -n "$(git status --porcelain)" ]; }; then',
+                'if [ "$tips" != "$(git rev-parse HEAD)" ] || [ -n "$(git status '
+                '--porcelain)" ]; then',
+            ),
+        ):
+            self.assertEqual(released.count(changed), 1, changed)
+            released = released.replace(changed, before)
+        # The one of v0.9.0 to v0.10.2 had a shorter comment at its start.
         before = (
             "# run all checks of the project. Each clone turns this on once with\n"
             "# git config --local core.hooksPath .githooks\n"
         )
-        new = self.hook.read_text()
-        old = new.replace(now, before)
-        self.assertNotEqual(old, new)
-        self.hook.write_text(old)
-        self.write("scripts/supply_chain.py", "# an older version\n")
         self.write("web/package.json", '{"dependencies": {"a": "1"}}')
         self.write("web/package-lock.json", "{}")
         self.write("web/.npmrc", "min-release-age=3\n")
-        code, out = self.run_check("setup", "--update")
-        self.assertEqual(code, 0, out)
-        for name in ("scripts/supply_chain.py", ".githooks/pre-push"):
-            self.assertIn(f"written: {name}\n", out)
-        self.assertEqual(self.hook.read_text(), new)
+        for old in (released, released.replace(now, before)):
+            with self.subTest(lines=old.count("\n")):
+                self.assertNotEqual(old, new)
+                self.hook.write_text(old)
+                self.write("scripts/supply_chain.py", "# an older version\n")
+                code, out = self.run_check("setup", "--update")
+                self.assertEqual(code, 0, out)
+                for name in ("scripts/supply_chain.py", ".githooks/pre-push"):
+                    self.assertIn(f"written: {name}\n", out)
+                self.assertEqual(self.hook.read_text(), new)
         self.assertTrue(os.access(self.hook, os.X_OK))
         # The hook was on before and does the check already.
         self.assertNotIn("pre-push hook", out)
@@ -2246,6 +2307,9 @@ class HookTests(Base):
         clone = self.base / "clone"
         self.assertIn(b"\r\n", (clone / "scripts/supply_chain.py").read_bytes())
         git(clone, "config", "core.hooksPath", ".githooks")
+        (clone / "two").write_text("two")
+        git(clone, "add", "two")
+        git(clone, "commit", "-q", "-m", "two")
         code, out, ran = self.push("origin", "main:new", folder=clone)
         self.assertEqual((code, ran[1:]), (0, ["check --full"]), out)
         # Another program than a shell is only named.

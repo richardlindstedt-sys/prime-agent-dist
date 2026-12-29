@@ -209,6 +209,13 @@ MISTAKES = ".prime/agent/mistakes.json"
 # The whitespace and link checks that pipeline.py writes into projects of any language.
 TEXT_CHECK = "scripts/check_text.py"
 OUR_SCRIPTS = (PurePosixPath(CHAIN).name, PurePosixPath(TEXT_CHECK).name)
+# A script that names check_text.py runs each of its checks that it names: a loop can
+# build the arguments, as in `for name in ("whitespace", "links")`.
+TEXT_CHECK_RE = re.compile(r"(?<![\w-])check_text\.py(?![\w-])")
+TEXT_CHECK_ARGS_RE = re.compile(r"\b(whitespace|links)\b")
+# The project's command for local CI, which runs its complete check.
+LOCAL_CI = "scripts/ci"
+LOCAL_CI_RE = re.compile(r"(?<![\w./-])(?:\./)?scripts/ci(?![\w./-])")
 HOOK_ON = "git config --local core.hooksPath .githooks"
 TAKEOVER = "~/.prime/agent/prompts/takeover.md"
 # What this setup keeps in a project for everybody who works on it.
@@ -807,7 +814,11 @@ def _unsaid(text: str) -> str:
 
 def commands(path: Path) -> str:
     """What a script runs or a settings file sets, without comments and messages."""
-    return _unsaid(_uncommented(path))
+    text = _unsaid(_uncommented(path))
+    if TEXT_CHECK_RE.search(text):
+        names = dict.fromkeys(TEXT_CHECK_ARGS_RE.findall(text))
+        text += "".join(f"\ncheck_text.py {name}" for name in names)
+    return text
 
 
 def _is_inside(path: Path, *bases: Path) -> bool:
@@ -2613,6 +2624,15 @@ def check_command(root: Path) -> tuple[str, str]:
     """The project's command for all checks, or else what is wrong with it."""
     find = _chain().get("_check_command")
     return find(root) if find else ("", "")
+
+
+def local_ci_command(root: Path) -> str:
+    """The project's command for local CI, which runs its complete check: an executable
+    scripts/ci that ENVIRONMENT.md names below ## Commands. "" when there is none."""
+    path = root / LOCAL_CI
+    named = LOCAL_CI_RE.search(_command_section(root))
+    runs = path.is_file() and os.access(path, os.X_OK)
+    return f"./{LOCAL_CI}" if named and runs else ""
 
 
 def check_script(command: str) -> str:

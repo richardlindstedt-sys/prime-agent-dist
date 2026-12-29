@@ -496,16 +496,20 @@ WORKFLOW_FILE = ".github/workflows/supply-chain.yml"
 HOOK_FILE = ".githooks/pre-push"
 HOOK_ON = "git config --local core.hooksPath .githooks"
 # SHA-256 of the hooks that released versions wrote, with CHECK for the command, so that
-# `setup --update` replaces them: v0.9.0 to v0.10.2. When HOOK changes, add the released
-# one here.
-OLD_HOOKS = {"42f66d5205cdc65d9d9ef457bb0ac840d1730275a16dca2613540cd152146d14"}
+# `setup --update` replaces them: v0.9.0 to v0.10.2, and v0.11.0 to v0.15.0. When HOOK
+# changes, add the released one here.
+OLD_HOOKS = {
+    "42f66d5205cdc65d9d9ef457bb0ac840d1730275a16dca2613540cd152146d14",
+    "fc62ba210752bc866c40a8afc5caebab5e281448c05a1fd5eb3810042630a640",
+}
 HOOK = """\
 #!/bin/sh
 # Before a push: look for secrets in the commits that the remote does not have yet, and
-# run all checks of the project. When these commits change a file that names packages,
-# the packages are also checked for known vulnerabilities and malware. That takes some
-# seconds, and minutes when their list has to be downloaded over a slow connection. Each
-# clone turns this hook on once with git config --local core.hooksPath .githooks
+# run all checks of the project, unless these commits change only documentation. When
+# they change a file that names packages, the packages are also checked for known
+# vulnerabilities and malware. That takes some seconds, and minutes when their list has
+# to be downloaded over a slow connection. Each clone turns this hook on once with
+# git config --local core.hooksPath .githooks
 exec >&2
 
 stop() {
@@ -541,26 +545,54 @@ for sha in $tips; do
         stop "scripts/supply_chain.py failed for commit $sha"
 done
 
-# The checks run on the files as they are here. That proves nothing about a file that is
-# in the pushed commits and has changed since.
 theirs=--remotes
 [ -z "$(git for-each-ref --count=1 "refs/remotes/$1/")" ] || theirs="--remotes=$1"
+# A file of the pushed commits that is not documentation, by the rule of next_step.py of
+# Prime Agent; of a merge, what it brings into its first parent. Without one, the checks
+# of the project do not run.
+# shellcheck disable=SC2086
+names=$(git -c core.quotePath=false log --format= --name-only --no-renames \\
+    --diff-merges=first-parent $tips --not "$theirs" --) ||
+    stop "cannot list the files of the pushed commits"
+code=
+while IFS= read -r name; do
+    case $name in
+    AGENTS.md | */AGENTS.md | CLAUDE.md | */CLAUDE.md | SKILL.md | */SKILL.md) ;;
+    skills/*/*.md | */skills/*/*.md | skills/*/*.markdown | */skills/*/*.markdown) ;;
+    "" | *.md | *.markdown | *.rst | *.adoc | *.png | *.jpg | *.jpeg | *.gif) continue ;;
+    LICENSE | */LICENSE | COPYING | */COPYING | NOTICE | */NOTICE) continue ;;
+    AUTHORS | */AUTHORS | CHANGELOG | */CHANGELOG) continue ;;
+    .prime/agent/docs-source.json) continue ;;
+    .prime/agent/contracts/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.json) continue ;;
+    esac
+    code=$name
+    break
+done <<END
+$names
+END
+
+# The checks run on the files as they are here. That proves nothing about a file that is
+# in the pushed commits and has changed since.
 changed() {
     git diff -z --no-renames --name-only --ignore-submodules=dirty HEAD
 }
 # shellcheck disable=SC2086
-if [ -n "$(changed | tr '\\0' ' ')" ] && [ -n "$(changed | xargs -0 \\
+if [ -z "$code" ]; then
+    echo "pre-push: the pushed commits change no file besides documentation, so the" \\
+        "checks of the project do not run"
+elif [ -n "$(changed | tr '\\0' ' ')" ] && [ -n "$(changed | xargs -0 \\
     git --literal-pathspecs log -1 --format=%h $tips --not "$theirs" --)" ]; then
     changed | tr '\\0' '\\n'
     stop "commit or stash these first: the checks would see other files than you push"
 fi
-(
+[ -z "$code" ] || (
     # In a linked worktree, Git commands of a test would work on this repository.
     # shellcheck disable=SC2046
     unset $(git rev-parse --local-env-vars)
     CHECK
 ) </dev/null || stop "CHECK failed"
-if [ "$tips" != "$(git rev-parse HEAD)" ] || [ -n "$(git status --porcelain)" ]; then
+if [ -n "$code" ] && { [ "$tips" != "$(git rev-parse HEAD)" ] ||
+    [ -n "$(git status --porcelain)" ]; }; then
     echo "pre-push: the checks passed with the files that are here now. The push does not" \\
         "send all of them:"
     [ "$tips" = "$(git rev-parse HEAD)" ] || echo "it sends another commit than HEAD"
