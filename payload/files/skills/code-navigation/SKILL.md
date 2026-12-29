@@ -64,4 +64,6 @@ python3 ~/.prime/agent/skills/code-navigation/start_serena.py --trust yes       
 
 Run it in the project folder. After it, after installing a missing tool, after the first build of the project, and after adding the first files of a new language, restart the server with `await mcp.reload("serena")`. One language that fails stops all of them, so switch it off and go on with the others. A missing tool that the project needs anyway belongs in the question about missing tools that `AGENTS.md` describes.
 
+`start_serena.py` starts no language server for Blood, Bicep, PowerShell or shell scripts. For Blood, its own compiler finds uses: `blood show --callers <symbol>` (or `--sig`), and `blood map --outline <path>` for the modules and their outline. For the others, use a text search.
+
 Serena keeps its data in `~/.local/share/prime-agent-serena/`, not in the repository. Do not commit a `.serena/` folder unless the project already uses one.

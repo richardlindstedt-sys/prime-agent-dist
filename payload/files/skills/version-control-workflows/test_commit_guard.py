@@ -228,7 +228,8 @@ class RecordVerifyTests(Base):
         git(self.repo, "add", "-A")
         self.commit()
         out = commit("notes.md", "one\n")
-        names = "linter for Python, type checker for Python, tests, secret scan"
+        names = "linter for Python, type checker for Python, tests, whitespace check, "
+        names += "link check, secret scan"
         self.assertIn(f"Note: the project lacks these basic checks: {names}.", out)
         self.assertIn("if a push follows and the user was not yet asked, ask", out)
         self.assertIn("When nobody can answer, skip the question.", out)
@@ -245,7 +246,8 @@ class RecordVerifyTests(Base):
             out = self.ok("check-commit", "reviewed")
         self.assertIn("did not look for missing checks: FileNotFoundError", out)
         self.assertIn("--outgoing <remote>", out)
-        out = commit("ENVIRONMENT.md", "Not wanted: secret scan, linter, tests\n")
+        declined = "secret scan, linter, tests, whitespace check, link check"
+        out = commit("ENVIRONMENT.md", f"Not wanted: {declined}\n")
         self.assertIn("basic checks: type checker for Python.", out)
         self.assertNotIn("--outgoing", out)
         write(self.repo / "mypy.ini", "")
@@ -257,7 +259,8 @@ class RecordVerifyTests(Base):
             git(self.repo, "rm", "-q", name)
         self.commit()
         out = commit("notes.md", "three\n")
-        self.assertNotIn("lacks these", out)
+        # Documents only: no secret scan is recommended, but the checks of their text.
+        self.assertIn("lacks these basic checks: whitespace check, link check.", out)
         self.assertIn(
             "looks for secrets. For a push without it, run this first: py", out
         )
@@ -664,8 +667,9 @@ class ReviewTests(Base):
         old = git(self.repo, "write-tree").strip()
         asks = (
             f"Tree {old} had no stored verdict. Did a reviewer answer about it already? "
-            "Then the next review covers only the changes since: send it to the same "
-            "reviewer. Changed since: app.py, new.py."
+            "Store that verdict for this tree as it was given; the next review then "
+            "covers only the changes since: send it to the same reviewer. Changed since: "
+            "app.py, new.py."
         )
         self.assertNotIn("no stored verdict", self.ok("record"))  # the same tree
         write(self.repo / "new.py", "x = 1\n")
@@ -681,6 +685,96 @@ class ReviewTests(Base):
         git(self.repo, "add", "-A")
         self.ok("record")
         self.assertNotIn("no stored verdict", self.stage_code("print(5)"))
+
+    def test_review_earlier_tree_keeps_its_finding_open(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        first = git(self.repo, "write-tree").strip()
+        self.stage_code("print(2)")
+        now = git(self.repo, "write-tree").strip()
+        out = self.say("reviewed", first, "changes-requested", "app.py prints 1")
+        self.assertIn(
+            f"Stored for earlier tree {first}, marked as earlier; tree {now} needs its "
+            "own verdict.",
+            out,
+        )
+        record = commit_guard.load_record(self.repo, "reviewed")
+        said = record["earlier_reviews"][0]
+        self.assertEqual(
+            {key: said[key] for key in ("tree", "reviewer", "verdict", "summary")},
+            {
+                "tree": first,
+                "reviewer": "qa",
+                "verdict": "changes-requested",
+                "summary": "app.py prints 1",
+            },
+        )
+        self.assertEqual(commit_guard.open_findings(record), "qa: app.py prints 1")
+        self.assertIn("has no review verdict", self.blocked(*verify))
+        # The next record names it to the reviewer, and an approval of the fix ends it.
+        self.assertIn("reviewer: qa: app.py prints 1", self.ok("record"))
+        self.say("reviewed", now, "approved", "fixed")
+        self.assertIn(
+            "Approved in the 'reviewed' record by qa: fixed", self.ok(*verify)
+        )
+        self.assertEqual(self.json("record")["earlier_reviews"], [said])
+
+    def test_review_earlier_tree_ends_the_verdicts_that_did_not_know_it(self):
+        verify = ("verify", "reviewed", "--contract", "task")
+        first = git(self.repo, "write-tree").strip()
+        self.stage_code("print(2)")
+        self.note("security")
+        self.ok(*verify)
+        out = self.say("reviewed", first, "changes-requested", "app.py prints 1")
+        self.assertIn("of security no longer count", out)
+        self.assertIn("has no review verdict", self.blocked(*verify))
+        # A verdict of the same reviewer on the tree now counts instead.
+        self.note("qa")
+        self.say("reviewed", first, "changes-requested", "app.py prints 1")
+        self.ok(*verify)
+
+    def test_late_verdict_of_carried_approval_still_counts(self):
+        """A carried approval is about an older tree than a late finding."""
+        verify = ("verify", "reviewed", "--contract", "task")
+        first = git(self.repo, "write-tree").strip()
+        self.say("reviewed", first, "approved")
+        self.stage_code("print(2)")
+        second = git(self.repo, "write-tree").strip()
+        write(self.repo / "CHANGELOG", "Fixed\n")
+        self.assertIn("No new review is needed.", self.stage_code("print(1)"))
+        record = commit_guard.load_record(self.repo, "reviewed")
+        self.assertEqual(record["reviews"]["qa"]["tree"], first)
+        self.ok(*verify)
+        out = self.say("reviewed", second, "changes-requested", "print(2) is wrong")
+        self.assertIn("The verdicts on tree", out)
+        self.assertIn("of qa no longer count", out)
+        self.assertIn("has no review verdict", self.blocked(*verify))
+
+    def test_review_earlier_tree_approval_does_not_approve_the_tree_now(self):
+        first = git(self.repo, "write-tree").strip()
+        self.stage_code("print(2)")
+        self.say("reviewed", first, "approved")
+        record = commit_guard.load_record(self.repo, "reviewed")
+        self.assertEqual(record["earlier_reviews"][0]["verdict"], "approved")
+        self.assertEqual(commit_guard.open_findings(record), "")
+        verify = ("verify", "reviewed", "--contract", "task")
+        self.assertIn("has no review verdict", self.blocked(*verify))
+
+    def test_review_earlier_tree_of_the_last_ten_only_and_never_skipped(self):
+        trees = [git(self.repo, "write-tree").strip()]
+        for number in range(2, 13):
+            self.stage_code(f"print({number})")
+            trees.append(git(self.repo, "write-tree").strip())
+        record = commit_guard.load_record(self.repo, "reviewed")
+        self.assertEqual([e["tree"] for e in record["earlier"]], trees[-2:0:-1])
+        args = ("--reviewer", "qa", "--verdict", "approved", "--summary", "ok")
+        for tree in (trees[0], "0" * 40):  # one too old, and one never recorded
+            out = self.blocked("review", "reviewed", "--tree", tree, *args)
+            self.assertIn("had no such tree before in this task", out)
+            self.assertIn("review the recorded tree", out)
+        self.ok("review", "reviewed", "--tree", trees[1], *args)
+        user = ("--reviewer", "user", "--verdict", "skipped", "--summary", "ship it")
+        out = self.blocked("review", "reviewed", "--tree", trees[1], *user)
+        self.assertIn(f"store that for tree {trees[-1]}", out)
 
     def test_a_second_review_covers_only_the_fixes(self):
         by = ("--reviewer", "qa", "--summary", "s", "--verdict", "changes-requested")
@@ -969,6 +1063,8 @@ class KeptApprovalTests(Base):
         super().setUp()
         for name in ("app.py", "own.py", "lib.py"):
             write(self.repo / name, "print(0)\n")
+        # A first document beside changed code would ask for a link check.
+        write(self.repo / "README.md", "Old\n")
         git(self.repo, "add", "-A")
         self.commit()
         self.contract("new", "task", "--title", "Task", "--criterion", "works")
@@ -1000,6 +1096,25 @@ class KeptApprovalTests(Base):
         self.contract("add", "task", "--criterion", "more")
         git(self.repo, "add", "own.py")
         self.assertIn(self.KEPT, self.ok("record", "reviewed"))
+
+    def test_edit_ends_approval(self):
+        """A criterion is part of what the reviewer approved; its evidence is not."""
+        self.prove("tests pass, later")
+        self.assertIn(self.KEPT, self.ok("record", "reviewed", "--worktree"))
+        for option, value in (
+            ("--text", "works with long names"),
+            ("--check", "tests"),
+        ):
+            proc = self.contract("edit", "task", "c1", option, value)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.prove("tests pass again")
+            out = self.ok("record", "reviewed", "--worktree")
+            self.assertNotIn(self.KEPT, out)
+            self.assertIn("must confirm reviewing", out)
+            finish = ("finish", "reviewed", "--contract", "task")
+            self.assertIn("changed code has no review verdict", self.blocked(*finish))
+            self.say("reviewed", self.record_worktree(), "approved")
+            self.ok(*finish)
 
     def test_a_second_reviewer_can_still_answer_for_what_was_approved(self):
         tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
@@ -1140,6 +1255,57 @@ class KeptApprovalTests(Base):
         del record["snapshot"]
         path.write_text(json.dumps(record))
         self.assertNotIn(self.KEPT, self.stage("app.py"))
+
+
+class OutdatedRunTests(Base):
+    """A check that ran before the last change of code counts for nothing, in the report
+    and in the guard alike."""
+
+    VERIFY = ("verify", "reviewed", "--contract", "task")
+
+    def setUp(self):
+        super().setUp()
+        self.code_before()
+        write(self.repo / "app.py", "X = 1\n")
+        self.contract("new", "task", "--title", "Task", "--criterion", "app loads")
+        self.check("c1", "--", sys.executable, "-B", "-c", "import app")
+        write(self.repo / "app.py", "X = 2\n")
+
+    def check(self, *args: str) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(CONTRACT), "run", "task", *args],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def gap(self, *staged: str) -> str:
+        proc = self.contract("report", "task", *staged, "--json")
+        said = "proven before these files changed: app.py"
+        gaps = [gap for gap in json.loads(proc.stdout)["gaps"] if said in gap]
+        self.assertEqual(len(gaps), 1, proc.stdout)
+        self.assertTrue(gaps[0].endswith("`contract.py run task --again`"), gaps[0])
+        return gaps[0]
+
+    def test_outdated_same_in_guard_verify(self):
+        git(self.repo, "add", "-A")
+        self.ok("record")
+        self.review()
+        self.assertIn(self.gap("--staged"), self.blocked(*self.VERIFY))
+        self.check("--again")
+        git(self.repo, "add", "-A")
+        self.assertIn("No new review is needed.", self.ok("record"))
+        self.ok(*self.VERIFY)
+
+    def test_outdated_same_in_guard_finish(self):
+        self.say("reviewed", self.record_worktree(), "approved")
+        finish = ("finish", "reviewed", "--contract", "task")
+        self.assertIn(self.gap(), self.blocked(*finish))
+        self.check("--again")
+        self.record_worktree()
+        self.ok(*finish)
 
 
 class CleanMergeTests(Base):

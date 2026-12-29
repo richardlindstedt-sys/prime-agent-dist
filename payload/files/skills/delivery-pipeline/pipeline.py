@@ -8,7 +8,8 @@
 
 `setup` writes what the project does not have: scripts/check with the checks for its
 languages, strict settings for their tools, settings that keep brand-new packages out,
-and what `supply_chain.py setup --hook` adds. A linter, formatter, type checker or test
+scripts/check_text.py for trailing whitespace and broken links in any project, and what
+`supply_chain.py setup --hook` adds. A linter, formatter, type checker or test
 runner that is there already stays. It never changes a file that exists, but says what to
 add to it; only a pyproject.toml without settings for these tools gets them at its end. It
 installs nothing: it prints what is left to do. `--language Python` adds a language that
@@ -16,7 +17,9 @@ has no file here yet.
 
 `prove` runs the check in a copy of the project. Then it plants one typical mistake at a
 time in a new file of that copy, such as a wrong type or a failing test, and expects the
-check to fail. The project itself does not change, and containers that the check starts
+check to fail. The mistakes that .prime/agent/mistakes.json declares, such as a product
+bug, follow: a new file or one replacement in a file, each stopped only when the check
+that it names fails, and no other. The project itself does not change, and containers that the check starts
 with docker compose have names of their own. A database outside the project, such as one
 that .env names by its address, is used by each run.
 
@@ -36,14 +39,17 @@ import json
 import os
 import re
 import runpy
+import secrets
 import shlex
 import shutil
 import signal
+import string
 import subprocess
 import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime
 from fnmatch import fnmatch
@@ -57,6 +63,10 @@ LANGUAGE_OF, TEST_DIRS = SCAN["LANGUAGE_OF"], SCAN["TEST_DIRS"]
 SKILLS = "~/.prime/agent/skills"
 GUIDE = "~/.prime/agent/ENGINEERING.md"
 JS, PYTHON, GO, RUST = "JavaScript/TypeScript", "Python", "Go", "Rust"
+POWERSHELL, DOCKER, DOTNET, BLOOD = "PowerShell", "Dockerfile", ".NET", "Blood"
+MARKDOWN = "Markdown"  # no language of the scan: its checks are those of any text
+# Tests by what is in a file, for languages whose test files have no fixed names.
+TEST_CODE = {".cs": SCAN["DOTNET_TEST_RE"], ".blood": SCAN["BLOOD_TEST_RE"]}
 TOP = PurePosixPath(".")
 CHECK_FILE = "scripts/check"
 CHECK = r'''#!/usr/bin/env python3
@@ -64,8 +74,10 @@ CHECK = r'''#!/usr/bin/env python3
 
 Ends with 0 only when every check ran and passed. This file belongs to the project:
 change the table when its tools change, and leave no check out to get a green result.
+A passed --full run is remembered for a day, for exactly these files; --again repeats it.
 """
 
+import json
 import os
 import re
 import shlex
@@ -74,6 +86,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime
+from fnmatch import fnmatch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -81,19 +96,78 @@ ROOT = Path(__file__).resolve().parent.parent
 # browser tests that need the finished build.
 FAST, FULL, LAST = "fast", "full", "last"
 # Name, command (no shell reads it), when it runs, and its folder if it is not the root.
+# A word such as {*.sh,*.bash} stands for the files of these names that Git knows, also
+# new ones; !name leaves some out. A check without such files has nothing to do.
 CHECKS = [
 @CHECKS@]
 INSTALL = "@INSTALL@"  # gets the tools of the table
 SILENT = ("gofmt -l",)  # these only print something when they find a mistake
 COLORS = r"\x1b(?:\[[0-9;]*m|\]8;.*?(?:\x07|\x1b\\))"  # and links
+FILES_RE = re.compile(r"\{([^{}\s]+)\}")
+# In the Git directory: when exactly these files passed --full. The tools outside the
+# project can change, so it counts for a day.
+PASSED, VALID = "prime-agent-check-passed.json", 24 * 3600
+# What a run of the check through a contract writes; it does not change what is checked.
+CONTRACTS = ".prime/agent/contracts"
 
 
-def start(command, folder, output):
+def git(folder, *args, **variables):
+    """What a Git command prints, or None when it fails."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(
+        ["git", *args],
+        cwd=folder,
+        env={**env, **variables},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def files(folder, patterns):
+    """The files below a folder whose names fit the patterns."""
+    listed = git(folder, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if listed is None:  # no Git here: the files outside hidden folders
+        names = []
+        for place, folders, found in os.walk(folder):
+            folders[:] = [f for f in folders if not f.startswith(".")]
+            names += [os.path.relpath(os.path.join(place, n), folder) for n in found]
+        listed = "\0".join(names)
+    wanted = [p for p in patterns if not p.startswith("!")]
+    unwanted = [p[1:] for p in patterns if p.startswith("!")]
+    found = []
+    for name in filter(None, listed.split("\0")):
+        base = os.path.basename(name)
+        if (
+            any(fnmatch(base, p) for p in wanted)
+            and not any(fnmatch(base, p) for p in unwanted)
+            and os.path.isfile(os.path.join(folder, name))
+        ):
+            found.append(name)
+    return sorted(found)
+
+
+def expand(command, folder):
+    """The words of a command with the files of each {...}; None when there are none."""
+    words = []
+    for word in shlex.split(command):
+        found = FILES_RE.fullmatch(word)
+        if not found:
+            words.append(word)
+            continue
+        names = files(ROOT / folder, found[1].split(","))
+        if not names:
+            return None
+        words += names
+    return words
+
+
+def start(words, folder, output):
     """Start a check with the tools of the project; None when its tool is missing."""
     places = ("node_modules/.bin", ".venv/bin")
     bins = [str(base / place) for base in (ROOT / folder, ROOT) for place in places]
     path = os.pathsep.join([*bins, os.environ.get("PATH", os.defpath)])
-    words = shlex.split(command)
     if not shutil.which(words[0], path=path):
         return None
     # With CI, test runners do not wait for changes and refuse a focused test.
@@ -110,15 +184,19 @@ def run(checks):
     try:
         for name, command, _, *folder in checks:
             output = tempfile.TemporaryFile()
-            process = start(command, "".join(folder), output)
-            started.append((name, command, process, output))
-        for name, command, process, output in started:
+            words = expand(command, "".join(folder))
+            process = start(words, "".join(folder), output) if words else None
+            started.append((name, command, words, process, output))
+        for name, command, words, process, output in started:
+            if words is None:
+                print(f"ok      {name}: no files for it", flush=True)
+                continue
             code = process.wait() if process else None
             output.seek(0)
             text = output.read().decode(errors="replace").strip()
             text = re.sub(COLORS, "", text)
             if process is None:
-                text = f"{shlex.split(command)[0]} is not installed. Run `{INSTALL}`; "
+                text = f"{words[0]} is not installed. Run `{INSTALL}`; "
                 text += "ENVIRONMENT.md names the tools of the computer."
             if code == 0 and not (text and command.startswith(SILENT)):
                 print(f"ok      {name}", flush=True)
@@ -126,22 +204,73 @@ def run(checks):
                 failed += 1
                 print(f"FAILED  {name}: {command}\n{text}\n", flush=True)
     finally:
-        for _, _, process, _ in started:
+        for _, _, _, process, _ in started:
             if process and process.poll() is None:
                 process.terminate()
     return failed
 
 
+def files_tree():
+    """The tree that a commit of the files as they are would have, without the
+    contracts; None outside Git. The index and the objects are temporary, and flags that
+    hide changes in the real index have no effect."""
+    objects = git(ROOT, "rev-parse", "--git-path", "objects")
+    if objects is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="check-") as folder:
+        (Path(folder) / "objects").mkdir()
+        variables = {
+            "GIT_INDEX_FILE": str(Path(folder) / "index"),
+            "GIT_OBJECT_DIRECTORY": str(Path(folder) / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str((ROOT / objects).resolve()),
+        }
+        head = git(ROOT, "rev-parse", "--verify", "--quiet", "HEAD")
+        steps = (
+            ("read-tree", "HEAD") if head else ("read-tree", "--empty"),
+            ("add", "--all"),
+            ("rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", CONTRACTS),
+        )
+        if all(git(ROOT, *step, **variables) is not None for step in steps):
+            return git(ROOT, "write-tree", **variables)
+    return None
+
+
+def passes():
+    """The file of the passes, and those of them that still count."""
+    path = ROOT / git(ROOT, "rev-parse", "--git-path", PASSED)
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        now = time.time()
+        return path, {k: v for k, v in stored.items() if 0 <= now - v < VALID}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return path, {}  # none yet, or damaged: nothing has passed
+
+
 def main(options):
-    if options not in ([], ["--full"]):
-        print("usage: scripts/check [--full]", file=sys.stderr)
+    if options not in ([], ["--full"], ["--full", "--again"]):
+        print("usage: scripts/check [--full [--again]]", file=sys.stderr)
         return 2
     levels = (FAST, FULL, LAST) if options else (FAST,)
     chosen = [[check for check in CHECKS if check[2] == level] for level in levels]
     if not chosen[0]:
         print("FAILED  the table in scripts/check has no fast check: add one")
         return 1
-    return 1 if sum([run(checks) for checks in chosen]) else 0
+    # The copies of `pipeline.py prove` have planted mistakes and remember nothing.
+    memory = options and os.environ.get("PRIME_CHECK_NO_MEMORY") != "1"
+    tree = files_tree() if memory else None
+    path, valid = passes() if tree else (None, {})
+    if tree in valid and "--again" not in options:
+        when = datetime.fromtimestamp(valid[tree]).isoformat(" ", "minutes")
+        print(f"passed before for exactly these files at {when}; --again repeats it")
+        return 0
+    if sum([run(checks) for checks in chosen]):
+        return 1
+    # Every check ran and passed, and on these files only when no check changed them.
+    if path and files_tree() == tree:
+        new = path.with_name(f"{path.name}.{os.getpid()}")
+        new.write_text(json.dumps({**valid, tree: time.time()}) + "\n", encoding="utf-8")
+        new.replace(path)
+    return 0
 
 
 if __name__ == "__main__":
@@ -150,6 +279,121 @@ if __name__ == "__main__":
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:
         sys.exit(130)
+'''
+
+TEXT_CHECK = SCAN["TEXT_CHECK"]  # beside it, for every project
+MISTAKES = SCAN["MISTAKES"]  # what the project declares for `prove`
+TEXT = r'''#!/usr/bin/env python3
+"""Checks of the text in a project of any language.
+
+    python3 scripts/check_text.py whitespace
+    python3 scripts/check_text.py links
+
+`whitespace` names spaces at the end of a line and blank lines at the end of a file, in the
+files that Git knows, as `git diff --check` sees them. A file that keeps them gets
+`<path> -whitespace` in .gitattributes. In Markdown, a line break is a backslash at the end
+of the line, not two spaces.
+
+`links` names each relative link in a Markdown file whose file is not there. A link that
+stays as it is gets `<!-- link-check: ignore -->` in its line.
+
+This file belongs to the project. It needs Python 3.11 or later and Git.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parent.parent
+# Other people's files and translations, which the project does not write itself.
+FOREIGN = {"vendor", "node_modules", "third_party", "i18n", "locales", "locale"}
+IGNORE = "<!-- link-check: ignore -->"
+LINK_RE = re.compile(r"\[[^\]]*\]\(\s*(<[^>\n]*>|[^)\s]+)[^)]*\)")
+# Not footnotes, [^1]: text.
+REFERENCE_RE = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(<[^>\n]*>|\S+)")
+INDENTED_RE = re.compile(r"(?: {4}|\t)")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+CODE_RE = re.compile(r"(`+).*?\1")
+
+
+def git(*args: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(
+        ["git", *args],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def whitespace() -> int:
+    # The empty tree of this repository, also when its objects have SHA-256 names.
+    empty = git("hash-object", "-t", "tree", "/dev/null")
+    # A file with the line ends of Windows has a CR before each LF: that is no finding.
+    check = ("-c", "core.whitespace=cr-at-eol", "diff", "--check")
+    done = git(*check, empty.stdout.strip(), "--")
+    print((done.stdout + done.stderr).strip() or "no trailing whitespace")
+    return 1 if empty.returncode or done.returncode else 0
+
+
+def targets(text: str) -> Iterator[tuple[int, str]]:
+    """Each link target with its line number, outside code: fenced, indented by four
+    spaces after an empty line, or in backticks."""
+    fence, indented, after_empty = "", False, True
+    for number, line in enumerate(text.splitlines(), 1):
+        found = FENCE_RE.match(line)
+        if found and (not fence or found[1].startswith(fence)):
+            fence = "" if fence else found[1][0] * 3
+            continue
+        indented = bool(INDENTED_RE.match(line)) and (after_empty or indented)
+        after_empty = not line.strip()
+        if fence or indented or IGNORE in line:
+            continue
+        line = CODE_RE.sub("", line)
+        for target in [*LINK_RE.findall(line), *REFERENCE_RE.findall(line)]:
+            yield number, target.strip("<>")
+
+
+def links() -> int:
+    done = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if done.returncode:
+        print(done.stderr.strip())
+        return 1
+    missing = 0
+    for name in sorted(set(done.stdout.split("\0"))):
+        path = PurePosixPath(name)
+        if path.suffix.lower() != ".md" or FOREIGN & set(path.parts[:-1]):
+            continue
+        if not (ROOT / path).is_file():  # deleted
+            continue
+        text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+        for number, target in targets(text):
+            # Addresses, mail and places in the same file are not files here.
+            if re.match(r"[A-Za-z][\w+.-]*:|//|#", target):
+                continue
+            file = unquote(re.split(r"[#?]", target)[0])
+            # From the top of the project, as on GitHub, or from the file's folder.
+            place = ROOT / (file[1:] if file.startswith("/") else path.parent / file)
+            if file and not place.exists():
+                print(f"{path}:{number}: {target} is not there")
+                missing += 1
+    print(f"{missing} broken links" if missing else "no broken links")
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    checks = {"whitespace": whitespace, "links": links}
+    if sys.argv[1:] not in ([name] for name in checks):
+        print("usage: scripts/check_text.py whitespace|links", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(checks[sys.argv[1]]())
 '''
 
 
@@ -174,7 +418,10 @@ pdm.lock  pdm add -d  pdm install  pdm lock --check  pdm run
 Pipfile.lock  pipenv install --dev  pipenv sync --dev  pipenv verify  pipenv run
 """)
 # Language, job, the package or file that shows the tool, its command, and its packages.
-# The last one of a job is for a project that has none.
+# The last one of a job is for a project that has none. Builds of .NET side by side
+# fight over bin/ and obj/, so each has a folder of its own, and an earlier build would
+# hide the warnings of the files it built. Each check of Blood has a store of its own:
+# two in one store stop each other.
 TOOLS = _rows(r"""
 JavaScript/TypeScript  format  prettier|\.prettierrc.*|prettier\.config\..+  prettier --check .  prettier
 JavaScript/TypeScript  format  oxfmt|\.oxfmtrc\..+  oxfmt --check  oxfmt
@@ -216,6 +463,19 @@ Rust  format  -  cargo fmt --all --check
 Rust  types  -  cargo clippy --workspace --all-targets --locked -- -D warnings
 Rust  linter  -  cargo clippy --workspace --all-targets --locked -- -D warnings
 Rust  tests  -  cargo test --workspace --locked
+PowerShell  linter  -  pwsh -NoProfile -NonInteractive -Command "Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1 -EnableExit"
+PowerShell  tests  -  pwsh -NoProfile -NonInteractive -Command "Invoke-Pester -CI"
+Bicep  types  -  bicep lint --pattern "**/*.bicep"
+Bicep  linter  -  bicep lint --pattern "**/*.bicep"
+Dockerfile  linter  -  hadolint {Dockerfile,*.Dockerfile,Dockerfile.*,Containerfile,*.Containerfile,Containerfile.*,!*.dockerignore}
+Shell  linter  -  shellcheck {*.sh,*.bash}
+.NET  format  -  dotnet format whitespace --folder --verify-no-changes
+.NET  types  -  dotnet build --no-incremental -warnaserror --artifacts-path .artifacts/build
+.NET  linter  -  dotnet build --no-incremental -warnaserror --artifacts-path .artifacts/build
+.NET  tests  -  dotnet test --artifacts-path .artifacts/test
+Blood  types  -  blood --db .blood/check check
+Blood  linter  -  blood --db .blood/lint lint
+Blood  tests  -  blood --db .blood/test test
 """)
 # A settings file, a pattern that shows a setting in it, and the setting. Several of the
 # tools do not run without node_modules, which Yarn only makes when it is told to.
@@ -252,6 +512,8 @@ tsconfig.json  "noUncheckedIndexedAccess"\s*:\s*true  "noUncheckedIndexedAccess"
 tsconfig.json  "noUnusedLocals"\s*:\s*true  "noUnusedLocals": true
 tsconfig.json  "noImplicitOverride"\s*:\s*true  "noImplicitOverride": true
 tsconfig.json  "noFallthroughCasesInSwitch"\s*:\s*true  "noFallthroughCasesInSwitch": true
+bicepconfig.json  "no-unused-vars"\s*:\s*\{\s*"level"\s*:\s*"error"  "no-unused-vars": {"level": "error"}
+bicepconfig.json  "no-unused-params"\s*:\s*\{\s*"level"\s*:\s*"error"  "no-unused-params": {"level": "error"}
 """)
 OTHER_NAMES = {
     "biome.json": r"biome\.jsonc?",
@@ -365,7 +627,7 @@ TYPED_APART = (
 TABLES = {
     "ruff": """\
 [tool.ruff]
-extend-exclude = ["scripts/supply_chain.py"]
+extend-exclude = ["scripts/supply_chain.py", "scripts/check_text.py"]
 
 [tool.ruff.lint]
 # With the default rules: security, unused arguments, swallowed errors, comments that
@@ -385,7 +647,7 @@ check-typed-exception = true
     "mypy": """\
 [tool.mypy]
 strict = true
-exclude = ['^scripts/supply_chain\\.py$']
+exclude = ['^scripts/(?:supply_chain|check_text)\\.py$']
 """,
     "pytest": """\
 [tool.pytest.ini_options]
@@ -399,6 +661,57 @@ pythonpath = [".", "src"]
 # New versions wait: most bad ones are found in their first days.
 exclude-newer = "3 days"
 """,
+}
+# The settings of the checks of other languages, written where there are none.
+BICEP_RULES = (
+    "no-unused-vars no-unused-params no-unused-existing-resources no-unnecessary-dependson "
+    "no-hardcoded-env-urls no-loc-expr-outside-params outputs-should-not-contain-secrets "
+    "secure-parameter-default secure-params-in-nested-deploy secure-secrets-in-params "
+    "adminusername-should-not-be-literal protect-commandtoexecute-secrets "
+    "use-secure-value-for-secure-inputs prefer-interpolation simplify-interpolation "
+    "simplify-json-null use-parent-property use-resource-id-functions "
+    "use-resource-symbol-reference use-stable-resource-identifiers use-stable-vm-image "
+    "use-safe-access artifacts-parameters no-deployments-resources "
+    "prefer-unquoted-property-names what-if-short-circuiting no-conflicting-metadata"
+).split()
+LANGUAGE_SETTINGS = {
+    "PowerShell": {
+        "PSScriptAnalyzerSettings.psd1": """\
+@{
+    # With -EnableExit, each finding of these fails the check, warnings too.
+    Severity = @('Error', 'Warning')
+}
+""",
+    },
+    # bicep lint fails only for errors; its rules warn unless they are set to "error".
+    "Bicep": {
+        "bicepconfig.json": json.dumps(
+            {
+                "analyzers": {
+                    "core": {
+                        "enabled": True,
+                        "rules": {rule: {"level": "error"} for rule in BICEP_RULES},
+                    }
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+    },
+}
+# What the tools of these languages write into the project, and what installs the
+# packages of the project.
+LANGUAGE_OUTPUT = {
+    "PowerShell": ("", "testResults.xml"),  # Invoke-Pester -CI
+    ".NET": ("bin obj .artifacts", ""),
+    "Blood": (".blood", ""),  # its store
+}
+LANGUAGE_INSTALL = {".NET": "dotnet restore"}
+FIRST_TESTS = {
+    "PowerShell": "tests/<Name>.Tests.ps1 with a Describe block, which Invoke-Pester finds",
+    ".NET": "a test project, such as `dotnet new xunit -o tests/<Name>.Tests`, with "
+    "`dotnet sln add` and a reference to the project that it tests",
+    "Blood": '<name>_tests.blood beside the code, with a block `test "..." { assert ... }`',
 }
 # The browser tests of a web page: their settings, what each test looks at besides its own
 # steps, and a first one.
@@ -664,6 +977,7 @@ FORMATTERS = {
     "ruff": "ruff format .",
     "gofmt": "gofmt -w .",
     "cargo": "cargo fmt --all",
+    "dotnet": "dotnet format whitespace --folder",
 }
 # How the tools excuse every finding in old code at once, each where it stands: a command
 # and what belongs to it.
@@ -685,6 +999,23 @@ EXCUSES = {
     "mypy": (
         "",
         "`# mypy: ignore-errors` in the first line of each file that mypy names",
+    ),
+    "pwsh": (
+        "",
+        "`[Diagnostics.CodeAnalysis.SuppressMessageAttribute('<rule>', '', Justification "
+        "= 'old code')]` before the param() of each script or function that "
+        "Invoke-ScriptAnalyzer names",
+    ),
+    "bicep": ("", "`#disable-next-line <rule>` above each line that bicep lint names"),
+    "hadolint": ("", "`# hadolint ignore=<code>` above each line that hadolint names"),
+    "shellcheck": (
+        "",
+        "`# shellcheck disable=<code>` above each line that shellcheck names",
+    ),
+    "dotnet": (
+        "",
+        "`#pragma warning disable <code>` and `#pragma warning restore <code>` around "
+        "each line that dotnet build names",
     ),
 }
 # Yarn 1 has another lock file check and settings file than the one of NODE_MANAGERS.
@@ -710,6 +1041,8 @@ ENGINES = {
 }
 MANIFESTS = {"package.json": JS, "go.mod": GO, "Cargo.toml": RUST}
 MANIFESTS |= dict.fromkeys(["pyproject.toml", "requirements.txt", "setup.py"], PYTHON)
+MANIFESTS |= {"package.blood": BLOOD, "workspace.blood": BLOOD}
+DOTNET_MANIFESTS = {".sln", ".slnx", ".csproj", ".fsproj", ".vbproj"}  # by suffix
 UI_TESTS = f"as {SKILLS}/ui-testing/SKILL.md describes (Tests that stay in the project)"
 
 
@@ -745,6 +1078,8 @@ def _json(data: Any) -> str:
 
 def _is_test(root: Path, name: PurePosixPath, by_name: bool = False) -> bool:
     """Whether a file has tests. `by_name` is enough for a runner to start it."""
+    if name.suffix in TEST_CODE:
+        return bool(TEST_CODE[name.suffix].search(_read(root / name)))
     if SCAN["TEST_FILE_RE"].fullmatch(name.name):
         # Such as the tests.py of a new Django app, with only a comment.
         python = name.suffix == ".py" and not by_name
@@ -758,16 +1093,24 @@ def _is_test(root: Path, name: PurePosixPath, by_name: bool = False) -> bool:
 def _sources(files: list[PurePosixPath], language: str) -> list[PurePosixPath]:
     """The files of a language without samples, settings and what this setup writes."""
     settings = re.compile(
-        r"(?:^|/)\.|\.config\.\w+$|\.d\.[cm]?ts$|^scripts/supply_chain\.py$"
+        r"(?:^|/)\.|\.config\.\w+$|\.d\.[cm]?ts$|^scripts/(?:supply_chain|check_text)\.py$"
     )
     return [
         name
         for name in files
-        if LANGUAGE_OF.get(name.suffix) == language
+        if SCAN["language_of"](name) == language
+        and MANIFESTS.get(name.name) != BLOOD  # package.blood
         and not SCAN["_is_sample"](name)
         and not settings.search(name.as_posix())
         and not SCAN["CHECK_COMMAND_RE"].fullmatch(name.as_posix())
     ]
+
+
+def _manifest(name: PurePosixPath) -> str | None:
+    """The language whose manifest this file is."""
+    return MANIFESTS.get(name.name) or (
+        DOTNET if name.suffix in DOTNET_MANIFESTS else None
+    )
 
 
 def _grit(unit: Unit) -> str:
@@ -966,7 +1309,7 @@ def _units(root: Path, files: list[PurePosixPath], languages: list[str]) -> list
     locks = [row[0] for row in (*NODE_MANAGERS, *PYTHON_MANAGERS)]
     for language in languages:
         sources = _sources(files, language)
-        own = [n for n in files if MANIFESTS.get(n.name) == language]
+        own = [n for n in files if _manifest(n) == language]
         places = sorted({n.parent for n in own if not SCAN["_is_sample"](n)}) or [TOP]
         least = min(len(place.parts) for place in places)
         parts: dict[PurePosixPath, list[PurePosixPath]] = {
@@ -1018,9 +1361,11 @@ class Setup:
         self.committed = _old_files(root)
         self.new = not self.committed
         writers = {JS: self.node, PYTHON: self.python, GO: self.go, RUST: self.rust}
+        writers |= dict.fromkeys(SCAN["LANGUAGE_TOOLS"], self.tools_of_computer)
         for unit in units:
             writers.get(unit.language, self.unknown)(unit)
             self.framework(unit)
+        self.text_check()
         self.ignore_file()
         self.check_file()
 
@@ -1744,6 +2089,40 @@ class Setup:
         if not unit.tests and not any(map(SCAN["RUST_TEST_RE"].search, texts)):
             self.first_test(unit, "tests", f"one for {unit.language}")
 
+    def tools_of_computer(self, unit: Unit) -> None:
+        """PowerShell, Bicep, Dockerfile, Shell, .NET and Blood: their tools come with
+        the computer, not with the packages of the project. This only names them."""
+        for command, (jobs, _) in unit.tools({}, "").items():
+            self.add(unit, " and ".join(jobs), command)
+        for name, content in LANGUAGE_SETTINGS.get(unit.language, {}).items():
+            self.settings(unit, name, content)
+        folders, files = LANGUAGE_OUTPUT.get(unit.language, ("", ""))
+        self.ignored |= dict.fromkeys(folders.split())
+        self.ignored_files |= dict.fromkeys(files.split())
+        if install := LANGUAGE_INSTALL.get(unit.language):
+            self.install.append(unit.typed(install))
+        for tool, how in SCAN["LANGUAGE_TOOLS"][unit.language]:
+            if not SCAN["_find_tool"](self.root, tool):
+                self.first.append(f"install {tool}, which the checks need: {how}")
+        if unit.language not in SCAN["NO_TESTS"] and not unit.tests:
+            self.first_test(unit, "tests", FIRST_TESTS[unit.language])
+
+    def text_check(self) -> None:
+        """The checks of the text that every project gets, as far as the user wants them:
+        whitespace and links."""
+        jobs = [
+            job
+            for job, check in (
+                ("whitespace", "whitespace check"),
+                ("links", "link check"),
+            )
+            if _is_wanted(self.root, check)
+        ]
+        if jobs and not (self.root / TEXT_CHECK).exists():
+            self.write(TEXT_CHECK, TEXT)
+        for job in jobs:
+            self.checks.append((job, f"python3 {TEXT_CHECK} {job}", "FAST", TOP))
+
     def unknown(self, unit: Unit) -> None:
         line = f"add the checks for {unit.language} to the table in {CHECK_FILE}"
         self.edits.append(f"{line}: format, linter, tests. This script knows none")
@@ -1791,11 +2170,18 @@ class Setup:
             text += str(manifest.get("scripts"))
         text = re.sub(r"[\s\"',\\]+", " ", text)
         several = {row[3].split()[0] for row in (*NODE_MANAGERS, *PYTHON_MANAGERS)}
+        several |= {"ruff", "go", "cargo", "dotnet", "bicep"}
         keys = []
         for _, command, _, _ in self.checks:
             first, second, *more = [*command.split(), "", ""]
-            if first in {"ruff", "go", "cargo", *several}:  # one tool for several jobs
+            if first == "blood":  # its job comes after the store
+                first = f"blood {command.split()[-1]}"
+            elif first in several:  # one tool for several jobs
                 first = more[0] if second == "run" else f"{first} {second}"
+            elif first == "pwsh":  # the command of PowerShell that it runs
+                first = re.findall(r"\w+-\w+", command)[0]
+            elif first == "python3":  # such as scripts/check_text.py links
+                first = f"{PurePosixPath(second).name} {more[0]}"
             keys.append(f"{first} {more[0]}" if first == "go tool" else first)
         missing = []
         for (name, command, _, folder), first in zip(self.checks, keys, strict=True):
@@ -1815,17 +2201,25 @@ class Setup:
                 missing.append(f"\n- {name}: `{command}`")
         if missing:
             line = f"add to {found[0]} what it does not run yet:"
+            if "{" in "".join(missing):
+                line += (
+                    " ({a,b} stands for the files of these names that Git knows, new "
+                    "ones too, and !name leaves some out)"
+                )
             self.edits.append(line + "".join(missing))
 
 
 def setup(root: Path, is_git: bool, asked: list[str]) -> int:
     files, _ = SCAN["list_files"](root, is_git)
     known = [*SCAN["LINTERS"], *SCAN["OTHER_LANGUAGES"]]
-    languages = SCAN["_main_languages"](files, known) or [
-        MANIFESTS[name.name] for name in files if name.name in MANIFESTS
+    languages = SCAN["_main_languages"](files, known, root=root) or [
+        language for name in files if (language := _manifest(name))
     ]
+    # Documents alone get the checks of their text; those of this setup do not count.
+    texts = MARKDOWN in asked or any(map(SCAN["_is_own_document"], files))
+    asked = [language for language in asked if language != MARKDOWN]
     languages = list(dict.fromkeys([*languages, *asked]))
-    if not languages:
+    if not languages and not texts:
         raise PipelineError(
             "there is no source file and no manifest here yet. Name the language that "
             "comes, for example `setup --language TypeScript`"
@@ -1912,6 +2306,9 @@ def setup(root: Path, is_git: bool, asked: list[str]) -> int:
 # `pipeline.py prove` -------------------------------------------------------------------
 
 LIMIT = 600  # seconds for one run of the check
+# The line in which scripts/check names a check that failed; .prime/agent/mistakes.json
+# can name another one.
+FAILED_LINE = "^FAILED  {check}: "
 COLORS = r"\x1b(?:\[[0-9;]*m|\]8;.*?(?:\x07|\x1b\\))"  # and links
 # Language, kind of mistake, a file that has only this mistake and is in order for every
 # formatter, and what usually lets it through. The first one of a language has no mistake.
@@ -1942,6 +2339,22 @@ Rust  -  fn main() {}\n
 Rust  types  fn main() {\n\tlet _canary: i32 = true;\n}\n
 Rust  linter  fn main() {\n\treturn;\n}\n  clippy needs `-- -D warnings`
 Rust  format  fn main(){}\n
+PowerShell  -  function Get-Canary {\n\t1\n}\n
+PowerShell  swallowed errors  function Get-Canary {\n\ttry {\n\t\tGet-Item canary\n\t} catch {}\n}\n  Invoke-ScriptAnalyzer needs -EnableExit, and its settings need the severity Warning, which has PSAvoidUsingEmptyCatchBlock
+Bicep  -  output canary int = 1\n
+Bicep  types  output canary int = 'one'\n
+Bicep  linter  var canary = 1\n\noutput one int = 1\n  bicep lint fails only for errors: bicepconfig.json needs "no-unused-vars": {"level": "error"}, which `pipeline.py setup` writes
+Dockerfile  -  FROM scratch\n
+Dockerfile  linter  FROM scratch\nMAINTAINER canary\n  the check needs hadolint for each Dockerfile, also for *.Dockerfile
+Shell  -  #!/bin/sh\necho canary\n
+Shell  linter  #!/bin/sh\n[ -n $CANARY ] && echo canary\n  the check needs shellcheck for each *.sh file
+.NET  -  public static class Canary\n{\n\tpublic const int Value = 1;\n}\n
+.NET  types  public static class Canary\n{\n\tpublic const int Value = "one";\n}\n
+.NET  linter  public static class Canary\n{\n\tpublic static int Value()\n\t{\n\t\tvar unused = 1;\n\t\treturn 2;\n\t}\n}\n  warnings have to fail too, also after an earlier build: `dotnet build --no-incremental -warnaserror`
+.NET  format  public static class Canary\n{\npublic const int Value = 1;\n}\n  the check needs `dotnet format whitespace --folder --verify-no-changes`
+Blood  -  namespace x\n\npub fn canary() -> i64 {\n\t1\n}\n
+Blood  types  namespace x\n\npub fn canary() -> i64 {\n\t"one"\n}\n
+Blood  linter  namespace x\n\npub fn canary() -> i64 {\n\tlet unused: i64 = 1\n\t2\n}\n  the check needs `blood lint`, which fails for each finding
 """)
 LANGUAGE_SAMPLES = {row[0] for row in SAMPLES}
 NO_TOOL = (
@@ -2005,6 +2418,9 @@ def _places(
         return [_package(root, folder) / "src/bin/canary.rs" for folder in order[:1]]
     found = []
     for folder in order:
+        if language == DOCKER:  # most have no suffix
+            found.append(folder / "canary.Dockerfile")
+            continue
         endings = Counter(name.suffix for name in own if name.parent == folder)
         ending = endings.most_common(1)[0][0]
         if language == JS:
@@ -2028,6 +2444,10 @@ def _planted(root: Path, file: PurePosixPath, language: str) -> dict[str, list[s
         sample = sample.replace(r"\n", "\n").replace(r"\t", indent)
         if language == GO:
             sample = sample.replace("package x", _go_package(text))
+        if language == BLOOD:
+            sample = sample.replace("namespace x", _blood_namespace(root, file, text))
+        if language == DOTNET:
+            sample = _in_namespace(sample, text, indent)
         if language == JS and file.suffix.endswith("js"):
             sample = re.sub(r"(.*): string", r"/** @type {string} */\n\1", sample)
             if old:
@@ -2046,6 +2466,41 @@ def _go_package(text: str) -> str:
     return found[0] if found else "package main"
 
 
+def _blood_namespace(root: Path, file: PurePosixPath, text: str) -> str:
+    """The namespace of the files beside, or else the name of the package."""
+    found = re.search(r"(?m)^namespace [\w.]+", text)
+    package = _read(root / _package(root, file.parent) / "package.blood")
+    name = re.search(r'\bname\s*:\s*"([\w.-]+)"', package)
+    return found[0] if found else f"namespace {name[1] if name else 'app'}"
+
+
+def _in_namespace(code: str, text: str, indent: str) -> str:
+    """C# code in the namespace of the files beside, in the form that they use."""
+    found = re.search(r"(?m)^\ufeff?namespace\s+([\w.]+)\s*(;)?", text)
+    if not found:
+        return code
+    if found[2]:
+        return f"namespace {found[1]};\n\n{code}"
+    lines = code.splitlines(keepends=True)
+    inner = "".join(indent + line if line.strip() else line for line in lines)
+    return f"namespace {found[1]}\n{{\n{inner}}}\n"
+
+
+def _dotnet_test(text: str, indent: str) -> str:
+    """A failing test of the framework that the tests beside use."""
+    framework = "Xunit.Fact"
+    if "TestMethod" in text:
+        framework = "Microsoft.VisualStudio.TestTools.UnitTesting.TestMethod"
+    elif re.search(r"\[(?:NUnit\.Framework\.)?Test(?:Case)?\b", text):
+        framework = "NUnit.Framework.Test"
+    test = f"{indent}[{framework}]\n{indent}public void Canary() => "
+    test += 'throw new System.InvalidOperationException("canary");\n'
+    code = f"public class CanaryTests\n{{\n{test}}}\n"
+    if "TestMethod" in framework:
+        code = f"[{framework.replace('TestMethod', 'TestClass')}]\n{code}"
+    return _in_namespace(code, text, indent)
+
+
 def _new_test(name: str) -> str:
     """A new test file with the same pattern: app.test.ts -> canary.test.ts."""
     stem, dot, rest = name.partition(".")
@@ -2062,7 +2517,7 @@ def _failing_tests(
     """A new failing test for each kind of test file: by its folder and its name. In
     JavaScript also a skipped one, which only a linter sees."""
     kinds: dict[Any, list[PurePosixPath]] = {}
-    of_language = [name for name in files if LANGUAGE_OF.get(name.suffix) == language]
+    of_language = [name for name in files if SCAN["language_of"](name) == language]
     for name in of_language:
         if SCAN["_is_sample"](name):
             continue
@@ -2097,6 +2552,16 @@ def _failing_tests(
         elif language == GO:
             text = f'{_go_package(text)}\n\nimport "testing"\n\n'
             text += "func TestCanary(t *testing.T) {\n\tt.Fatal()\n}\n"
+        elif language == POWERSHELL:
+            text = "Describe 'canary' {\n    It 'fails' {\n"
+            text += "        $true | Should -BeFalse\n    }\n}\n"
+        elif language == DOTNET:
+            text = _dotnet_test(text, _style(text)[0] or "    ")
+        elif language == BLOOD:
+            indent = _style(text)[0] or "    "
+            file = name.with_name("canary_tests.blood")
+            text = f'{_blood_namespace(root, name, text)}\n\ntest "canary" {{\n'
+            text += f"{indent}let one: i64 = 1\n{indent}assert one == 2\n}}\n"
         else:
             file = _package(root, name.parent) / "tests/canary.rs"
             text = "#[test]\nfn canary() {\n    panic!();\n}\n"
@@ -2124,6 +2589,99 @@ def _mistakes(
             [Mistake(name, p, s[kind][0], s["-"][0], *s[kind][1:]) for p, s in places]
         )
     return found + [[test] for test in _failing_tests(root, files, language)]
+
+
+def _text_mistakes(check: str) -> list[list[Mistake]]:
+    """The mistakes in the text of any project, and a secret when the check itself looks
+    for secrets: the hook of this setup plants one of its own each time. They have the
+    names of their checks in the scan, as "Not wanted:" has them."""
+    command = f"python3 {TEXT_CHECK}"
+    found = [
+        Mistake(
+            "whitespace check",
+            PurePosixPath("canary.txt"),
+            "Canary, with a space at the end \n",
+            "Canary\n",
+            f"the check needs `{command} whitespace`, which `pipeline.py setup` writes",
+        ),
+        Mistake(
+            "link check",
+            PurePosixPath("canary.md"),
+            "# Canary\n\n[Canary](canary-missing.md)\n",
+            "# Canary\n\n[Canary](canary.md)\n",
+            f"the check needs `{command} links`, which `pipeline.py setup` writes",
+        ),
+    ]
+    if re.search(SCAN["SCANS"]["secret scan"], _code(check)):
+        # Built here, so that no file of this setup has one.
+        letters = string.ascii_letters + string.digits
+        token = "ghp_" + "".join(secrets.choice(letters) for _ in range(36))
+        hint = (
+            "the secret scan of the check has to look at the files as they are, new "
+            "ones too, such as `python3 scripts/supply_chain.py --worktree`"
+        )
+        found.append(
+            Mistake(
+                "secret scan",
+                PurePosixPath("canary-token.txt"),
+                f"{token}\n",
+                hint=hint,
+            )
+        )
+    return [[mistake] for mistake in found]
+
+
+def _declared(root: Path) -> tuple[str, list[dict[str, str]]]:
+    """The line of a failed check and the mistakes that the project declares, each with a
+    file inside the project. Raises when one cannot be planted as it is written."""
+    path, name = root / MISTAKES, MISTAKES
+    if not path.is_file():
+        return FAILED_LINE, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise PipelineError(f"{name} is no JSON: {exc}") from None
+    data = data if isinstance(data, dict) else {}
+    line, mistakes = data.get("failed_line", FAILED_LINE), data.get("mistakes")
+    try:
+        if not isinstance(line, str) or line.count("{check}") != 1:
+            raise re.error("it needs {check} once")
+        re.compile(line.replace("{check}", "x"))
+    except re.error as exc:
+        raise PipelineError(f'"failed_line" in {name}: {exc}') from None
+    if not isinstance(mistakes, list) or not mistakes:
+        raise PipelineError(f'{name} needs "mistakes", a list of at least one')
+    for number, mistake in enumerate(mistakes, 1):
+        keys = set(mistake) if isinstance(mistake, dict) else set()
+        texts = isinstance(mistake, dict) and all(
+            isinstance(value, str) and (value or key == "with")
+            for key, value in mistake.items()
+        )
+        if not texts or keys not in (
+            {"name", "check", "file", "text"},
+            {"name", "check", "file", "replace", "with"},
+        ):
+            raise PipelineError(
+                f'mistake {number} in {name} needs "name", "check" and "file", and '
+                'either "text" for a new file or "replace" and "with", each a text'
+            )
+        file = PurePosixPath(mistake["file"])
+        place = root / file
+        if (
+            file.is_absolute()
+            or ".." in file.parts
+            or not place.resolve().is_relative_to(root.resolve())
+        ):
+            raise PipelineError(f"{file} of mistake {number}: no file of the project")
+        if "text" in mistake and (place.exists() or place.is_symlink()):
+            raise PipelineError(
+                f'{file} of mistake {number} is there already: use "replace" for it'
+            )
+        if "replace" in mistake and _read(place).count(mistake["replace"]) != 1:
+            raise PipelineError(
+                f'"replace" of mistake {number} has to be in {file} exactly once'
+            )
+    return line, mistakes
 
 
 def _copy(root: Path, copy: Path) -> None:
@@ -2208,6 +2766,8 @@ class Proof:
         # Poetry takes the environment in the copy, not one in its cache.
         self.env["COMPOSE_PROJECT_NAME"] = copy.parent.name
         self.env["POETRY_VIRTUALENVS_IN_PROJECT"] = "true"
+        # A check that scripts/check remembers would not run on the planted mistakes.
+        self.env["PRIME_CHECK_NO_MEMORY"] = "1"
 
     def remove_containers(self) -> None:
         """Remove what docker compose made for the copy: only what has the label of the
@@ -2268,26 +2828,42 @@ class Proof:
             text = output.read().decode(errors="replace")
         return passed, re.sub(COLORS, "", text)
 
+    @contextlib.contextmanager
+    def placed(self, file: PurePosixPath, text: str) -> Generator[None]:
+        """The copy with this text in a file, new or changed, until the end. A link in
+        its place gives way, so that nothing is written where it leads."""
+        path = self.copy / file
+        link = os.readlink(path) if path.is_symlink() else None
+        old = path.read_bytes() if path.is_file() and link is None else None
+        if link is not None:
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        # Some checks, such as pre-commit, only look at the files that Git knows.
+        git = old is None and link is None and (self.copy / ".git").is_dir()
+        if git:
+            _git(self.copy, "add", "--force", "--", file.as_posix())
+        try:
+            yield
+        finally:
+            if old is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(old)
+            if link is not None:
+                path.symlink_to(link)
+            if git:
+                known = ("rm", "--cached", "--quiet", "--ignore-unmatch", "--")
+                _git(self.copy, *known, file.as_posix())
+
     def plant(
         self, level: str, file: PurePosixPath, text: str
     ) -> tuple[bool, set[str]]:
         """Whether the check stops with this file added, and the lines that it prints:
         without numbers and what joins them, such as `1-3` or `50%`, because times and
         counts differ from run to run."""
-        path = self.copy / file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        # Some checks, such as pre-commit, only look at the files that Git knows.
-        git = (self.copy / ".git").is_dir()
-        if git:
-            _git(self.copy, "add", "--force", "--", file.as_posix())
-        try:
+        with self.placed(file, text):
             passed, output = self.run(level)
-        finally:
-            path.unlink(missing_ok=True)
-            if git:
-                known = ("rm", "--cached", "--quiet", "--ignore-unmatch", "--")
-                _git(self.copy, *known, file.as_posix())
         numbers = r"\d[\d.,:%>-]*(?:[ \t]?[mµ]?s\b)?|[ \t]+"
         return passed is False, set(re.sub(numbers, " ", output).splitlines())
 
@@ -2317,6 +2893,34 @@ class Proof:
         ]
         named = sorted(line.strip() for line in lines if file.name in line)
         return f": {named[0][:160]}" if named else ""
+
+    def declared(self, mistake: dict[str, str], line: str) -> tuple[str, str, str]:
+        """Plant a mistake that the project declares. It counts only when the check fails,
+        and the named check alone. Returns what to say, and the name and hint when it
+        got through."""
+        name, check, file = mistake["name"], mistake["check"], mistake["file"]
+        text = mistake.get("text")
+        if text is None:  # one place in a file that is there
+            old = _read(self.copy / file)
+            text = old.replace(mistake["replace"], mistake["with"], 1)
+        failed = re.compile(line.replace("{check}", "(?P<check>.+?)"), re.M)
+        with self.placed(PurePosixPath(file), text):
+            passed, output = self.run("fast")
+            full = passed is True
+            if full:
+                passed, output = self.run("--full")
+        named = {found["check"].strip() for found in failed.finditer(output)}
+        hint = f"only the check {check} has to fail"
+        if passed is False and named == {check}:
+            said = f"stopped      {name} (declared){', only with --full' * full}"
+            return said, "", ""
+        if passed is False and not named:
+            why = (
+                f'no line names the check that failed: set "failed_line" in {MISTAKES}'
+            )
+            return f"NOT PROVEN   {name}: {why}", name, why
+        rows = ", ".join(sorted(named)) or ("it hangs" if passed is None else "none")
+        return f"NOT STOPPED  {name}: failed: {rows}", name, hint
 
     def judge(self, mistakes: list[Mistake]) -> tuple[list[tuple[str, str, str]], bool]:
         """What to say about a mistake, the name and hint of each place where it got
@@ -2372,30 +2976,35 @@ class Proof:
 
 
 def _wanted(
-    root: Path, files: list[PurePosixPath], known: list[str]
+    root: Path, files: list[PurePosixPath], languages: list[str], check: str
 ) -> tuple[list[list[Mistake]], bool]:
     """The mistakes to plant, each in the places that the user did not leave out, and
-    whether the project has tests or no language that this knows."""
-    jobs, tests = [], set()
-    for language in SCAN["_main_languages"](files, known):
-        if not any(row[0] == language for row in SAMPLES):
-            print(f"not judged   {language}: no mistakes are known for it here")
+    whether the project has tests or no language that this knows tests of."""
+    jobs, tests, kinds = [], set(), []
+    for language in languages:
+        if language not in LANGUAGE_SAMPLES:
+            print(
+                f"not judged   {language}: no mistakes are known for it here; {MISTAKES} "
+                "can declare them"
+            )
             continue
         found = _mistakes(root, files, language)
-        tests.add(any(mistakes[0].name == "tests" for mistakes in found))
-        for mistakes in found:
-            name = mistakes[0].name
-            places = [
-                mistake
-                for mistake in mistakes
-                if _is_wanted(root, f"{name} in {mistake.file.parent.as_posix()}")
-            ]
-            if places and _is_wanted(
-                root, f"{name.partition(' for ')[0]} for {language}"
-            ):
-                jobs.append(places)
-            else:
-                print(f"not wanted   {name}")
+        if language not in SCAN["NO_TESTS"]:
+            tests.add(any(mistakes[0].name == "tests" for mistakes in found))
+        kinds += [(mistakes, f"for {language}") for mistakes in found]
+    kinds += [(mistakes, "") for mistakes in _text_mistakes(check)]
+    for mistakes, of in kinds:
+        name = mistakes[0].name
+        places = [
+            mistake
+            for mistake in mistakes
+            if _is_wanted(root, f"{name} in {mistake.file.parent.as_posix()}")
+        ]
+        kind = f"{name.partition(' for ')[0]} {of}".strip()
+        if places and _is_wanted(root, kind):
+            jobs.append(places)
+        else:
+            print(f"not wanted   {name}")
     return jobs, tests != {False}
 
 
@@ -2407,6 +3016,8 @@ def prove(root: Path, is_git: bool) -> int:
     files, _ = SCAN["list_files"](root, is_git)
     files = [name for name in files if (root / name).is_file()]
     known = [*SCAN["LINTERS"], *SCAN["OTHER_LANGUAGES"]]
+    languages = SCAN["_main_languages"](files, known, root=root)
+    line, declared = _declared(root)
     begin, through, failed, whole = time.monotonic(), [], 0, 0
     jobs: list[list[Mistake]] = []
     tests = True
@@ -2433,15 +3044,20 @@ def prove(root: Path, is_git: bool) -> int:
                 )
                 return 1
             print("passed       without a mistake", flush=True)
-            jobs, tests = _wanted(root, files, known)
+            jobs, tests = _wanted(root, files, languages, proof.check_text)
             for mistakes in jobs:
                 lines, everywhere = proof.judge(mistakes)
                 failed += any(key for _, key, _ in lines)
                 whole += everywhere
-                for line, key, hint in lines:
+                for said, key, hint in lines:
                     if key:
                         through.append((key, hint))
-                    print(line, flush=True)
+                    print(said, flush=True)
+            for mistake in declared:  # one after another, as the others
+                said, key, hint = proof.declared(mistake, line)
+                failed, whole = failed + bool(key), whole + bool(key)
+                through += [(f"{key} (declared)", hint)] * bool(key)
+                print(said, flush=True)
         finally:
             proof.remove_containers()
     finally:
@@ -2452,19 +3068,22 @@ def prove(root: Path, is_git: bool) -> int:
                 "project, also .env. Remove it yourself; files that a container wrote "
                 "can need sudo"
             )
-    planted = len(jobs)
-    judged = [n for n in SCAN["_main_languages"](files, known) if n in LANGUAGE_SAMPLES]
-    if not judged:
+    planted = len(jobs) + len(declared)
+    if languages and not declared and not set(languages) & LANGUAGE_SAMPLES:
         print(
-            "NOT PROVEN: this knows no mistakes for the languages here. Plant one "
-            "typical mistake for each check by hand and see that the check stops it. "
-            "Name these runs as the evidence of the criterion"
+            "NOT PROVEN: this knows no mistakes for the languages here. Declare one "
+            f"typical mistake for each check in {MISTAKES}, and run this again"
         )
         return 1
     if not tests and _is_wanted(root, "tests"):
         planted, failed, whole = planted + 1, failed + 1, whole + 1
         through.append(("tests", "there is none: write a first test that can fail"))
         print("NOT STOPPED  tests")
+    if not declared:
+        print(
+            f"no product bug was planted: {MISTAKES} can declare one, such as a changed "
+            "condition that a test has to notice"
+        )
     seconds = f"{time.monotonic() - begin:.0f} s"
     if not through:
         print(f"OK: `{command}` stops {planted} of {planted} mistakes ({seconds})")
@@ -2474,10 +3093,12 @@ def prove(root: Path, is_git: bool) -> int:
         print(f"Nothing is checked: {NO_TOOL}")
     else:
         print("\n".join(f"- {name}: {hint}" for name, hint in through))
-    names = ", ".join(dict.fromkeys(name for name, _ in through))
+    names = [name for name, _ in through if not name.endswith(" (declared)")]
     print(
-        "Correct that and repeat this. Only after a no of the user, add a line to "
-        f"ENVIRONMENT.md: Not wanted: {names}"
+        "Correct that and repeat this."
+        + " Only after a no of the user, add a line to ENVIRONMENT.md: Not wanted: "
+        * bool(names)
+        + ", ".join(dict.fromkeys(names))
     )
     return 1
 
@@ -2501,6 +3122,7 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "prove":
             return prove(root.resolve(), is_git)
         known = {p.lower(): name for name in SCAN["LINTERS"] for p in name.split("/")}
+        known[MARKDOWN.lower()] = MARKDOWN
         asked = [name.partition("/")[0].lower() for name in options.language]
         if wrong := [name for name in asked if name not in known]:
             raise PipelineError(

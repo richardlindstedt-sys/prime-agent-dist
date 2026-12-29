@@ -77,6 +77,13 @@ def commit_all(path: Path, message: str = "commit") -> None:
     git(path, "commit", "-q", "-m", message)
 
 
+def commit_work(path: Path) -> None:
+    """Commit all but the contracts: a finished one in HEAD is judged at its commit."""
+    git(path, "add", "-A")
+    git(path, "rm", "-rq", "--cached", "--ignore-unmatch", ".prime/agent/contracts")
+    git(path, "commit", "-qm", "work")
+
+
 PLAN = {
     "title": "Export",
     "request": ["export as CSV", "keep the old format"],
@@ -969,8 +976,13 @@ class ReportListTests(Base):
         self.write("app.py", "x = 2\n")
         code, out, err = self.here("report", "demo", "--short")
         self.assertEqual(code, 1)
-        self.assertEqual(out.splitlines()[-1], "- r2 has no criterion")
-        self.assertIn("c1 was proven before these files changed: app.py", err)
+        gap = "- c1 was proven before these files changed: app.py; repeat the check"
+        self.assertEqual(out.splitlines()[-2], "- r2 has no criterion")
+        self.assertTrue(out.splitlines()[-1].startswith(gap), out)
+        self.here("run", "demo", "--again")
+        self.write("README.md", "Text\n")
+        err = self.here("report", "demo", "--short")[2]
+        self.assertIn("only documentation changed after the check of c1", err)
         self.assertEqual(err, self.here("report", "demo")[2])
         git(self.repo, "add", "-A")
         out = self.here("report", "demo", "--staged", "--short")[1]
@@ -1978,7 +1990,7 @@ class LookTests(Base):
     def test_a_change_of_only_comments_needs_no_look(self):
         self.set("demo", "c2", "passed")
         self.write("site.css", "#nav { color: red }\n")
-        commit_all(self.repo)
+        commit_work(self.repo)
         self.assertEqual(self.gaps(), [])
         page = "export const Login = () => <p>Hello</p>\n"
         self.write(
@@ -2119,7 +2131,7 @@ class LookTests(Base):
         self.assertEqual(self.gaps(), [])
         # Everybody sees the page that was taken back, too.
         self.edit("two")
-        commit_all(self.repo)
+        commit_work(self.repo)
         self.assertEqual(self.gaps(), [])
         self.edit("three", "src/Other.tsx")
         self.assertIn("src/Login.tsx, src/Other.tsx changed", self.gaps()[0])
@@ -2383,7 +2395,11 @@ class PipelineTests(Base):
     """What a new project, a takeover and a change of packages have to show, with the
     real project_drift.py and stand-ins for the other scripts."""
 
-    CHECK = "#!/bin/sh -e\n: ruff check . , ty check\n# --full\n: $1 --full\n"
+    CHECK = (
+        "#!/bin/sh -e\n: ruff check . , ty check\n"
+        ": python3 scripts/check_text.py whitespace , python3 scripts/check_text.py links\n"
+        "# --full\n: $1 --full\n"
+    )
     FILES = {
         "scripts/check": CHECK,
         "scripts/supply_chain.py": "KNOWN_BAD = {}  # --worktree\n",
@@ -2441,8 +2457,10 @@ class PipelineTests(Base):
                 del os.environ[name]
             commit_all(self.repo)  # files of today, but no code
         self.start()
-        names = ["linter for Python", "type checker for Python", "tests", "secret scan"]
+        names = ["linter for Python", "type checker for Python", "tests"]
         names += [
+            "whitespace check",
+            "secret scan",
             "vulnerability scan",
             "scripts/check",
             ".githooks/pre-push",
@@ -2583,9 +2601,9 @@ class PipelineTests(Base):
         )
         self.new("demo", text)
         (gap,) = self.gaps()
-        # The proof gets a criterion of its own, so that the two runs do not take
+        # The proof gets a criterion of its own, c2, so that the two runs do not take
         # each other's place.
-        self.assertIn('contract.py add demo --criterion "pipeline.py prove says', gap)
+        self.assertNotIn("--criterion", gap)
         self.assertIn("run demo c1 -- ./scripts/check --full` and `", gap)
         self.assertIn("run demo c2 -- python3 ~/.prime/agent/skills/delivery-", gap)
         # One command for both is enough.
@@ -2672,7 +2690,7 @@ class PipelineTests(Base):
         self.set("demo", "c2", "n/a", "not now")
         self.assertEqual(len(self.gaps()), 1)
         for line in ("Not wanted: vulnerability scan", f"Kept as it is: {scan[0]}"):
-            self.write("ENVIRONMENT.md", f"{line}\n")
+            self.write("ENVIRONMENT.md", f"{line}\nNot wanted: link check\n")
             self.assertEqual(self.gaps(), [])
 
     def test_new_adds_the_proofs_in_a_new_project_and_a_takeover(self):
@@ -2789,6 +2807,219 @@ class PipelineTests(Base):
             run = {"argv": argv, "exit": 0, "folder": "."}
             with self.subTest(argv=argv):
                 self.assertFalse(contract.shows(run, "scripts/check", ()))
+
+    def takeover(self) -> None:
+        """A finished takeover whose checks nobody proved: c2 is the proof."""
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        self.new("demo", "python3 ~/x/repo_scan.py --takeover finds nothing")
+        self.set("demo", "c1", "passed")
+        self.set("demo", "c2", "passed", "pipeline.py prove said OK")
+
+    def listed(self) -> tuple[list[dict], str]:
+        rows = json.loads(self.here("list", "--json")[1])["contracts"]
+        return rows, self.here("list")[1]
+
+    def row(self, *keys: str) -> dict:
+        ((row,), _) = self.listed()
+        return {key: row.get(key) for key in keys}
+
+    def test_list_report_fails_names_the_first_gap(self):
+        self.takeover()
+        (row,), text = self.listed()
+        state = ("finished", "done", "committed", "takeover")
+        self.assertEqual(
+            {key: row.get(key) for key in state},
+            {"finished": True, "done": False, "committed": False, "takeover": "c1"},
+        )
+        self.assertTrue(row["gaps"][0].startswith(self.PROOF), row["gaps"])
+        self.assertEqual(
+            text, f"open  2/2  {row['path']}  Demo (report fails: {row['gaps'][0]})\n"
+        )
+        self.prove()
+        (row,), text = self.listed()
+        self.assertEqual((row["done"], row["finished"], row["gaps"]), (True, True, []))
+        self.assertEqual(text, f"done  3/3  {row['path']}  Demo\n")
+        # An unfinished one is open as before, with the gaps of its plan.
+        self.set("demo", "c1", "pending")
+        (row,), text = self.listed()
+        self.assertEqual((row["done"], row["finished"]), (False, False))
+        self.assertEqual(text, f"open  2/3  {row['path']}  Demo\n")
+
+    def test_report_at_commit_ignores_uncommitted_work(self):
+        self.takeover()
+        self.prove()
+        commit_all(self.repo)
+        self.assertEqual(
+            self.row("done", "committed"), {"done": True, "committed": True}
+        )
+        # The next task changes code, packages, a page, ENVIRONMENT.md and the checks.
+        self.write("app.py", "x = 2\n")
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        self.write("index.html", "<p>Shop</p>\n")
+        self.write("ENVIRONMENT.md", "# Environment\n\nNode 22\n")
+        self.write("scripts/check", f"{self.CHECK}: more\n", executable=True)
+        self.assertEqual(
+            self.row("done", "committed"), {"done": True, "committed": True}
+        )
+        self.assertEqual(self.report()["gaps"], [])
+        # A contract that changes is judged as it is now.
+        self.set("demo", "c1", "passed", "again")
+        self.assertEqual(
+            self.row("done", "committed"), {"done": False, "committed": False}
+        )
+
+    def test_report_at_commit_is_not_passed_by_uncommitted_work(self):
+        self.takeover()
+        commit_all(self.repo)
+        (row,), _ = self.listed()
+        self.assertEqual((row.get("committed"), row["done"]), (True, False))
+        self.assertTrue(row["gaps"][0].startswith(self.PROOF), row["gaps"])
+        # The next task declines the checks, which would end the proof in its files.
+        self.write("ENVIRONMENT.md", "Not wanted: scripts/check\n")
+        (row,), _ = self.listed()
+        self.assertEqual((row.get("committed"), row["done"]), (True, False))
+        self.assertTrue(row["gaps"][0].startswith(self.PROOF), row["gaps"])
+
+    def test_report_at_commit_ignores_files_that_stayed_uncommitted(self):
+        self.write("app.py", "x = 1\n")
+        self.write("lib.py", "y = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        self.new("demo", "works")  # c2 is the project's own checks
+        # Work of the user that this task leaves alone: never committed.
+        self.write("notes.txt", "mine\n")
+        self.write("lib.py", "y = 2\n")
+        self.write("app.py", "x = 2\n")
+        self.set("demo", "c1", "passed")
+        self.run_check("c2", "./scripts/check")
+        self.assertEqual(self.gaps(), [])
+        git(self.repo, "add", "app.py", contract.CONTRACTS_DIR)
+        git(self.repo, "commit", "-qm", "task")
+        state = {"done": True, "committed": True}
+        self.assertEqual(self.row("done", "committed"), state)
+        self.write("notes.txt", "mine, later\n")
+        self.write("lib.py", "y = 3\n")
+        self.assertEqual(self.row("done", "committed"), state)
+        self.assertEqual(self.gaps(), [])
+        # A later commit is another task's.
+        commit_all(self.repo)
+        self.assertEqual(self.row("done", "committed"), state)
+
+    def test_report_agrees_with_list_at_the_commit(self):
+        self.write("ENVIRONMENT.md", "# Environment\n")
+        self.write("Dockerfile", "FROM scratch\n")
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+        self.new("t", "app.py has X")
+        self.write("app.py", "x = 2\n")
+        self.set("t", "c1", "passed")
+        commit_all(self.repo)
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        # The next task changes what the project runs on, without its commit.
+        self.write("Dockerfile", "FROM alpine\n")
+        (row,), _ = self.listed()
+        code, out, _ = self.here("report", "t", "--json")
+        report = json.loads(out)
+        self.assertEqual((row["done"], report["ok"], code), (True, True, 0), report)
+        self.assertEqual(report.get("at_commit"), head)
+        self.assertIn(f"Judged at commit {head[:12]}, which", report["markdown"])
+        # What is going to be committed is judged as it is.
+        git(self.repo, "add", "-A")
+        staged = self.report("t", "--staged")
+        self.assertIsNone(staged["at_commit"])
+        self.assertIn("Dockerfile changed, but not ENVIRONMENT.md", staged["gaps"][0])
+
+    def test_report_agrees_with_list_when_it_fails(self):
+        self.takeover()
+        commit_all(self.repo)
+        self.write("ENVIRONMENT.md", "Not wanted: scripts/check\n")
+        (row,), _ = self.listed()
+        report = self.report()
+        self.assertEqual((row["done"], report["ok"]), (False, False))
+        self.assertEqual(report["gaps"], row["gaps"])
+        self.assertTrue(report["gaps"][0].startswith(self.PROOF), report["gaps"])
+
+    def test_prune_keeps_failing_report_as_open(self):
+        remote = self.tmp / "remote.git"
+        git(self.tmp, "init", "-q", "--bare", str(remote))
+        git(self.repo, "remote", "add", "origin", str(remote))
+        self.takeover()
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "--no-verify", "-u", "origin", "main")
+        later = FIXED_NOW + timedelta(days=15)
+        code, out, _ = self.here("prune", "--json", now=later)
+        data = json.loads(out)
+        self.assertEqual((code, data["removed"], data["open"]), (0, [], 1))
+        (kept,) = data["kept"]
+        self.assertTrue(kept["reason"].startswith(f"report fails: {self.PROOF}"), kept)
+        path = kept["path"]
+        self.assertEqual([item["path"] for item in data["possibly_abandoned"]], [path])
+        out = self.here("prune", "--dry-run")[1]
+        self.assertIn(f"Kept {path}: report fails: {self.PROOF}", out)
+        self.assertIn("Open contracts (never pruned): 1", out)
+        self.assertTrue((self.repo / path).exists())
+        # Proven, committed and pushed, it goes.
+        self.prove()
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "--no-verify")
+        data = json.loads(self.here("prune", "--json")[1])
+        self.assertEqual((data["removed"], data["kept"], data["open"]), ([path], [], 0))
+
+    def test_proof_criterion_exact_text_only(self):
+        self.write("app.py", "x = 1\n")
+        self.with_pipeline()
+        commit_all(self.repo)
+        path = self.new(
+            "demo",
+            "python3 ~/x/repo_scan.py --takeover finds nothing",
+            "the README explains pipeline.py prove",
+        )
+        texts = [c["text"] for c in self.read(path)["criteria"]]
+        self.assertEqual(texts[2:], [contract.PROOF_CRITERION])
+        (gap,) = self.gaps()
+        prove = "python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py prove"
+        self.assertIn(f"run demo c3 -- {prove}`", gap)
+        self.assertNotIn(f"run demo c2 -- {prove}", gap)
+        # A plan that has it already gets no second one.
+        exact = {"for": "r1", "text": contract.PROOF_CRITERION, "check": "prove"}
+        takeover = {"for": "r1", "text": texts[0], "check": "scan"}
+        plan = {"title": "T", "request": ["take it over"]}
+        self.plan("new", "other", {**plan, "criteria": [takeover, exact]})
+        other = self.read(self.repo / self.report("other")["path"])["criteria"]
+        texts = [c["text"] for c in other]
+        self.assertEqual(texts.count(contract.PROOF_CRITERION), 1, texts)
+
+    def test_takeover_named_in_the_report_also_in_a_later_task(self):
+        self.takeover()
+        report = self.report()
+        self.assertEqual(report.get("takeover"), "c1")
+        self.assertIn(
+            "Takeover: c1 names `repo_scan.py --takeover`, so the checks",
+            report["markdown"],
+        )
+        self.prove()
+        commit_all(self.repo)
+        # A later task whose check is the scan of a takeover is one as well.
+        scan = "python3 ~/.prime/agent/skills/agentic-code-qa/repo_scan.py --takeover"
+        plan = {
+            "title": "Follow-up",
+            "request": ["keep it clean"],
+            "criteria": [{"for": "r1", "text": "the scan is clean", "check": scan}],
+        }
+        self.assertEqual(self.plan("new", "later", plan)[0], 0)
+        self.set("later", "c1", "passed", "the scan found nothing more")
+        report = self.report("later")
+        self.assertEqual(report.get("takeover"), "c1")
+        self.assertTrue(report["gaps"][0].startswith(self.PROOF), report["gaps"])
+        texts = [c["text"] for c in report["criteria"]]
+        self.assertIn(contract.PROOF_CRITERION, texts)
+        # Another task is none.
+        self.new("plain", "works")
+        report = self.report("plain")
+        self.assertIsNone(report.get("takeover", "missing"))
+        self.assertNotIn("Takeover:", report["markdown"])
 
     def test_npm_run_counts_for_the_script_that_it_starts(self):
         self.write(
@@ -3299,7 +3530,7 @@ class RunTests(Base):
         self.run_check("c1", "test", str(self.home))
         self.assertEqual(set(self.criterion(1)), {"id", "text", "status", "evidence"})
         record = json.loads(self.records().read_text())["c1"]
-        self.assertEqual(set(record), contract.RUN_KEYS)
+        self.assertEqual(set(record), {*contract.RUN_KEYS, "seconds"})
         self.assertEqual(record["argv"], ["test", str(self.home)])
         self.assertEqual(record["head"], git(self.repo, "rev-parse", "HEAD").strip())
         # The contract itself is not one of the tested files.
@@ -3459,7 +3690,7 @@ class RunTests(Base):
         """Repeat outdated checks with this PATH; returns what is said before them."""
         seen = []
 
-        def execute(argv, folder):
+        def execute(argv, folder, env):
             seen.append(sys.stderr.getvalue())
             return exit_code, ""
 
@@ -3522,6 +3753,72 @@ class RunTests(Base):
                 self.run_check("c1", *command)
             self.assertIn("c1: PATH has changed", self.again(f"{path}:{self.tmp}"))
 
+    def test_run_reads_only_the_files_it_names(self):
+        reads = ("--reads", "docs/*", "--reads", "*.cfg")
+        code, out, err = self.here("run", "demo", "c1", *reads, "--", *self.logged("a"))
+        self.assertEqual(code, 0, out + err)
+        record = json.loads(self.records().read_text())["c1"]
+        self.assertEqual(record["reads"], ["docs/*", "*.cfg"])
+        self.assertIn(
+            "| c1 | passed (ran, reads only: docs/* *.cfg) |", self.report()["markdown"]
+        )
+        # Code that it does not read outdates nothing.
+        self.write("app.py", "x = 2\n")
+        self.assertEqual((self.report()["gaps"], self.report()["warnings"]), ([], []))
+        self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
+        # Documentation that it reads does, and --again keeps the globs.
+        self.write("docs/a/guide.md", "new\n")
+        (gap,) = self.report()["gaps"]
+        self.assertTrue(
+            gap.startswith("c1 was proven before these files changed: docs/a/")
+        )
+        self.assertEqual(self.here("run", "demo", "--again")[0], 0)
+        self.assertEqual(self.runs(), ["a", "a"])
+        self.assertEqual(
+            json.loads(self.records().read_text())["c1"]["reads"], [*reads[1::2]]
+        )
+        self.assertEqual(self.report()["gaps"], [])
+
+    def test_run_reads_is_refused_for_the_checks_and_their_proofs(self):
+        self.write("scripts/check", "#!/bin/sh\nexit 0\n", executable=True)
+        pipeline = self.write("tools/pipeline.py", "")
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "add",
+            "demo",
+            "--criterion",
+            contract.CHECK_CRITERION,
+            "--criterion",
+            contract.PROOF_CRITERION,
+        )
+        for ids, command, refused in (
+            ("c4", ("test", "1"), "--reads is not for c4: the project's checks"),
+            ("c5", ("test", "1"), "--reads is not for c5"),
+            ("c1", ("./scripts/check",), "a command that runs scripts/check"),
+            ("c1", ("python3", str(pipeline), "prove"), "runs pipeline.py"),
+            ("c1", ("test", "1"), "'../x': give a glob of paths"),
+        ):
+            glob = "../x" if "glob" in refused else "docs/*"
+            code, _, err = self.here(
+                "run", "demo", ids, "--reads", glob, "--", *command
+            )
+            with self.subTest(refused=refused):
+                self.assertEqual(code, 1)
+                self.assertIn(refused, err)
+        self.assertFalse(self.records().exists())
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.here("run", "demo", "--again", "--reads", "docs/*")
+        # The same command counts for each criterion that it proved, so for c4 too.
+        self.assertEqual(self.run_check("c4", "test", "1")[0], 0)
+        code, _, err = self.here("run", "demo", "c1", "--reads", "x", "--", "test", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("--reads is not for c4", err)
+
+    def test_run_names_its_contract_to_the_command(self):
+        check = f'test "${contract.CONTRACT_ENV}" = {shlex.quote(str(self.path))}'
+        self.assertEqual(self.run_check("c1", "sh", "-c", check)[0], 0)
+
     def test_records_of_an_older_version_count_without_the_path(self):
         self.run_check("c1", "test", "1")
         data = json.loads(self.records().read_text())
@@ -3557,6 +3854,94 @@ class RunTests(Base):
         self.assertFalse(stated.exists())
 
 
+class EditTests(Base):
+    def setUp(self):
+        super().setUp()
+        init_repo(self.repo)
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo)
+        plan = {**PLAN, "decisions": ["CSV with ;", "no BOM"]}
+        self.assertEqual(self.plan("new", "demo", plan)[0], 0)
+        self.path = next((self.repo / contract.CONTRACTS_DIR).iterdir())
+        self.repo_args = ("--repo", str(self.repo))
+
+    def edit(self, *args: str) -> tuple[int, str, str]:
+        return self.cli(*self.repo_args, "edit", "demo", *args)
+
+    def criterion(self, criterion_id: str) -> dict:
+        criteria = self.read(self.path)["criteria"]
+        return next(c for c in criteria if c["id"] == criterion_id)
+
+    def records(self, folder: str) -> dict:
+        return contract._load_records(
+            contract.find_repo(self.repo), self.path.name, folder
+        )
+
+    def test_edit_criterion_text_or_check_opens_it_again(self):
+        self.ok(*self.repo_args, "run", "demo", "c1", "--", "test", "1")
+        self.set("demo", "c2", "passed", "compared with a sample")
+        code, out, _ = self.edit("c1", "--text", "CSV has a header line")
+        self.assertEqual(code, 0)
+        self.assertIn("c1 is pending again", out)
+        self.assertIn("`contract.py run demo c1 -- COMMAND`", out)
+        self.assertIn("The review is due again", out)
+        self.assertEqual(
+            self.criterion("c1"),
+            {
+                "id": "c1",
+                "for": "r1",
+                "text": "CSV has a header line",
+                "check": "python3 -m unittest",
+                "status": "pending",
+                "evidence": "",
+            },
+        )
+        self.assertNotIn("c1", self.records(contract.RUNS_DIR))
+        self.assertEqual(self.edit("c2", "--check", "diff sample.json out.json")[0], 0)
+        c2 = self.criterion("c2")
+        self.assertEqual(
+            (c2["check"], c2["status"], c2["evidence"]),
+            ("diff sample.json out.json", "pending", ""),
+        )
+        self.assertNotIn("c2", self.records(contract.STATED_DIR))
+
+    def test_edit_criterion_drops_a_decision(self):
+        code, out, _ = self.edit("--drop-decision", "1")
+        self.assertEqual(code, 0)
+        self.assertIn('decision 1 is gone ("CSV with ;")', out)
+        self.assertIn("The review is due again", out)
+        self.assertEqual(self.read(self.path)["decisions"], ["no BOM"])
+        self.assertEqual(self.edit("--drop-decision", "1")[0], 0)
+        self.assertNotIn("decisions", self.read(self.path))
+        code, _, err = self.edit("--drop-decision", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("has no decision 1; it has 0", err)
+
+    def test_edit_criterion_refuses_what_contract_py_adds(self):
+        before = self.path.read_text()
+        automatic = next(
+            c["id"]
+            for c in self.read(self.path)["criteria"]
+            if c["text"].startswith(contract.AUTOMATIC_TEXTS)
+        )
+        for args, refused in (
+            ((automatic, "--text", "x"), "one that contract.py adds itself"),
+            ((automatic, "--check", "x"), "one that contract.py adds itself"),
+            (("c1", "--text", contract.PROOF_CRITERION), "give your own words"),
+            (("c1", "--text", "CSV has a header"), "has this text and check already"),
+            (("c9", "--text", "x"), "has no criterion 'c9'"),
+        ):
+            code, _, err = self.edit(*args)
+            with self.subTest(args=args):
+                self.assertEqual(code, 1)
+                self.assertIn(refused, err)
+        self.assertEqual(self.path.read_text(), before)
+        for args in (("c1",), ("--drop-decision", "1", "c1"), ()):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.edit(*args)
+
+
 class ProofTests(Base):
     def setUp(self):
         super().setUp()
@@ -3571,8 +3956,10 @@ class ProofTests(Base):
             code, out, err = self.here("run", "demo", criterion_id, "--", "test", "1")
             self.assertEqual(code, 0, out + err)
 
-    def warnings(self, *extra: str) -> list[str]:
-        return self.report("demo", *extra)["warnings"]
+    def said(self, *extra: str) -> list[str]:
+        """What the report says: a run before a change is a gap, the rest warnings."""
+        report = self.report("demo", *extra)
+        return report["gaps"] + report["warnings"]
 
     def test_ran_or_stated(self):
         self.set("demo", "c2", "passed", "looked at it")
@@ -3593,28 +3980,82 @@ class ProofTests(Base):
         self.path.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(self.report()["proofs"], {"c1": "stated"})
 
-    def test_changed_files_warn_without_changing_the_result(self):
+    def test_changed_files_outdate_the_runs_before(self):
         self.prove("c1", "c2", "c3")
-        self.assertEqual(self.warnings(), [])
+        self.assertTrue(self.report()["ok"])
         self.write("app.py", "x = 2\n")
         report = self.report()
-        self.assertTrue(report["ok"])
+        self.assertFalse(report["ok"])
         self.assertEqual(
-            report["warnings"],
+            report["gaps"],
             [
-                "warning: c1, c2, c3 were proven before these files changed: app.py; "
+                "c1, c2, c3 were proven before these files changed: app.py; "
                 "repeat the check with `contract.py run demo --again`"
             ],
         )
+        self.assertEqual(report["warnings"], [])
         self.here("run", "demo", "c2,c3", "--", "test", "again")
-        (warning,) = self.warnings()
-        self.assertIn("c1 was proven before these files changed: app.py;", warning)
+        (gap,) = self.said()
+        self.assertIn("c1 was proven before these files changed: app.py;", gap)
         self.assertEqual(self.here("run", "demo", "--again")[0], 0)
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         # Back to the tested content is no change.
         self.write("app.py", "x = 3\n")
         self.write("app.py", "x = 2\n")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
+
+    def test_outdated_run_gap_until_the_check_ran_again(self):
+        self.prove("c1")
+        self.set("demo", "c2,c3", "passed", "looked at it")
+        self.write("app.py", "x = 2\n")
+        gap = (
+            "c1 was proven before these files changed: app.py; repeat the check with "
+            "`contract.py run demo --again`"
+        )
+        report = self.report()
+        self.assertEqual((report["ok"], report["gaps"]), (False, [gap]))
+        (group,) = report["outdated"]
+        self.assertEqual((group["criteria"], group["files"]), (["c1"], ["app.py"]))
+        self.assertIsInstance(group["seconds"], float)
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.report("demo", "--staged")["gaps"], [gap])
+        # A record of an older version has no duration, and still counts.
+        records = self.repo / ".git" / contract.RUNS_DIR / self.path.name
+        data = json.loads(records.read_text())
+        del data["c1"]["seconds"]
+        records.write_text(json.dumps(data))
+        report = self.report()
+        self.assertEqual(
+            (report["gaps"], report["outdated"][0]["seconds"]), ([gap], None)
+        )
+        self.assertEqual(self.here("run", "demo", "--again")[0], 0)
+        self.assertEqual(self.report()["outdated"], [])
+        # Only documentation stays a warning.
+        self.write("README.md", "Text\n")
+        report = self.report()
+        self.assertEqual((report["ok"], report["outdated"]), (True, []))
+        self.assertIn("only documentation changed", " ".join(report["warnings"]))
+
+    def test_outdated_run_gap_is_pinned_at_the_commit_of_the_contract(self):
+        self.prove("c1")
+        self.set("demo", "c2,c3", "passed", "looked at it")
+        commit_all(self.repo)
+        self.write("lib.py", "y = 2\n")
+        commit_all(self.repo)
+        self.write("app.py", "x = 2\n")
+        for extra in ((), ("--staged",)):
+            report = self.report("demo", *extra)
+            self.assertEqual((report["ok"], report.get("outdated")), (True, []))
+        # A task that goes on changes its contract, so what it changed counts again,
+        # also after its next commit.
+        self.write("lib.py", "y = 3\n")
+        self.here("run", "demo", "c2", "--", "test", "2")
+        changed = "c1 was proven before these files changed: app.py, lib.py; repeat"
+        for commit in (False, True):
+            if commit:
+                commit_all(self.repo)
+            (gap,) = self.report()["gaps"]
+            self.assertTrue(gap.startswith(changed), gap)
 
     def test_the_plan_file_is_no_changed_file(self):
         plan = self.write("plan.json", json.dumps(PLAN))
@@ -3640,9 +4081,9 @@ class ProofTests(Base):
         self.write("README.md", "b\n")
         self.write("ENVIRONMENT.md", "new\n")
         self.assertEqual(
-            self.warnings(),
+            self.said(),
             [
-                "warning: c2 was proven before these files changed: ENVIRONMENT.md, "
+                "c2 was proven before these files changed: ENVIRONMENT.md, "
                 "README.md; repeat the check with `contract.py run demo --again`",
                 "warning: only documentation changed after the check of c1, c3: "
                 "ENVIRONMENT.md, README.md; repeat it only if it reads these files, "
@@ -3654,7 +4095,7 @@ class ProofTests(Base):
         self.assertIn("c2 passed", out)
         # Rules for agents are what an agent project tests, so they count as code.
         self.write("AGENTS.md", "rule\n")
-        self.assertIn("c1, c3 were proven before", " ".join(self.warnings()))
+        self.assertIn("c1, c3 were proven before", " ".join(self.said()))
 
     def test_every_run_renews_the_contract(self):
         self.prove("c1")
@@ -3673,19 +4114,19 @@ class ProofTests(Base):
         (self.repo / "lib.py").unlink()
         (self.repo / "link").unlink()
         (self.repo / "link").symlink_to("other")
-        (warning,) = self.warnings()
+        (warning,) = self.said()
         self.assertIn(": gone.txt, lib.py, link, new name, old name;", warning)
         self.write("z1", "")
         self.write("z2", "")
-        self.assertIn("old name and 2 more;", self.warnings()[0])
+        self.assertIn("old name and 2 more;", self.said()[0])
 
     def test_a_carriage_return_in_a_name(self):
         name = "cr\rname"
         self.write(name, "1")
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.write(name, "2")
-        self.assertIn("files changed: cr name;", self.warnings()[0])
+        self.assertIn("files changed: cr name;", self.said()[0])
 
     def test_staged_rename(self):
         git(self.repo, "mv", "app.py", "renamed.py")
@@ -3693,9 +4134,9 @@ class ProofTests(Base):
         git(self.repo, "add", contract.CONTRACTS_DIR)
         for extra in ((), ("--staged",)):
             with self.subTest(extra=extra):
-                self.assertEqual(self.warnings(*extra), [])
+                self.assertEqual(self.said(*extra), [])
         self.write("app.py", "x = 1\n")
-        self.assertIn("files changed: app.py;", self.warnings()[0])
+        self.assertIn("files changed: app.py;", self.said()[0])
 
     def test_files_links_and_folders_that_replace_each_other(self):
         self.write("util", "a file")
@@ -3710,13 +4151,13 @@ class ProofTests(Base):
         shutil.rmtree(self.repo / "docs")
         (self.repo / "docs").symlink_to("other")
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         git(self.repo, "add", "-A")
-        self.assertEqual(self.warnings("--staged"), [])
-        commit_all(self.repo)
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said("--staged"), [])
+        commit_work(self.repo)
+        self.assertEqual(self.said(), [])
         self.write("util/mod.py", "1")
-        self.assertIn("files changed: util/mod.py;", self.warnings()[0])
+        self.assertIn("files changed: util/mod.py;", self.said()[0])
 
     def test_unmerged_files(self):
         git(self.repo, "checkout", "-qb", "other")
@@ -3728,29 +4169,29 @@ class ProofTests(Base):
         with self.assertRaises(AssertionError):
             git(self.repo, "merge", "-q", "other")
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.write("app.py", "x = 4\n")
-        self.assertIn("files changed: app.py;", self.warnings()[0])
+        self.assertIn("files changed: app.py;", self.said()[0])
         git(self.repo, "add", contract.CONTRACTS_DIR)
-        self.assertIn("files changed: app.py;", self.warnings("--staged")[0])
+        self.assertIn("files changed: app.py;", self.said("--staged")[0])
 
     def test_unreadable_file_does_not_hide_other_changes(self):
         self.write("private", "").chmod(0)
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.write("app.py", "x = 2\n")
-        self.assertIn("files changed: app.py;", self.warnings()[0])
+        self.assertIn("files changed: app.py;", self.said()[0])
 
     def test_a_link_counts_by_its_target_not_by_the_content_there(self):
         self.write("same.py", "x = 1\n")
         link = self.repo / "link"
         link.symlink_to("app.py")
         self.prove("c1")
-        commit_all(self.repo)
-        self.assertEqual(self.warnings(), [])
+        commit_work(self.repo)
+        self.assertEqual(self.said(), [])
         link.unlink()
         link.symlink_to("same.py")
-        self.assertIn("files changed: link;", self.warnings()[0])
+        self.assertIn("files changed: link;", self.said()[0])
 
     def test_unusual_names_and_content(self):
         for name in ('"quoted"', "back\\slash", "ä b", "tab\tname"):
@@ -3763,79 +4204,79 @@ class ProofTests(Base):
         self.write(".gitattributes", "*.txt text eol=lf\n")
         (self.repo / "crlf.txt").write_bytes(b"a\r\nb\r\n")
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         # Staging stores a converted copy; the file did not change.
         git(self.repo, "add", "-A", "--", ":!fifo")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         git(self.repo, "add", contract.CONTRACTS_DIR)
-        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(self.said("--staged"), [])
         for path in self.repo.glob("ba*"):
             path.write_text("2")
         code, out, err = self.here("report", "demo")
         self.assertEqual(code, 1)
-        self.assertIn("back\\slash, bad", err)
+        self.assertIn("back\\slash, bad", out)
 
     def test_a_commit_of_the_tested_files_is_no_change(self):
         self.write("app.py", "x = 2\n")
         self.write("new.py", "")
         git(self.repo, "rm", "-q", "lib.py")
         self.prove("c1")
-        commit_all(self.repo)
-        self.assertEqual(self.warnings(), [])
+        commit_work(self.repo)
+        self.assertEqual(self.said(), [])
         self.write("lib.py", "y = 2\n")
-        commit_all(self.repo)
-        self.assertIn("files changed: lib.py;", self.warnings()[0])
+        commit_work(self.repo)
+        self.assertIn("files changed: lib.py;", self.said()[0])
 
     def test_unborn_branch(self):
         self.repo = init_repo(self.tmp / "fresh")
         self.write("a.py", "")
         self.new("demo", "works")
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
-        commit_all(self.repo)
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
+        commit_work(self.repo)
+        self.assertEqual(self.said(), [])
         self.write("a.py", "1")
-        self.assertIn("files changed: a.py;", self.warnings()[0])
+        self.assertIn("files changed: a.py;", self.said()[0])
 
     def test_submodule_counts_by_its_commit(self):
         inner = init_repo(self.repo / "inner")
         (inner / "f").write_text("1")
         commit_all(inner)
         self.prove("c1")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         (inner / "f").write_text("2")
         commit_all(inner)
-        self.assertIn("files changed: inner;", self.warnings()[0])
+        self.assertIn("files changed: inner;", self.said()[0])
 
     def test_checks_that_write_the_same_file_do_not_outdate_each_other(self):
         writes = ("sh", "-c", "date +%N > results.xml; touch results.xml")
         self.write("results.xml", "from an earlier test run")
         for criterion_id in ("c1", "c2"):
             self.here("run", "demo", criterion_id, "--", *writes)
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.assertEqual(self.here("run", "demo", "--again")[1], "Nothing to repeat.\n")
         self.write("results.xml", "by hand")
-        self.assertIn("files changed: results.xml;", self.warnings()[0])
+        self.assertIn("files changed: results.xml;", self.said()[0])
         self.here("run", "demo", "--again")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         (self.repo / "results.xml").unlink()
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.write("app.py", "x = 2\n")
-        self.assertIn("files changed: app.py;", self.warnings()[0])
+        self.assertIn("files changed: app.py;", self.said()[0])
 
     def test_edits_of_a_new_file_that_a_check_formatted_are_noticed(self):
         self.write("new.py", "y=1")
         self.prove("c1")
         self.here("run", "demo", "c2", "--", "sh", "-c", "echo 'y = 1' > new.py")
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
         self.write("new.py", "y = 2\n")
-        self.assertIn("c1, c2 were proven before", self.warnings()[0])
+        self.assertIn("c1, c2 were proven before", self.said()[0])
         # Once it is staged, the formatting itself counts as a change too.
         self.write("new.py", "y = 1\n")
         git(self.repo, "add", "-A")
         for extra in ((), ("--staged",)):
             with self.subTest(extra=extra):
-                (warning,) = self.warnings(*extra)
+                (warning,) = self.said(*extra)
                 self.assertIn("c1 was proven before these files changed: new", warning)
 
     def test_lost_commit_is_reported(self):
@@ -3848,21 +4289,21 @@ class ProofTests(Base):
         git(self.repo, "add", "-A")
         for extra in ((), ("--staged",)):
             with self.subTest(extra=extra):
-                self.assertIn("the tested commit is gone", self.warnings(*extra)[0])
+                self.assertIn("the tested commit is gone", self.said(*extra)[0])
         self.assertEqual(self.here("run", "demo", "--again")[0], 0)
-        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.said(), [])
 
     def test_staged_compares_only_the_staged_change(self):
         self.write("app.py", "x = 2\n")
         self.prove("c1")
         git(self.repo, "add", "-A")
-        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(self.said("--staged"), [])
         # A later change that is not staged does not concern this commit.
         self.write("lib.py", "y = 2\n")
-        self.assertEqual(self.warnings("--staged"), [])
-        self.assertIn("lib.py", self.warnings()[0])
+        self.assertEqual(self.said("--staged"), [])
+        self.assertIn("lib.py", self.said()[0])
         git(self.repo, "add", "lib.py")
-        (warning,) = self.warnings("--staged")
+        (warning,) = self.said("--staged")
         self.assertIn("c1 was proven before these files changed: lib.py;", warning)
 
     def test_staged_names_files_that_the_checks_saw_but_the_commit_lacks(self):
@@ -3875,9 +4316,9 @@ class ProofTests(Base):
             "warning: the checks also saw unstaged files: new.py; stage them if "
             "the commit needs them"
         ]
-        self.assertEqual(self.warnings("--staged"), expected)
+        self.assertEqual(self.said("--staged"), expected)
         (self.repo / "new.py").unlink()
-        self.assertEqual(self.warnings("--staged"), expected)
+        self.assertEqual(self.said("--staged"), expected)
 
     def test_staged_ignores_files_that_other_commits_changed(self):
         self.write("lib.py", "y = 2\n")
@@ -3889,7 +4330,7 @@ class ProofTests(Base):
         git(self.repo, "add", "lib.py")
         git(self.repo, "commit", "-qm", "changed since")
         git(self.repo, "add", contract.CONTRACTS_DIR)
-        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(self.said("--staged"), [])
 
     def test_partly_staged_file_is_not_what_was_tested(self):
         def partly() -> list[str]:
@@ -3898,26 +4339,26 @@ class ProofTests(Base):
             self.write("app.py", "x = 3\n")
             self.prove("c1")
             git(self.repo, "add", contract.CONTRACTS_DIR)
-            return self.warnings("--staged")
+            return self.said("--staged")
 
         (warning,) = partly()
         self.assertIn("c1 saw app.py with changes that are not staged;", warning)
         self.assertNotIn("--again", warning)
         # Both ways that the warning names.
         git(self.repo, "add", "app.py")
-        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(self.said("--staged"), [])
         self.assertEqual(len(partly()), 1)
         copy = self.tmp / "copy"
         git(self.repo, "checkout-index", "-a", f"--prefix={copy}/")
         self.assertEqual((copy / "app.py").read_text(), "x = 2\n")
         self.set("demo", "c1", "passed", "passed in a copy of the staged files")
         git(self.repo, "add", contract.CONTRACTS_DIR)
-        self.assertEqual(self.warnings("--staged"), [])
+        self.assertEqual(self.said("--staged"), [])
         # Changed again after the check: repeating it is the right advice.
         self.prove("c1")
         self.write("app.py", "x = 4\n")
         git(self.repo, "add", contract.CONTRACTS_DIR)
-        (warning,) = self.warnings("--staged")
+        (warning,) = self.said("--staged")
         self.assertIn("files changed: app.py; repeat the check with", warning)
 
     def test_reading_writes_neither_index_nor_objects(self):
@@ -3949,12 +4390,12 @@ class ProofTests(Base):
 
         self.write("app.py", "x = 2\n")
         (self.repo / "link").symlink_to("app.py")
-        self.prove("c1")
+        self.prove("c1", "c2", "c3")
         few = calls()
         for number in range(30):
             self.write(f"more/{number}.py", str(number))
             (self.repo / f"more/link{number}").symlink_to(f"{number}.py")
-        self.prove("c2", "c3")
+        self.prove("c1")  # the same command, so for all three
         self.assertEqual(calls(), few)
 
 
@@ -4042,7 +4483,7 @@ class StatedTests(Base):
         # The evidence of a run, entered again by hand, is still that of the run.
         self.set("demo", "c2", "passed", report["criteria"][1]["evidence"])
         self.write("app.py", "x = 3\n")
-        proven, stated = self.warnings()
+        (proven,), (stated,) = self.report()["gaps"], self.warnings()
         self.assertIn("c2 was proven before these files changed: app.py;", proven)
         self.assertIn("c1 was stated before these files changed: app.py;", stated)
 

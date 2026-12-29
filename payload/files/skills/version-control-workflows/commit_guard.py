@@ -98,6 +98,8 @@ ALL_SUBMODULES = "--ignore-submodules=none"  # whatever .gitmodules says
 SINCE = "since"  # the key in it for the time when it began
 # After this many rounds of fixes, more patching rarely ends the review.
 MAX_FIX_ROUNDS = 2
+EARLIER_MAX = 10  # earlier trees of a record, for a verdict that is stored late
+EARLIER_KEYS = ("earlier", "earlier_reviews")
 # Everything else counts as code. `.txt` does too: requirements.txt, CMakeLists.txt.
 DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif"}
 DOC_NAMES = {"LICENSE", "COPYING", "NOTICE", "AUTHORS", "CHANGELOG"}
@@ -506,6 +508,7 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
         or not all(isinstance(item, str) for item in data.get("task", []))
         or not isinstance(data.get("snapshot", {}), dict)
         or not isinstance(data.get("approved", {}), dict)
+        or not all(_with_trees(data.get(key, [])) for key in EARLIER_KEYS)
         or not isinstance(data.get("files", {}), dict)
         or not all(
             value is None or isinstance(value, str)
@@ -514,6 +517,13 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
     ):
         raise GuardError(f"invalid record for label {label!r}: {path}")
     return data
+
+
+def _with_trees(value: Any) -> bool:
+    """Whether this is a list of entries that each name a tree."""
+    return isinstance(value, list) and all(
+        isinstance(item, dict) and isinstance(item.get("tree"), str) for item in value
+    )
 
 
 def records_of(root: Path, tree: str | None = None) -> dict[str, dict[str, Any]]:
@@ -619,8 +629,9 @@ def _never_answered(previous: dict[str, Any], snapshot: dict[str, Any]) -> list[
     }
     return [
         f"Tree {previous['index_tree']} had no stored verdict. Did a reviewer answer "
-        "about it already? Then the next review covers only the changes since: send it "
-        f"to the same reviewer. Changed since: {_names(sorted(changed))}."
+        "about it already? Store that verdict for this tree as it was given; the next "
+        "review then covers only the changes since: send it to the same reviewer. "
+        f"Changed since: {_names(sorted(changed))}."
     ]
 
 
@@ -1183,6 +1194,8 @@ def _take_over(
         lines += _approval_lines(root, approved, snapshot)
     kept = same_head or "reviews" in record
     goes_on = _goes_on(previous, snapshot, kept)
+    if goes_on:
+        _keep_earlier(record, previous)
     if kept and goes_on and "rounds" in previous:
         record["rounds"] = previous["rounds"]
     noted, known = previous.get("follow_ups"), _task_of(previous)
@@ -1217,6 +1230,24 @@ def _take_over(
     return "reviews" in record
 
 
+def _keep_earlier(record: dict[str, Any], previous: dict[str, Any]) -> None:
+    """Keep the trees that the task recorded before, newest first, so that a verdict on
+    one of them can still be stored, and the verdicts stored so."""
+    last: dict[str, Any] = {
+        "tree": previous["index_tree"],
+        "head": previous["head"],
+        "time": previous.get("time"),
+    }
+    earlier: dict[str, dict[str, Any]] = {}
+    for entry in (last, *previous.get("earlier", [])):
+        if entry["tree"] != record["index_tree"]:
+            earlier.setdefault(entry["tree"], entry)
+    if earlier:
+        record["earlier"] = list(earlier.values())[:EARLIER_MAX]
+    if previous.get("earlier_reviews"):
+        record["earlier_reviews"] = previous["earlier_reviews"]
+
+
 def _one_line(value: str, what: str) -> str:
     text = value.strip()
     if not text or len(text) > TEXT_MAX or not text.isprintable():
@@ -1234,7 +1265,8 @@ def cmd_review(
     summary: str,
     follow_ups: Iterable[str] = (),
 ) -> Result:
-    """Store a reviewer's verdict on the recorded tree.
+    """Store a reviewer's verdict on the recorded tree, or on one that the record of this
+    task had before.
 
     Each reviewer has one current verdict. It ends an earlier `verify`. Follow-ups
     do not block; they add up in the record for as long as its task goes on.
@@ -1242,14 +1274,15 @@ def cmd_review(
     record = load_record(root, label)
     approved = record.get("approved", {})
     earlier = tree != record["index_tree"]
+    reviewer = _one_line(reviewer, "--reviewer")
+    summary = _one_line(summary, "--summary")
+    noted = [_one_line(text, "--follow-up") for text in follow_ups]
+    if noted:
+        known = record.get("follow_ups", [])
+        record["follow_ups"] = list(dict.fromkeys([*known, *noted]))
     # An approval that still applies is one of an earlier tree. Then so is a finding.
     if earlier and not (tree == approved.get("tree") and "reviews" in record):
-        raise GuardError(
-            f"the review covers tree {tree}, but {label!r} records "
-            f"{record['index_tree']}; review the recorded tree. Is it a finding that "
-            "still applies there? Then store it for that tree"
-        )
-    reviewer = _one_line(reviewer, "--reviewer")
+        return _review_earlier(root, record, tree, reviewer, verdict, summary)
     record.pop("parent", None)
     if not earlier or verdict == "changes-requested":
         record.pop("approved", None)  # the reviewer saw this snapshot
@@ -1259,11 +1292,7 @@ def cmd_review(
             for name, said in record["reviews"].items()
             if said.get("verdict") != "skipped"
         }
-    said = {
-        "verdict": verdict,
-        "summary": _one_line(summary, "--summary"),
-        "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-    }
+    said = {"verdict": verdict, "summary": summary, "time": _now(), "tree": tree}
     before, decided = record.pop("findings", None), record.pop("decided", False)
     if verdict == "skipped" and before:
         said["findings"] = before
@@ -1272,10 +1301,6 @@ def cmd_review(
     record.setdefault("reviews", {})[reviewer] = said
     if "approved" in record:
         record["approved"]["reviews"] = record["reviews"]
-    noted = [_one_line(text, "--follow-up") for text in follow_ups]
-    if noted:
-        known = record.get("follow_ups", [])
-        record["follow_ups"] = list(dict.fromkeys([*known, *noted]))
     _write_json(_record_path(root, label), record)
     _judge_commit(root, record)
     lines = [f"Review of {label!r} tree {tree} by {reviewer}: {verdict}."]
@@ -1290,6 +1315,71 @@ def cmd_review(
             )
         else:
             lines.append("Fix what blocks and nothing else, then record again.")
+    return Result(0, _shown(record), lines)
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def _given_after(
+    record: dict[str, Any], reviews: dict[str, Any], reviewer: str, tree: str
+) -> bool:
+    """Whether the reviewer's verdict in the record is about the recorded tree, or about
+    one newer than `tree`. A verdict that an approval carried over can be older."""
+    order = [record["index_tree"], *(entry["tree"] for entry in record["earlier"])]
+    given = reviews.get(reviewer, {}).get("tree")
+    return given in order and order.index(given) < order.index(tree)
+
+
+def _review_earlier(
+    root: Path,
+    record: dict[str, Any],
+    tree: str,
+    reviewer: str,
+    verdict: str,
+    summary: str,
+) -> Result:
+    """Store a verdict on a tree that the record had before, marked as earlier. Its
+    finding is open until a reviewer has looked at the recorded tree."""
+    label, now = record["label"], record["index_tree"]
+    if tree not in {entry["tree"] for entry in record.get("earlier", [])}:
+        raise GuardError(
+            f"the review covers tree {tree}, but {label!r} records {now} and had no "
+            "such tree before in this task; review the recorded tree"
+        )
+    if verdict == "skipped":
+        raise GuardError(
+            f"the user decides about the files as they are: store that for tree {now}"
+        )
+    said = {"verdict": verdict, "summary": summary, "time": _now()}
+    record.setdefault("earlier_reviews", []).append(
+        {"tree": tree, "reviewer": reviewer, **said}
+    )
+    lines = [
+        f"Stored for earlier tree {tree}, marked as earlier; tree {now} needs its own "
+        "verdict."
+    ]
+    current = record.get("reviews", {})
+    if verdict == "changes-requested" and _given_after(record, current, reviewer, tree):
+        lines.append(f"{reviewer} has a verdict on a newer tree already, which counts.")
+    elif verdict == "changes-requested":
+        finding = f"{reviewer}: {summary}"
+        record["findings"] = _joined(record.get("findings", ""), finding)
+        record["carried"] = _joined(record.get("carried", ""), finding)
+        record["rounds"] = record.get("rounds", 0) + 1  # the tree now is the fix
+        for key in ("reviews", "approved", "parent", "decided"):
+            record.pop(key, None)
+        if current:
+            lines.append(
+                f"The verdicts on tree {now} of {', '.join(current)} no longer "
+                "count: they did not know this finding."
+            )
+        lines.append(
+            f"The finding is open until a reviewer has looked at tree {now}; name it "
+            f"to them: {record['findings']}"
+        )
+    _write_json(_record_path(root, label), record)
     return Result(0, _shown(record), lines)
 
 

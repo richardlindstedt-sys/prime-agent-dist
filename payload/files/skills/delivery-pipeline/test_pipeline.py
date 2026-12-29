@@ -85,13 +85,75 @@ PROJECTS = {
 }
 
 
-def sign_check(signs: dict[str, str], full: tuple[str, ...] = ()) -> str:
-    """A check that notices these texts, and those named in `full` only with --full."""
+# What the checks of the text in every project notice in the planted files.
+TEXT_SIGNS = {"whitespace check": "at the end ", "link check": "canary-missing.md"}
+TEXT_ROWS = {
+    "whitespace": ("python3 scripts/check_text.py whitespace", "fast"),
+    "links": ("python3 scripts/check_text.py links", "fast"),
+}
+
+# Projects in the languages whose tools come with the computer, and what their real tools
+# notice in the planted files.
+OTHER_PROJECTS = {
+    "PowerShell": {
+        "src/Shop.ps1": "function Get-Shop {\n    1\n}\n",
+        "tests/Shop.Tests.ps1": "Describe 'Get-Shop' {\n    It 'is one' {\n"
+        "        Get-Shop | Should -Be 1\n    }\n}\n",
+    },
+    "Bicep": {
+        "main.bicep": "param location string\n\noutput where string = location\n",
+        "modules/store.bicep": "output name string = 'store'\n",
+    },
+    "Dockerfile": {"Dockerfile": "FROM alpine:3.20\n"},
+    "Shell": {
+        "src/run.sh": "#!/bin/sh\necho run\n",
+        "src/lib.sh": "#!/bin/sh\necho lib\n",
+    },
+    ".NET": {
+        "Shop.slnx": "<Solution />\n",
+        "src/Shop/Shop.csproj": '<Project Sdk="Microsoft.NET.Sdk" />\n',
+        # What `dotnet new` writes begins with a byte order mark.
+        "src/Shop/Class1.cs": "\ufeffnamespace Shop;\n\npublic class Class1\n{\n}\n",
+        "tests/Shop.Tests/Shop.Tests.csproj": '<Project Sdk="Microsoft.NET.Sdk" />\n',
+        "tests/Shop.Tests/UnitTest1.cs": "\ufeffnamespace Shop.Tests;\n\n"
+        "public class UnitTest1\n{\n    [Fact]\n    public void Test1()\n    {\n    }\n}\n",
+    },
+    "Blood": {
+        "package.blood": 'Package { name: "shop" }\n',
+        "src/shop.blood": "namespace shop\n\npub fn one() -> i64 {\n    1\n}\n",
+        "src/shop_tests.blood": 'namespace shop\n\ntest "is one" {\n'
+        "    assert one() == 1\n}\n",
+    },
+}
+OTHER_SIGNS = {
+    "PowerShell": {"swallowed errors": "catch {}", "tests": "Should -BeFalse"},
+    "Bicep": {"types": "int = 'one'", "linter": "var canary = 1"},
+    "Dockerfile": {"linter": "MAINTAINER"},
+    "Shell": {"linter": "-n $CANARY"},
+    ".NET": {
+        "types": 'Value = "one"',
+        "linter": "var unused",
+        "format": "^public const",
+        "tests": "InvalidOperationException",
+    },
+    "Blood": {"types": '"one"', "linter": "let unused", "tests": "assert one == 2"},
+}
+
+
+def sign_check(
+    signs: dict[str, str], full: tuple[str, ...] = (), where: str = "."
+) -> str:
+    """A check that notices these texts where it looks, and those named in `full` only
+    with --full; a sign that begins with ^ is a pattern. It also notices the mistakes in
+    the text of the project, everywhere."""
     lines = ["#!/bin/sh", 'cd "$(dirname "$0")/.."']
-    for kind, text in signs.items():
+    for kind, sign in (signs | TEXT_SIGNS).items():
         only = '[ "$1" = --full ] && ' if kind in full else ""
-        search = f"grep -rnF --exclude-dir=scripts --exclude-dir=.git -- '{text}' ."
-        lines.append(f"{only}{search} && exit 1")
+        found = "E" if sign.startswith("^") else "F"
+        sign = sign.replace("'", "'\\''")
+        place = "." if kind in TEXT_SIGNS else where
+        search = f"grep -rn{found} --exclude-dir=scripts --exclude-dir=.git -- '{sign}'"
+        lines.append(f"{only}{search} {place} && exit 1")
     return "\n".join([*lines, "exit 0", ""])
 
 
@@ -183,7 +245,7 @@ class ProveTest(PipelineTest):
                 for kind in SIGNS[language]:
                     name = "tests" if kind == "tests" else f"{kind} for {language}"
                     self.assertIn(f"stopped      {name}", text)
-                count = len(SIGNS[language])
+                count = len(SIGNS[language]) + len(TEXT_SIGNS)
                 self.assertIn(f"stops {count} of {count} mistakes", text)
                 self.assertEqual(state(root), before)
 
@@ -224,7 +286,7 @@ class ProveTest(PipelineTest):
         self.write({"scripts/check": "#!/bin/sh\n# eslint, tsc, vitest\necho ok\n"})
         code, text = self.prove()
         self.assertEqual(code, 1)
-        self.assertEqual(text.count("NOT STOPPED"), 10)
+        self.assertEqual(text.count("NOT STOPPED"), 12)
         self.assertIn("Nothing is checked: ", text)
         self.assertIn("a comment is no check", text)
 
@@ -316,7 +378,7 @@ class ProveTest(PipelineTest):
         many |= {"examples/a.test.ts": PROJECTS[JS]["src/shop.test.ts"]}
         self.write(PROJECTS[JS] | many)
         # The project checks only its own sources.
-        check = sign_check(SIGNS[JS]).replace("' .", "' src/*.ts")
+        check = sign_check(SIGNS[JS], where="src/*.ts")
         self.write({"scripts/check": check})
         code, text = self.prove()
         self.assertEqual(code, 0, text)
@@ -327,7 +389,7 @@ class ProveTest(PipelineTest):
         more |= {"server/index.ts": "export const one = 1;\n"}
         self.write(PROJECTS[JS] | more)
         # The check leaves out server/, which has the fewest files.
-        check = sign_check(SIGNS[JS]).replace("' .", "' src legacy")
+        check = sign_check(SIGNS[JS], where="src legacy")
         self.write({"scripts/check": check})
         code, text = self.prove()
         self.assertEqual(code, 1, text)
@@ -342,7 +404,7 @@ class ProveTest(PipelineTest):
         self.write({"ENVIRONMENT.md": f"Not wanted: {no}\n"})
         code, text = self.prove()
         self.assertEqual(code, 0, text)
-        self.write({"scripts/check": check.replace("' src legacy", "' src")})
+        self.write({"scripts/check": sign_check(SIGNS[JS], where="src")})
         code, text = self.prove()
         self.assertEqual(code, 1, text)
         self.assertIn(f"NOT STOPPED  types for {JS} in legacy\n", text)
@@ -588,6 +650,343 @@ class ProveTest(PipelineTest):
         self.git("config", "core.worktree", str(self.root))  # as in a submodule
         self.assertEqual(self.prove()[0], 0)
 
+    def test_prove_new_languages_each_mistake_is_stopped(self) -> None:
+        for language, files in OTHER_PROJECTS.items():
+            with self.subTest(language=language):
+                root = self.temp / language.strip(".")
+                signs = OTHER_SIGNS[language]
+                self.write(files | {"scripts/check": sign_check(signs)}, root)
+                before = state(root)
+                code, text = self.prove(root=root)
+                self.assertEqual(code, 0, text)
+                for kind in signs:
+                    name = "tests (" if kind == "tests" else f"{kind} for {language}"
+                    self.assertIn(f"stopped      {name}", text)
+                for kind in TEXT_SIGNS:
+                    self.assertIn(f"stopped      {kind}\n", text)
+                count = len(signs) + len(TEXT_SIGNS)
+                self.assertIn(f"stops {count} of {count} mistakes", text)
+                self.assertNotIn("not judged", text)
+                self.assertEqual(state(root), before)
+
+    def test_prove_new_languages_planted_files(self) -> None:
+        root = self.temp / "dotnet"
+        self.write(OTHER_PROJECTS[".NET"], root)
+        files = [Path(name) for name in OTHER_PROJECTS[".NET"]]
+        place = Path("src/Shop/canary.cs")
+        planted = pipeline._planted(root, place, ".NET")  # type: ignore
+        self.assertTrue(planted["-"][0].startswith("namespace Shop;\n\npublic static"))
+        tests = pipeline._failing_tests(root, files, ".NET")  # type: ignore
+        self.assertEqual([str(m.file) for m in tests], ["tests/Shop.Tests/canary.cs"])
+        self.assertIn(
+            "namespace Shop.Tests;\n\npublic class CanaryTests", tests[0].text
+        )
+        self.assertIn("[Xunit.Fact]", tests[0].text)
+        # The framework of the tests beside, and namespaces in braces.
+        old = (
+            "namespace Shop.Tests\n{\n    public class A\n    {\n        [TestMethod]\n"
+        )
+        self.write({"tests/Shop.Tests/UnitTest1.cs": old + "    }\n}\n"}, root)
+        text = pipeline._failing_tests(root, files, ".NET")[0].text  # type: ignore
+        self.assertIn(
+            "\n    [Microsoft.VisualStudio.TestTools.UnitTesting.TestClass]", text
+        )
+        self.assertTrue(text.startswith("namespace Shop.Tests\n{\n"))
+        blood = self.temp / "blood"
+        self.write(OTHER_PROJECTS["Blood"], blood)
+        names = [Path(name) for name in OTHER_PROJECTS["Blood"]]
+        test = pipeline._failing_tests(blood, names, "Blood")[0]  # type: ignore
+        self.assertEqual(str(test.file), "src/canary_tests.blood")
+        self.assertTrue(test.text.startswith('namespace shop\n\ntest "canary" {\n'))
+        docker = self.temp / "docker"
+        self.write({"deploy/Dockerfile": "FROM alpine\n"}, docker)
+        places = pipeline._places(docker, [Path("deploy/Dockerfile")], "Dockerfile")  # type: ignore
+        self.assertEqual([str(p) for p in places], ["deploy/canary.Dockerfile"])
+
+    def test_prove_new_languages_name_what_gets_through(self) -> None:
+        hints = {
+            ("PowerShell", "swallowed errors"): "needs -EnableExit",
+            ("Bicep", "linter"): '"no-unused-vars": {"level": "error"}',
+            ("Dockerfile", "linter"): "hadolint for each Dockerfile",
+            ("Shell", "linter"): "shellcheck for each *.sh file",
+            (".NET", "linter"): "`dotnet build --no-incremental -warnaserror`",
+            (
+                ".NET",
+                "format",
+            ): "`dotnet format whitespace --folder --verify-no-changes`",
+            ("Blood", "linter"): "`blood lint`",
+        }
+        for language, signs in OTHER_SIGNS.items():
+            root = self.temp / language.strip(".")
+            self.write(OTHER_PROJECTS[language], root)
+            for kind in signs:
+                with self.subTest(language=language, kind=kind):
+                    less = {k: text for k, text in signs.items() if k != kind}
+                    self.write({"scripts/check": sign_check(less)}, root)
+                    code, text = self.prove(root=root)
+                    self.assertEqual(code, 1, text)
+                    self.assertEqual(text.count("NOT "), 1, text)
+                    name = "tests" if kind == "tests" else f"{kind} for {language}"
+                    self.assertIn(f"NOT STOPPED  {name}", text)
+                    self.assertIn(hints.get((language, kind), f"- {name}"), text)
+        # The mistakes in the text of every project.
+        root = self.temp / "Shell"
+        for kind, hint in (
+            ("whitespace check", "`python3 scripts/check_text.py whitespace`"),
+            ("link check", "`python3 scripts/check_text.py links`"),
+        ):
+            with self.subTest(kind=kind):
+                check = sign_check(OTHER_SIGNS["Shell"])
+                check = check.replace(TEXT_SIGNS[kind], "in no file")
+                self.write({"scripts/check": check}, root)
+                code, text = self.prove(root=root)
+                self.assertEqual(code, 1, text)
+                self.assertIn(f"NOT STOPPED  {kind}\n", text)
+                self.assertIn(f"- {kind}: the check needs {hint}", text)
+                self.assertIn(f"Not wanted: {kind}\n", text)
+                self.write({"ENVIRONMENT.md": f"Not wanted: {kind}\n"}, root)
+                self.assertEqual(self.prove(root=root)[0], 0)
+                (root / "ENVIRONMENT.md").unlink()
+
+    def test_prove_new_languages_a_secret_only_where_the_check_looks_for_one(
+        self,
+    ) -> None:
+        self.write(OTHER_PROJECTS["Shell"])
+        signs = OTHER_SIGNS["Shell"] | {"secret scan": "^ghp_[A-Za-z0-9]{36}$"}
+        check = sign_check(signs)
+        self.write({"scripts/check": check})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("secret scan", text)
+        # A check that runs a secret scanner of its own gets one, built at run time.
+        scanner = ": gitleaks dir\ncd "
+        self.write({"scripts/check": check.replace("cd ", scanner, 1)})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn("stopped      secret scan\n", text)
+        check = sign_check(OTHER_SIGNS["Shell"]).replace("cd ", scanner, 1)
+        self.write({"scripts/check": check})
+        code, text = self.prove()
+        self.assertEqual(code, 1, text)
+        self.assertIn("NOT STOPPED  secret scan\n", text)
+        self.assertIn("scripts/supply_chain.py --worktree", text)
+        source = (HERE / "pipeline.py").read_text(encoding="utf-8")
+        self.assertNotRegex(source, "ghp_[A-Za-z0-9]{36}")
+
+    def declared_check(self, lines: str) -> None:
+        """A Shell project whose check also notices what the lines say."""
+        self.write(OTHER_PROJECTS["Shell"])
+        check = sign_check(OTHER_SIGNS["Shell"]).replace("exit 0\n", lines + "exit 0\n")
+        self.write({"scripts/check": check})
+
+    def test_declared_mistakes_count_only_with_their_own_check(self) -> None:
+        self.declared_check(
+            "grep -q walk src/run.sh && { echo 'FAILED  tests: sh t.sh'\n"
+            # What a test runner prints below the line of the check is no other check.
+            "  echo 'FAILED tests/run.bats::walks - assert'; exit 1; }\n"
+            "[ -e src/extra.sh ] && { echo 'FAILED  linter: shellcheck'\n"
+            "  echo 'FAILED  tests: sh t.sh'; exit 1; }\n"
+            "grep -q quiet src/lib.sh && exit 1\n"
+        )
+        mistakes = [
+            {"name": "walks", "check": "tests", "file": "src/run.sh"}
+            | {"replace": "echo run", "with": "echo walk"},
+            {"name": "extra", "check": "linter", "file": "src/extra.sh"}
+            | {"text": "#!/bin/sh\necho extra\n"},
+            {"name": "unseen", "check": "tests", "file": "src/lib.sh"}
+            | {"replace": "lib", "with": "LIB"},
+            {"name": "quiet", "check": "tests", "file": "src/lib.sh"}
+            | {"replace": "lib", "with": "quiet"},
+        ]
+        self.write({".prime/agent/mistakes.json": json.dumps({"mistakes": mistakes})})
+        before = state(self.root)
+        code, text = self.prove()
+        self.assertEqual(code, 1, text)
+        self.assertIn("stopped      walks (declared)\n", text)
+        self.assertIn("NOT STOPPED  extra: failed: linter, tests\n", text)
+        self.assertIn("NOT STOPPED  unseen: failed: none\n", text)
+        self.assertIn(
+            'NOT PROVEN   quiet: no line names the check that failed: set "fail', text
+        )
+        self.assertIn("- extra (declared): only the check linter has to fail", text)
+        self.assertIn("FAILED: 3 of 7 mistakes got through", text)
+        self.assertIn("Correct that and repeat this.\n", text)
+        self.assertNotIn("Not wanted", text)
+        self.assertNotIn("no product bug", text)
+        self.assertEqual(state(self.root), before)
+        # Another check command names its failed checks in its own way.
+        self.declared_check(
+            "grep -q walk src/run.sh && { echo '[tests] failed'; exit 1; }\n"
+        )
+        data = {"failed_line": "^\\[{check}\\] failed$", "mistakes": mistakes[:1]}
+        self.write({".prime/agent/mistakes.json": json.dumps(data)})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn("stopped      walks (declared)\n", text)
+        self.assertIn("stops 4 of 4 mistakes", text)
+
+    def test_declared_mistakes_or_none(self) -> None:
+        self.declared_check("")
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn(
+            "no product bug was planted: .prime/agent/mistakes.json can", text
+        )
+        # They prove a check of a language that this does not know.
+        self.root = self.temp / "ruby"
+        check = sign_check({}).replace(
+            "exit 0\n", "grep -q 2 app.rb && { echo 'FAILED  tests: rspec'; exit 1; }\n"
+        )
+        self.write({"app.rb": "puts 1\n", "scripts/check": check + "exit 0\n"})
+        code, text = self.prove()
+        self.assertEqual(code, 1, text)
+        self.assertIn("NOT PROVEN: this knows no mistakes for the languages here", text)
+        bug = {"name": "two", "check": "tests", "file": "app.rb"}
+        bug |= {"replace": "1", "with": "2"}
+        self.write({".prime/agent/mistakes.json": json.dumps({"mistakes": [bug]})})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn("not judged   Ruby: no mistakes are known for it here; ", text)
+        self.assertIn("stopped      two (declared)", text)
+
+    def test_declared_mistakes_that_cannot_be_planted(self) -> None:
+        self.declared_check("")
+        (self.root / "out").symlink_to(self.temp)
+        good = {"name": "a", "check": "tests"}
+        for data, said in (
+            ("{", "is no JSON"),
+            ({"mistakes": []}, 'needs "mistakes", a list'),
+            (
+                {"mistakes": [{"name": "a"}]},
+                "mistake 1 in .prime/agent/mistakes.json needs",
+            ),
+            (
+                {"mistakes": [good | {"file": "../x", "text": "x"}]},
+                "../x of mistake 1: no file",
+            ),
+            (
+                {"mistakes": [good | {"file": "/tmp/x", "text": "x"}]},
+                "no file of the project",
+            ),
+            (
+                {"mistakes": [good | {"file": "out/x", "text": "x"}]},
+                "no file of the project",
+            ),
+            (
+                {"mistakes": [good | {"file": "src/run.sh", "text": "x"}]},
+                'use "replace"',
+            ),
+            (
+                {
+                    "mistakes": [
+                        good | {"file": "src/run.sh", "replace": "h", "with": "x"}
+                    ]
+                },
+                "has to be in src/run.sh exactly once",
+            ),
+            (
+                {
+                    "mistakes": [
+                        good | {"file": "src/run.sh", "replace": "no", "with": "x"}
+                    ]
+                },
+                "exactly once",
+            ),
+            (
+                {
+                    "failed_line": "^FAILED",
+                    "mistakes": [good | {"file": "a", "text": "x"}],
+                },
+                '"failed_line" in .prime/agent/mistakes.json',
+            ),
+        ):
+            with self.subTest(said=said):
+                text = data if isinstance(data, str) else json.dumps(data)
+                self.write({".prime/agent/mistakes.json": text})
+                code, output = self.prove()
+                self.assertEqual(code, 2, output)
+                self.assertIn(said, output)
+        self.assertFalse((self.temp / "x").exists())
+
+    def test_one_copy_at_a_time(self) -> None:
+        log = self.temp / "runs.log"
+        # Each run notes its start and end, and whether the declared mistake is there.
+        lines = f'echo "start $(date +%s%N) $PWD" >> {log}\n'
+        lines += f"trap 'echo \"end $(date +%s%N)\" >> {log}' EXIT\n"
+        lines += f"[ -e src/extra.sh ] && echo declared >> {log}\nsleep 0.05\n"
+        lines += "[ -e src/extra.sh ] && { echo 'FAILED  linter: x'; exit 1; }\n"
+        self.write(OTHER_PROJECTS["Shell"])
+        check = sign_check(OTHER_SIGNS["Shell"]).replace('cd "$(dirname', "CD", 1)
+        check = check.replace("CD", lines + 'cd "$(dirname', 1)
+        self.write({"scripts/check": check})
+        bug = {
+            "name": "extra",
+            "check": "linter",
+            "file": "src/extra.sh",
+            "text": "x\n",
+        }
+        self.write({".prime/agent/mistakes.json": json.dumps({"mistakes": [bug]})})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        runs, copies, declared = [], set(), 0
+        for line in log.read_text().splitlines():
+            word, *rest = line.split(" ", 2)
+            if word == "start":
+                runs.append([int(rest[0]), None])
+                copies.add(rest[1])
+            elif word == "end":
+                runs[-1][1] = int(rest[0])
+            else:
+                declared += 1
+        self.assertEqual(declared, 1)
+        self.assertEqual(len(copies), 1)  # one copy for all runs
+        self.assertGreater(len(runs), 5)
+        for (_, end), (start, _) in zip(runs, runs[1:]):
+            self.assertLess(end, start)  # the next one starts after the end
+
+    def test_a_planted_file_does_not_write_through_a_link(self) -> None:
+        outside = self.temp / "outside.sh"
+        outside.write_text("#!/bin/sh\necho outside\n")
+        self.write(OTHER_PROJECTS["Shell"])
+        (self.root / "src/canary.sh").symlink_to(outside)
+        # The link is there again for each run.
+        check = sign_check(OTHER_SIGNS["Shell"]).replace(
+            "exit 0\n", "[ -L src/canary.sh ] || exit 1\nexit 0\n"
+        )
+        self.write({"scripts/check": check})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn("stopped      linter for Shell", text)
+        self.assertEqual(outside.read_text(), "#!/bin/sh\necho outside\n")
+        self.assertTrue((self.root / "src/canary.sh").is_symlink())
+
+    def test_remembered_pass_not_in_prove_copies(self) -> None:
+        runs = self.temp / "runs"
+        rows = '    ("signs", "sh scripts/signs.sh", FAST),\n'
+        rows += f'    ("slow", "sh -c \'echo >> {runs}\'", FULL),\n'
+        check = pipeline.CHECK.replace("@CHECKS@", rows)
+        self.write(OTHER_PROJECTS["Shell"] | {"scripts/check": check})
+        self.write({"scripts/signs.sh": sign_check(OTHER_SIGNS["Shell"])})
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        for said in ("", "passed before"):
+            done = subprocess.run(
+                ["./scripts/check", "--full"],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn(said, done.stdout)
+        passed = self.root / ".git/prime-agent-check-passed.json"
+        before = passed.read_text()
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        # The copy ran its check, the planted mistakes too, and kept no pass.
+        self.assertEqual(len(runs.read_text().splitlines()), 2)
+        self.assertEqual(passed.read_text(), before)
+
 
 class RunnerTest(PipelineTest):
     """The scripts/check that setup writes, with small scripts as its tools."""
@@ -654,32 +1053,142 @@ class RunnerTest(PipelineTest):
 
     def test_another_option_is_an_error(self) -> None:
         code, text = self.check('"one", "good", FAST', "--fast")
-        self.assertEqual((code, text), (2, "usage: scripts/check [--full]\n"))
+        self.assertEqual((code, text), (2, "usage: scripts/check [--full [--again]]\n"))
 
     def test_a_check_in_a_folder_has_its_tools_and_ci(self) -> None:
         text = self.check('"one", "where \'a b\'", FAST, "app"')[1]
         self.assertIn("\n1 app a b\n", text)
 
     def test_the_end_of_the_check_stops_its_tools(self) -> None:
+        # It runs until it is stopped, also on a busy computer: at most 10 seconds.
         slow = "#!/bin/sh\ntrap 'echo > ../stopped; exit' TERM\necho > ../started\n"
-        slow += "for i in 1 2 3 4 5 6 7 8 9; do sleep 0.2; done\n"
+        slow += "i=0\nwhile [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done\n"
         self.write({"node_modules/.bin/slow": slow})
         rows = '    ("one", "slow", FAST),\n'
         self.write({"scripts/check": pipeline.CHECK.replace("@CHECKS@", rows)})
+        started, stopped = self.temp / "started", self.temp / "stopped"
         for name, code in (("SIGINT", 130), ("SIGTERM", 143)):
             with self.subTest(signal=name):
-                process = subprocess.Popen([str(self.root / "scripts/check")])
-                started, stopped = self.temp / "started", self.temp / "stopped"
-                while not started.exists():
-                    time.sleep(0.01)
-                process.send_signal(getattr(signal, name))
-                self.assertEqual(process.wait(10), code)
-                for _ in range(100):
-                    if stopped.exists():
-                        break
-                    time.sleep(0.02)
-                stopped.unlink()
-                started.unlink()
+                # Also when this test runs where SIGINT is ignored, such as in the
+                # background of a shell.
+                process = subprocess.Popen(
+                    [str(self.root / "scripts/check")],
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                )
+                try:
+                    while not started.exists():
+                        time.sleep(0.01)
+                    process.send_signal(getattr(signal, name))
+                    self.assertEqual(process.wait(15), code)
+                    for _ in range(100):
+                        if stopped.exists():
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(stopped.exists())
+                finally:
+                    process.kill()
+                    process.wait()
+                    stopped.unlink(missing_ok=True)
+                    started.unlink(missing_ok=True)
+
+    def test_setup_new_languages_file_lists_without_a_shell(self) -> None:
+        self.write({"node_modules/.bin/names": '#!/bin/sh\necho "$*"; exit 1\n'})
+        self.write({"a.sh": "", "b.bash": "", "c.sh": "", "gone.sh": "", "d/e.sh": ""})
+        self.write({".gitignore": "node_modules/\nc.sh\n"})
+        self.git("init", "-q")
+        self.git("add", "a.sh", "gone.sh")
+        (self.root / "gone.sh").unlink()  # still in the index
+        table = '"all", "names -x {*.sh,*.bash}", FAST\n'
+        table += (
+            '"some", "names {*.sh,*.bash,!b.*}", FAST\n"none", "names {*.md}", FAST'
+        )
+        code, text = self.check(table)
+        self.assertEqual(code, 1, text)
+        # Files that Git knows, also new ones, without ignored ones; no shell read them.
+        self.assertIn(
+            "FAILED  all: names -x {*.sh,*.bash}\n-x a.sh b.bash d/e.sh\n", text
+        )
+        self.assertIn("FAILED  some: names {*.sh,*.bash,!b.*}\na.sh d/e.sh\n", text)
+        self.assertIn("ok      none: no files for it\n", text)
+        shutil.rmtree(
+            self.root / ".git"
+        )  # without Git: the files outside hidden folders
+        self.assertIn("\n-x a.sh b.bash c.sh d/e.sh\n", self.check(table)[1])
+
+    def test_remembered_pass_for_the_same_files(self) -> None:
+        runs = self.temp / "runs"
+        self.write({"node_modules/.bin/count": f"#!/bin/sh\necho >> {runs}\n"})
+        self.write({".gitignore": "node_modules/\n", "a.txt": "a\n"})
+        self.git("init", "-q")
+        table = '"one", "count", FAST\n"slow", "count", FULL'
+
+        def run(*args: str) -> tuple[int, str, int]:
+            code, text = self.check(table, *args)
+            return code, text, len(runs.read_text().splitlines())
+
+        self.assertEqual(run("--full")[::2], (0, 2))
+        code, text, count = run("--full")
+        self.assertEqual((code, count), (0, 2))
+        self.assertRegex(
+            text,
+            r"^passed before for exactly these files at \d{4}-\d\d-\d\d \d\d:\d\d; "
+            r"--again repeats it\n$",
+        )
+        self.assertEqual(run()[2], 3)  # only --full is remembered
+        self.assertEqual(run("--full", "--again")[2], 5)
+        # What a run through a contract writes, and a commit of the same files.
+        self.write({".prime/agent/contracts/a.json": "{}\n"})
+        self.git("add", "-A")
+        self.git("commit", "-qm", "same files")
+        self.assertEqual(run("--full")[2], 5)
+        self.write({"a.txt": "a\nb\n"})  # other files
+        self.assertEqual(run("--full")[2], 7)
+        self.write({"a.txt": "a\n"})  # the files of before
+        self.assertEqual(run("--full")[2], 7)
+        self.git("update-index", "--skip-worktree", "a.txt")  # it hides nothing
+        self.write({"a.txt": "c\n"})
+        self.assertEqual(run("--full")[2], 9)
+        self.assertEqual(run("--full")[2], 9)
+        passed = Path(
+            self.git("rev-parse", "--git-path", "prime-agent-check-passed.json").strip()
+        )
+        stored = json.loads((self.root / passed).read_text())
+        self.write(
+            {passed.as_posix(): json.dumps({k: v - 86401 for k, v in stored.items()})}
+        )
+        self.assertEqual(run("--full")[2], 11)  # after a day
+        before = (self.root / passed).read_text()
+        with mock.patch.dict(os.environ, {"PRIME_CHECK_NO_MEMORY": "1"}):
+            self.assertEqual(run("--full")[2], 13)
+            self.assertEqual(run("--full")[2], 15)
+        self.assertEqual((self.root / passed).read_text(), before)
+
+    def test_remembered_pass_only_for_files_that_stayed(self) -> None:
+        # A check that changes a file has not seen the files of its end.
+        self.write({"node_modules/.bin/change": "#!/bin/sh\necho more >> a.txt\n"})
+        self.write({".gitignore": "node_modules/\n", "a.txt": "a\n"})
+        self.git("init", "-q")
+        for _ in range(2):
+            code, text = self.check('"one", "change", FAST', "--full")
+            self.assertEqual((code, text), (0, "ok      one\n"))
+        self.assertEqual(self.check('"one", "good", FAST', "--full")[0], 0)
+        self.assertIn("passed before", self.check('"one", "good", FAST', "--full")[1])
+
+    def test_remembered_pass_only_when_every_check_passed(self) -> None:
+        self.git("init", "-q")
+        for table in (
+            '"one", "bad", FAST',
+            '"one", "good", FAST\n"two", "nowhere", FULL',
+        ):
+            with self.subTest(table=table):
+                for _ in range(2):
+                    code, text = self.check(table, "--full")
+                    self.assertEqual(code, 1, text)
+                    self.assertNotIn("passed before", text)
+        passed = self.root / ".git/prime-agent-check-passed.json"
+        self.assertFalse(passed.exists())
+        self.assertEqual(self.check('"one", "good", FAST', "--full")[0], 0)
+        self.assertTrue(passed.exists())
 
 
 class SetupTest(PipelineTest):
@@ -1041,7 +1550,8 @@ class SetupTest(PipelineTest):
         self.assertEqual(
             self.commands(),
             ["ruff format --check .", "ruff check .", "mypy .", "pytest"]
-            + ["deptry . --ignore DEP002,DEP003", "uv lock --check"],
+            + ["deptry . --ignore DEP002,DEP003", "uv lock --check"]
+            + [command for command, _ in TEXT_ROWS.values()],
         )
         self.assertEqual(self.table()["packages"][1], "full")
         written = self.read("pyproject.toml")
@@ -1119,6 +1629,7 @@ class SetupTest(PipelineTest):
                 "poetry run python -m unittest discover -s tests",
                 "poetry run deptry . --ignore DEP002,DEP003",
                 "poetry check --lock",
+                *(command for command, _ in TEXT_ROWS.values()),
             ],
         )
         # Poetry keeps its environment in the project, where prove copies it.
@@ -1151,7 +1662,8 @@ class SetupTest(PipelineTest):
                     "fast",
                 ),
                 "tests (Rust)": ("cargo test --workspace --locked", "fast"),
-            },
+            }
+            | TEXT_ROWS,
         )
         self.assertIn("cargo generate-lockfile", text)
         self.assertNotIn("write a first test", text)
@@ -1219,7 +1731,9 @@ class SetupTest(PipelineTest):
         table = self.table()
         self.assertEqual(table["types (frontend)"][2], "frontend")
         self.assertEqual(table["types (backend)"], ("mypy .", "fast", "backend"))
-        self.assertEqual({row[2] for row in table.values()}, {"frontend", "backend"})
+        folders = {row[2] for name, row in table.items() if name not in TEXT_ROWS}
+        self.assertEqual(folders, {"frontend", "backend"})
+        self.assertEqual(table["links"], TEXT_ROWS["links"])  # once, for all parts
         self.assertIn("(cd frontend && npm install -D ", text)
         self.assertIn("(cd backend && uv add --dev ", text)
         # Biome looks for .gitignore only where it is told to.
@@ -1241,7 +1755,7 @@ class SetupTest(PipelineTest):
         self.write({"app.rb": "puts 1\n"})
         text = self.setup_text()
         self.assertIn("add the checks for Ruby to the table in scripts/check", text)
-        self.assertEqual(self.table(), {})
+        self.assertEqual(self.table(), TEXT_ROWS)
 
     def test_what_the_user_does_not_want_is_left_out(self) -> None:
         no = "Not wanted: types for Python, browser tests, tests for Python\n"
@@ -1808,7 +2322,7 @@ class SetupTest(PipelineTest):
         self.assertIn("- tests (server): `vitest run`", text)
         # prove names the missing rows, not a tsconfig.
         self.write({"scripts/check": sign_check(SIGNS[JS])}, self.root)
-        check = sign_check(SIGNS[JS]).replace("' .", "' client")
+        check = sign_check(SIGNS[JS], where="client")
         self.write({"scripts/check": check})
         self.write({"client/src/b.ts": "export const b = 1;\n"})
         code, text = self.call("prove")
@@ -2052,6 +2566,310 @@ class SetupTest(PipelineTest):
         (self.root / "scripts/supply_chain.py").unlink()
         (self.root / "scripts/supply_chain.py").mkdir()
         self.assertIn("1. correct what it says above, then python3 ", run())
+
+    def test_setup_new_languages_in_a_new_repository(self) -> None:
+        pssa = (
+            'pwsh -NoProfile -NonInteractive -Command "Invoke-ScriptAnalyzer -Path . '
+            '-Recurse -Settings ./PSScriptAnalyzerSettings.psd1 -EnableExit"'
+        )
+        docker = "hadolint {Dockerfile,*.Dockerfile,Dockerfile.*,Containerfile,"
+        docker += "*.Containerfile,Containerfile.*,!*.dockerignore}"
+        build = "dotnet build --no-incremental -warnaserror --artifacts-path .artifacts/build"
+        rows = {
+            "PowerShell": {
+                "linter": (pssa, "fast"),
+                "tests": (
+                    'pwsh -NoProfile -NonInteractive -Command "Invoke-Pester -CI"',
+                    "fast",
+                ),
+            },
+            "Bicep": {
+                "types and linter": ('bicep lint --pattern "**/*.bicep"', "fast")
+            },
+            "Dockerfile": {"linter": (docker, "fast")},
+            "Shell": {"linter": ("shellcheck {*.sh,*.bash}", "fast")},
+            ".NET": {
+                "format": (
+                    "dotnet format whitespace --folder --verify-no-changes",
+                    "fast",
+                ),
+                "types and linter": (build, "fast"),
+                "tests": ("dotnet test --artifacts-path .artifacts/test", "fast"),
+            },
+            "Blood": {
+                "types": ("blood --db .blood/check check", "fast"),
+                "linter": ("blood --db .blood/lint lint", "fast"),
+                "tests": ("blood --db .blood/test test", "fast"),
+            },
+        }
+        for language, files in OTHER_PROJECTS.items():
+            with self.subTest(language=language):
+                self.root = self.temp / language.strip(".")
+                self.write(files)
+                text = self.setup_text()
+                self.assertEqual(self.table(), rows[language] | TEXT_ROWS)
+                self.assertEqual(self.read("scripts/check_text.py"), pipeline.TEXT)
+                self.assertNotIn("This script knows none", text)
+                self.assertNotIn("write a first test", text)
+        self.assertIn(
+            "Severity = @('Error', 'Warning')",
+            self.read("../PowerShell/PSScriptAnalyzerSettings.psd1"),
+        )
+        self.assertIn("testResults.xml", self.read("../PowerShell/.gitignore"))
+        rules = json.loads(self.read("../Bicep/bicepconfig.json"))["analyzers"]["core"][
+            "rules"
+        ]
+        self.assertEqual(rules["no-unused-vars"], {"level": "error"})
+        self.assertEqual(self.read("../NET/.gitignore"), "bin/\nobj/\n.artifacts/\n")
+        self.assertIn('INSTALL = "dotnet restore"', self.read("../NET/scripts/check"))
+        self.assertEqual(self.read("../Blood/.gitignore"), ".blood/\n")
+        # The tools of the project leave the script of the text alone.
+        self.root = self.temp / "python"
+        self.write(PROJECTS[PYTHON])
+        self.setup_text()
+        tool = tomllib.loads(self.read("pyproject.toml"))["tool"]
+        self.assertIn("scripts/check_text.py", tool["ruff"]["extend-exclude"])
+        self.assertRegex("scripts/check_text.py", tool["mypy"]["exclude"][0])
+        # Without tests, the first one comes, where the runner finds it.
+        for language, name, first in (
+            (
+                "PowerShell",
+                "tests/Shop.Tests.ps1",
+                "tests/<Name>.Tests.ps1 with a Describe",
+            ),
+            (
+                ".NET",
+                "tests/Shop.Tests/UnitTest1.cs",
+                "a test project, such as `dotnet new xunit -o tests/<Name>.Tests`",
+            ),
+            ("Blood", "src/shop_tests.blood", "<name>_tests.blood beside the code"),
+        ):
+            with self.subTest(language=language):
+                self.root = self.temp / language.strip(".")
+                (self.root / name).unlink()
+                self.assertIn(
+                    f"write a first test that can fail: {first}", self.setup_text()
+                )
+
+    def test_setup_new_languages_in_an_existing_check(self) -> None:
+        files = OTHER_PROJECTS["PowerShell"] | OTHER_PROJECTS["Bicep"]
+        check = "# pwsh scripts/check.ps1 [-Full]\nInvoke-Pester -CI\nbicep build main.bicep\n"
+        self.write(files | {"scripts/check.ps1": check})
+        text = self.setup_text()
+        self.assertEqual(self.read("scripts/check.ps1"), check)
+        self.assertFalse((self.root / "scripts/check").exists())
+        self.assertEqual(self.read("scripts/check_text.py"), pipeline.TEXT)
+        missing = text.partition("add to scripts/check.ps1 what it does not run yet:")[
+            2
+        ]
+        for row in (
+            '- linter (PowerShell): `pwsh -NoProfile -NonInteractive -Command "Invoke-ScriptAnalyzer',
+            '- types and linter (Bicep): `bicep lint --pattern "**/*.bicep"`',
+            "- whitespace: `python3 scripts/check_text.py whitespace`",
+            "- links: `python3 scripts/check_text.py links`",
+        ):
+            self.assertIn(row, missing)
+        self.assertNotIn("- tests", missing)
+        # A check that runs them all lacks none, and an old script stays.
+        self.write({"scripts/check_text.py": "# the project's own\n"})
+        check += "Invoke-ScriptAnalyzer -EnableExit\nbicep lint --pattern x\n"
+        check += "python3 scripts/check_text.py whitespace\npython3 scripts/check_text.py links\n"
+        self.write({"scripts/check.ps1": check})
+        text = self.setup_text()
+        self.assertNotIn("what it does not run yet", text)
+        self.assertEqual(self.read("scripts/check_text.py"), "# the project's own\n")
+        # The checks of Blood by what they do, not by their store.
+        self.root = self.temp / "blood"
+        check = "#!/bin/sh\n# sh scripts/check.sh --full\nset -eu\nblood check\nblood test\n"
+        self.write(OTHER_PROJECTS["Blood"] | {"scripts/check.sh": check})
+        missing = self.setup_text().partition("what it does not run yet:")[2]
+        self.assertIn("- linter: `blood --db .blood/lint lint`", missing)
+        self.assertNotIn("- types", missing)
+        self.assertNotIn("- tests", missing)
+
+    def test_setup_new_languages_installs_nothing(self) -> None:
+        log = self.temp / "called"
+        tools = ("pwsh", "bicep", "hadolint", "shellcheck", "dotnet", "blood")
+        fake = f'#!/bin/sh\necho "$0 $*" >> {log}\n'
+        self.write({f"bin/{tool}": fake for tool in tools}, self.temp)
+        files = {}
+        for language in ("PowerShell", "Bicep", "Dockerfile", ".NET", "Blood"):
+            files |= OTHER_PROJECTS[language]
+        self.write(files | {"src/a.sh": "#!/bin/sh\n", "src/b.sh": "#!/bin/sh\n"})
+        path = f"{self.temp / 'bin'}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        # The modules of this computer, such as those of a CI image, are not looked at.
+        # SCAN is a copy of the scan's globals; the function reads its own.
+        found = pipeline.SCAN["_find_tool"].__globals__
+        no_modules = mock.patch.dict(found, {"_find_module": lambda _name: None})
+        with (
+            mock.patch.dict(os.environ, {"PATH": path, "PSModulePath": ""}),
+            no_modules,
+        ):
+            text = self.setup_text()
+        self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+        for language in ("PowerShell", "Bicep", "Dockerfile", "Shell", ".NET", "Blood"):
+            self.assertIn(f"({language})", " ".join(self.table()))
+        # Only what is missing, with the way to get it.
+        self.assertNotIn("install pwsh", text)
+        self.assertIn(
+            "install PSScriptAnalyzer, which the checks need: `pwsh -NoProfile -Command "
+            "'Install-Module PSScriptAnalyzer",
+            text,
+        )
+        self.assertIn("install Pester, which the checks need", text)
+        with mock.patch.dict(os.environ, {"PATH": f"/usr/bin{os.pathsep}/bin"}):
+            text = self.setup_text()
+        for tool in tools:
+            self.assertIn(f"install {tool}, which the checks need: ", text)
+        self.assertFalse(log.exists())
+
+    def test_setup_new_languages_text_checks(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT})
+
+        def check(job: str) -> tuple[int, str]:
+            done = subprocess.run(
+                [sys.executable, "-B", "scripts/check_text.py", job],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+            )
+            return done.returncode, done.stdout + done.stderr
+
+        for form in ("sha1", "sha256"):
+            with self.subTest(form=form):
+                shutil.rmtree(self.root / ".git", ignore_errors=True)
+                self.git("init", "-q", f"--object-format={form}")
+                self.write({"a.txt": "fine\n", "b.md": "a line  \nbreak\n"})
+                self.git("add", "a.txt")
+                self.assertEqual(check("whitespace"), (0, "no trailing whitespace\n"))
+                self.git("add", "b.md")  # two spaces are no line break here
+                code, text = check("whitespace")
+                self.assertEqual(code, 1, text)
+                self.assertIn("b.md:1: trailing whitespace.", text)
+                self.write({".gitattributes": "b.md -whitespace\n"})
+                self.assertEqual(check("whitespace")[0], 0)
+                (self.root / ".gitattributes").unlink()
+                self.write({"b.md": "fine\n\n"})
+                self.assertIn("new blank line at EOF", check("whitespace")[1])
+        here = {
+            "docs/a.md": "# A\n",
+            "docs/my page.md": "# Mine\n",
+            "img.png": "",
+            "node_modules/x/README.md": "[gone](gone.md)\n",
+            "out/c.md": "[gone](gone.md)\n",
+            ".gitignore": "out/\n",
+        }
+        self.write(here)
+        readme = (
+            "[a](docs/a.md) [top](/docs/a.md#part) ![i](img.png) [web](https://x.invalid)\n"
+            "[mail](mailto:a@b.invalid) [here](#a) [space](docs/my%20page.md 'title')\n"
+            "[angle](<docs/my page.md>) `[code](no.md)`\n"
+            "```\n[fenced](no.md)\n```\n"
+            "[gone](docs/b.md) <!-- link-check: ignore -->\n"
+            "[ref]: docs/a.md\n"
+        )
+        self.write({"README.md": readme})
+        self.assertEqual(check("links"), (0, "no broken links\n"))
+        self.write({"docs/a.md": "[back](../README.md) [no](none.md)\n[r]: ../no.md\n"})
+        code, text = check("links")
+        self.assertEqual(code, 1, text)
+        self.assertEqual(
+            text,
+            "docs/a.md:1: none.md is not there\ndocs/a.md:2: ../no.md is not there\n"
+            "2 broken links\n",
+        )
+        self.assertEqual(check("other")[0], 2)
+
+    def test_declined_text_checks(self) -> None:
+        check = sign_check(OTHER_SIGNS["Shell"]).replace(
+            TEXT_SIGNS["whitespace check"], "in no file"
+        )
+        check = check.replace(
+            "#!/bin/sh\n", "#!/bin/sh\n# sh scripts/check.sh --full\n"
+        )
+        self.write(OTHER_PROJECTS["Shell"] | {"scripts/check.sh": check})
+        self.write({"ENVIRONMENT.md": "Not wanted: whitespace check, link check\n"})
+        text = self.setup_text()
+        self.assertFalse((self.root / "scripts/check_text.py").exists())
+        self.assertNotIn("check_text.py", text)
+        code, text = self.call("prove")
+        self.assertEqual(code, 0, text)
+        self.assertIn("not wanted   whitespace check\n", text)
+        self.assertIn("not wanted   link check\n", text)
+        # One of them, and a secret scan that the user does not want either.
+        self.write({"scripts/check.sh": check.replace("cd ", ": gitleaks\ncd ", 1)})
+        self.write({"ENVIRONMENT.md": "Not wanted: link check, secret scan\n"})
+        text = self.setup_text()
+        self.assertIn("- whitespace: `python3 scripts/check_text.py whitespace`", text)
+        self.assertNotIn("check_text.py links", text)
+        code, text = self.call("prove")
+        self.assertEqual(code, 1, text)
+        self.assertIn("NOT STOPPED  whitespace check\n", text)
+        self.assertIn("Not wanted: whitespace check\n", text)
+        self.assertIn("not wanted   secret scan\n", text)
+
+    def test_markdown_only(self) -> None:
+        docs = {"README.md": "# Shop\n\nSee [the guide](docs/guide.md).\n"}
+        docs["docs/guide.md"] = "# Guide\n\nBack to [the start](../README.md).\n"
+        self.write(docs)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs")
+        text = self.setup_text()
+        self.assertEqual(self.table(), TEXT_ROWS)
+        self.assertEqual(self.read("scripts/check_text.py"), pipeline.TEXT)
+        self.assertTrue((self.root / ".githooks/pre-push").is_file())
+        self.assertNotIn("Name the language", text)
+        # The real check of the text stops both mistakes.
+        code, text = self.call("prove")
+        self.assertEqual(code, 0, text)
+        self.assertIn("stopped      whitespace check\n", text)
+        self.assertIn("stopped      link check\n", text)
+        self.assertIn("stops 2 of 2 mistakes", text)
+        # Also before the first document.
+        self.root = self.temp / "new"
+        self.root.mkdir()
+        self.assertEqual(self.call("setup")[0], 2)
+        self.setup_text("--language", "Markdown")
+        self.assertEqual(self.table(), TEXT_ROWS)
+
+    def test_setup_documents_are_no_markdown(self) -> None:
+        # What this setup asks a new repository for is no project of documents yet.
+        rules = {"AGENTS.md": "# Rules\n", "ENVIRONMENT.md": "# Environment\n"}
+        self.write(rules | {"TASKS.md": "# Tasks\n", ".prime/agent/a.md": "# A\n"})
+        code, text = self.call("setup")
+        self.assertEqual(code, 2, text)
+        self.assertIn("Name the language that comes", text)
+        self.assertFalse((self.root / "scripts").exists())
+
+    def test_text_check_whitespace_crlf(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT})
+        self.git("init", "-q")
+        (self.root / "windows.txt").write_bytes(b"one\r\ntwo\r\n")
+        self.git("add", "windows.txt")
+        command = [sys.executable, "-B", "scripts/check_text.py", "whitespace"]
+        done = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        (self.root / "windows.txt").write_bytes(b"one \r\ntwo\r\n")
+        done = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("windows.txt:1: trailing whitespace.", done.stdout)
+
+    def test_text_check_links_not_in_footnotes_and_code(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT})
+        self.git("init", "-q")
+        readme = (
+            "# Shop\n\nA note.[^1]\n\n[^1]: Not a file, just words.\n\n"
+            "    [indented](missing.md)\n\n~~~\n[fenced](missing.md)\n~~~\n\n"
+            "- an item\n  [in a list](gone.md)\n"
+        )
+        self.write({"README.md": readme})
+        command = [sys.executable, "-B", "scripts/check_text.py", "links"]
+        done = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertEqual(
+            done.stdout, "README.md:14: gone.md is not there\n1 broken links\n"
+        )
 
 
 if __name__ == "__main__":

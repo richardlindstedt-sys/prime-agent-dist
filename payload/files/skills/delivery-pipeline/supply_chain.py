@@ -38,7 +38,8 @@ also the commit messages and binary files, and its lock files for packages. With
 repository without a commit is checked like that by itself. The list of vulnerabilities
 is downloaded and compared here, so nothing about the project leaves the computer;
 `--online` asks osv.dev instead, which is faster and sends the names and versions of
-all packages.
+all packages. When the download fails, the list of the last download that worked is
+used for up to 7 days, and the output says from when it is.
 
 Every package that a project file asks for must have been found in a lock file, so
 that an unreadable or missing one is not taken for a clean result. Maven and many
@@ -49,11 +50,14 @@ where it would run them: that is how malicious packages arrive before they are k
 
 A file or folder that is given with `--artifact` is also searched for secrets. A built
 web page contains the values that the build got, and Git never saw those: also the
-values of the .env files here that look like secrets.
+values of the .env files here that look like secrets. An image is searched layer by
+layer when it is given as a file, docker-archive:FILE from `docker save -o FILE NAME`
+or oci-archive:FILE; an image by name, docker:NAME, is not.
 
 Each run also plants a random token and packages that are known to be vulnerable or
 malicious, and fails when a scanner misses them: a scanner that finds nothing may be
-broken.
+broken. The planted package of a Linux distribution has to show the fixes that its
+release has, and with an image in a file, a token in a layer has to be found.
 
 `look npm:NAME` asks the registry about a package before its first install: is there one
 of this name, how old is it and how much is it used. A name can be invented.
@@ -70,8 +74,8 @@ remote does not have yet, and malware in any. `--worktree` compares the same way
 the last commit. So a new vulnerability in an old package does not stop other work, and
 the command that releases or deploys runs the full check first and stops when it fails.
 A "Not wanted:" line of ENVIRONMENT.md that names the vulnerability scan leaves the
-packages out at a push. What a Linux distribution has not fixed yet does not stop a
-check: no image can avoid it.
+packages out at a push. A vulnerability in a package of a Linux distribution that has
+no fix for it yet is listed but does not stop a check: no image can avoid it.
 
 `setup --github` also writes a workflow for GitHub, for a user who wants it. `setup
 --hook` writes a hook that does this check, then runs all checks of the project,
@@ -109,10 +113,11 @@ import urllib.request
 from collections import Counter, deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import quote, unquote
 
 GITHUB = "https://github.com"
@@ -124,6 +129,17 @@ BINARY_PORTION = 200_000_000  # bytes of such files that are on the disk at one 
 # Betterleaks leaves these out of every scan.
 PICTURES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
 PICTURES |= {".eot", ".otf", ".ttf", ".woff", ".woff2"}
+# The first bytes of a program: ELF, and Mach-O of 32 and 64 bits in both byte orders.
+PROGRAMS = {b"\x7fELF": "ELF"}
+PROGRAMS |= dict.fromkeys(
+    (
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+    ),
+    "Mach-O",
+)
 ASK_SECONDS = 60
 FETCH_SECONDS = 600
 PUSH_SECONDS = 300  # for the packages of a push, with the download of the list
@@ -429,8 +445,11 @@ SHARED_LOCK = ("pubspec.yaml", "mix.exs")
 LOCAL = ("file:", "link:", "portal:", "workspace:", "npm:", ".", "/", "~")
 # Syft reads requirements/base.txt only under a name with "requirements" in it.
 RENAMED = ".as-requirements.txt"
+# The other images that Syft reads: by name, and a file of Singularity.
 IMAGES = ("docker", "podman", "containerd", "registry", "singularity")
-IMAGES += ("docker-archive", "oci-archive", "oci-dir")
+# An image in a file or folder, such as the file of `docker save`. Its layers are tar
+# files, which the secret scan opens.
+SAVED_IMAGES = ("docker-archive", "oci-archive", "oci-dir")
 WORKFLOW = """\
 name: Supply chain
 
@@ -571,6 +590,8 @@ RUNS_CHECKS = re.compile(
     r"|pylint|flake8|black|pytest|unittest|tox|nox|vitest|jest|mocha|playwright|cypress"
     r"|gofmt|golangci-lint|go\s+(?:test|vet)|cargo|clippy|make|just|gradlew?|mvnw?"
     r"|dotnet\s+test|phpunit|phpstan|rspec|rubocop|shellcheck|lint\w*|tests"
+    r"|Invoke-Pester|Invoke-ScriptAnalyzer|hadolint|bicep\s+(?:lint|build)"
+    r"|blood\s+(?:check|lint|test)"
     r"|(?:npm|pnpm|yarn|bun|composer)\s+(?:run\s+)?(?:test|check|typecheck)\w*"
     r"|scripts/[\w.-]+|--full|-Full)(?![\w-])"
 )
@@ -1156,26 +1177,85 @@ def _env_leaks(root: Path, folder: Path, only: str) -> list[dict[str, Any]]:
     return findings
 
 
+def _artifact_path(artifact: str) -> Path:
+    """The file or folder of an artifact. One with an image is named with its kind, such
+    as docker-archive:FILE."""
+    kind, _, path = artifact.partition(":")
+    return Path(path if kind in SAVED_IMAGES else artifact)
+
+
+def _layers_searched(
+    tool: str, options: list[str], token: str, env: dict[str, str]
+) -> None:
+    """Fail unless the scan finds a token in a layer of an image: a compressed tar in a
+    tar, as `docker save` writes it."""
+    layer = io.BytesIO()
+    with tarfile.open(fileobj=layer, mode="w:gz") as tar:
+        _add(tar, "app/settings.py", f'TOKEN = "{token}"\n'.encode())
+    with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as name:
+        with tarfile.open(Path(name) / "image.tar", "w") as tar:
+            _add(tar, f"blobs/sha256/{'0' * 64}", layer.getvalue())
+        if not _leaks(tool, Path(name), None, options, env, "./image.tar"):
+            raise CheckError(
+                "the secret scan did not find a token in a layer of an image"
+            )
+
+
+def _program(folder: Path, file: str) -> str:
+    """The kind of program that a file is by its first bytes: ELF, Mach-O, PE or none.
+    Also of a file in a tar such as an image: image.tar!blobs/sha256/ID!usr/lib/libx.so
+    is a file in a layer of image.tar."""
+    outer, *inner = file.split("!")
+    try:
+        with ExitStack() as files:
+            data: IO[bytes] | None = files.enter_context((folder / outer).open("rb"))
+            for name in inner:
+                if data is None:
+                    break
+                data = files.enter_context(tarfile.open(fileobj=data)).extractfile(name)
+            head = data.read(8000) if data else b""
+    except (OSError, EOFError, KeyError, tarfile.TarError):
+        return ""  # The finding counts then.
+    if head[:4] in PROGRAMS:
+        return PROGRAMS[head[:4]]
+    start = int.from_bytes(head[60:64], "little")  # of the header of a PE file
+    return "PE" if head[:2] == b"MZ" and head[start : start + 4] == b"PE\0\0" else ""
+
+
+def _add(tar: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    tar.addfile(info, io.BytesIO(data))
+
+
 def _artifact_leaks(
     tool: str,
     root: Path,
     artifact: str,
     options: list[str],
     accepted: set[str],
+    token: str,
     env: dict[str, str],
 ) -> Report:
     """Secrets in what is delivered, such as a value that the build put into a page."""
-    if not Path(artifact).exists():
-        return Report(
-            [f"  {artifact} is no file or folder, so not searched for secrets"]
-        )
-    place = Path(artifact).resolve()
+    kind, path = artifact.partition(":")[0], _artifact_path(artifact)
+    if not path.exists():
+        said = "is no file or folder, so not searched for secrets"
+        if kind in IMAGES:
+            said = (
+                "is not searched for secrets. Only an image in a file is: `docker save "
+                "-o FILE NAME`, then --artifact docker-archive:FILE"
+            )
+        return Report([f"  {artifact} {said}"])
+    place = path.resolve()
     # From inside a folder, as above. A build can repeat one secret in many files.
     folder, only = (place, ".") if place.is_dir() else (place.parent, f"./{place.name}")
     places: dict[str, list[str]] = {}
     # A build makes new keys for its own use, and a program contains text that looks like
     # one, so only what is surely a secret counts here, and the values of the .env files.
     options = [*options, "--confidence=high"]
+    if kind in SAVED_IMAGES:
+        _layers_searched(tool, options, token, env)
     scanned = _leaks(tool, folder, None, options, env, only)
     values = _env_leaks(root, folder, only)
     # A value of an .env file is named by its variable. A public key by its form is no
@@ -1205,6 +1285,7 @@ def _artifact_leaks(
     ]
     left: dict[tuple[str, str], str] = {}
     google = False
+    programs: dict[str, str] = {}
     for item in found:
         where = item.get("location", {})
         file = str(where.get("path", "?")).removeprefix("./")
@@ -1220,13 +1301,16 @@ def _artifact_leaks(
             continue  # Supabase gives this key to every browser.
         if rule == "jwt" and item.get("role") == "service_role":
             rule = "jwt (a Supabase service_role key: it must never reach the browser)"
+        # A program that can read keys contains the lines around a key.
+        if rule == "private-key":
+            if file not in programs:
+                programs[file] = _program(folder, file)
+            if programs[file]:
+                why = f"a program ({programs[file]}), which has the lines around a key"
+                left.setdefault((f"{rule} in {file}", ""), why)
+                continue
         if not on_disk.is_file():
             on_disk = folder / file.partition("!")[0]  # an archive
-        elif rule == "private-key":
-            with on_disk.open("rb") as data:
-                # A program that can read keys contains the lines around a key.
-                if b"\0" in data.read(8000):
-                    continue
         known = _fingerprint(item)
         if not known:
             known = _git(root, env, "hash-object", "--no-filters", str(on_disk)).strip()
@@ -1427,7 +1511,9 @@ def check_secrets(
             f".betterleaksignore. {IF_NONE}"
         )
     if options.artifact:
-        built = _artifact_leaks(tool, root, options.artifact, exceptions, accepted, env)
+        built = _artifact_leaks(
+            tool, root, options.artifact, exceptions, accepted, token, env
+        )
         report.lines += built.lines
         report.failures += built.failures
     return report
@@ -1926,6 +2012,57 @@ def _control_name(purl: str) -> str:
     return name.rsplit("/", 1)[-1] if kind in DISTRIBUTIONS else name
 
 
+def _vulnerability(package: dict[str, Any], group: dict[str, Any]) -> Vulnerability:
+    """A vulnerability that the scanner found in a package, with its IDs in `group`."""
+    info, ids = package["package"], group["ids"]
+    score = group.get("max_severity") or ""
+    severity = float(score) if re.fullmatch(r"[\d.]+", score) else None
+    shown = "unknown severity" if severity is None else f"{severity}"
+    fixes = _fixed_in(package, ids)
+    fixed = f"fixed in {' / '.join(fixes[:4])}" if fixes else NO_FIX
+    text = f"{info['name']} {info['version']} ({info['ecosystem']}): "
+    if any(name.startswith("MAL-") for name in ids):
+        severity = 10.0
+        known = [*ids, *([fixed] if fixed != NO_FIX else [])]
+        text = (
+            f"{MALWARE}{text}{', '.join(known)}. Remove it. Was it installed on a "
+            "computer? Then replace every secret that this computer could read"
+        )
+    else:
+        text += f"{shown}, {', '.join(ids)}, {fixed}"
+    system = info["ecosystem"].split(":")[0] in DISTRIBUTION_LISTS
+    return Vulnerability(
+        severity,
+        frozenset({*ids, *(group.get("aliases") or [])}),
+        text,
+        False,
+        system,
+        system and fixed == NO_FIX,
+        package=(info["ecosystem"], info["name"], info["version"]),
+        fixes=tuple(fixes),
+    )
+
+
+def _lists(log: str) -> list[str]:
+    """The files with the lists of vulnerabilities that a run of the scanner used."""
+    return re.findall(r"Loaded .+? local db from (.+?all\.zip)", log)
+
+
+def _stamp(path: str) -> Path:
+    """The file with the time of the last download of this list that worked."""
+    return Path(f"{path}.downloaded")
+
+
+def _downloaded(path: str) -> float:
+    """When this list was downloaded last. Without a stamp, the time of the file:
+    osv-scanner does not write it again when the list did not change."""
+    try:
+        text = _stamp(path).read_text(encoding="utf-8")
+        return datetime.fromisoformat(text).timestamp()
+    except (OSError, ValueError):
+        return Path(path).stat().st_mtime
+
+
 def _osv(
     command: list[str], scratch: Path, env: dict[str, str], limit: int
 ) -> subprocess.CompletedProcess[str] | None:
@@ -1973,17 +2110,14 @@ def _vulnerabilities(
     else:
         (_cache() / "osv").mkdir(parents=True, exist_ok=True)
         command += ["--offline-vulnerabilities"]
+        started = datetime.now(timezone.utc).isoformat()
         result = _osv([*command, "--download-offline-databases"], scratch, env, limit)
         if result is None or "unable to fetch OSV database" in result.stderr:
             # The network can reach the remote but not the list: the last one can do.
             kept = _osv(command, scratch, env, limit)
-            used = (
-                re.findall(r"Loaded .+? local db from (.+?all\.zip)", kept.stderr)
-                if kept
-                else []
-            )
+            used = _lists(kept.stderr) if kept else []
             if kept and kept.returncode in (0, 1) and used:
-                saved = min(Path(path).stat().st_mtime for path in used)
+                saved = min(_downloaded(path) for path in used)
                 if time.time() - saved < LIST_SECONDS:
                     result = kept
                     day = time.strftime("%Y-%m-%d %H:%M", time.localtime(saved))
@@ -1991,6 +2125,9 @@ def _vulnerabilities(
                         f"  the list of vulnerabilities is from {day}; it could not be "
                         "updated"
                     )
+        elif result.returncode in (0, 1):
+            for path in _lists(result.stderr):
+                _stamp(path).write_text(started, encoding="utf-8")
     if result is None:
         hint = "Repeat this with a better connection to the network"
         if push:
@@ -2024,57 +2161,35 @@ def _vulnerabilities(
         control = file == planted.name
         for package in source["packages"]:
             info = package["package"]
+            where = (info["ecosystem"], info["name"].lower())
+            items = [_vulnerability(package, x) for x in package.get("groups", [])]
             if control:
                 name = info["name"].lower().replace(":", "/")
                 proven.add(name)
-                ids = [i for group in package.get("groups", []) for i in group["ids"]]
-                if any(i.startswith("MAL-") for i in ids):
+                if any(item.text.startswith(MALWARE) for item in items):
                     proven.add(f"malware {name}")
+                # Its release fixed some of them. Do all look unfixed? So would others.
+                if any(not item.waits for item in items):
+                    proven.add(f"fixed {name}")
                 continue
-            for group in package.get("groups", []):
-                ids = group["ids"]
-                aliases = frozenset({*ids, *(group.get("aliases") or [])})
-                where = (info["ecosystem"], info["name"].lower())
-                if file != "packages.cdx.json":
-                    had |= {(*where, name) for name in aliases}
-                if file == "gone.cdx.json":
-                    continue
-                score = group.get("max_severity") or ""
-                severity = float(score) if re.fullmatch(r"[\d.]+", score) else None
-                shown = "unknown severity" if severity is None else f"{severity}"
-                fixes = _fixed_in(package, ids)
-                fixed = f"fixed in {' / '.join(fixes[:4])}" if fixes else NO_FIX
-                text = f"{info['name']} {info['version']} ({info['ecosystem']}): "
-                if any(name.startswith("MAL-") for name in ids):
-                    severity = 10.0
-                    known = [*ids, *([fixed] if fixed != NO_FIX else [])]
-                    text = (
-                        f"{MALWARE}{text}{', '.join(known)}. Remove it. Was it installed "
-                        "on a computer? Then replace every secret that this computer "
-                        "could read"
-                    )
-                else:
-                    text += f"{shown}, {', '.join(ids)}, {fixed}"
-                system = info["ecosystem"].split(":")[0] in DISTRIBUTION_LISTS
-                waits = system and fixed == NO_FIX
-                item = Vulnerability(
-                    severity,
-                    aliases,
-                    text,
-                    False,
-                    system,
-                    waits,
-                    package=(info["ecosystem"], info["name"], info["version"]),
-                    fixes=tuple(fixes),
-                )
-                pending.append((where, item))
+            if file != "packages.cdx.json":
+                had |= {(*where, name) for item in items for name in item.ids}
+            if file != "gone.cdx.json":
+                pending += [(where, item) for item in items]
     found = [
         replace(item, old=any((*where, name) in had for name in item.ids))
         for where, item in pending
     ]
     for kind in sorted(kinds & set(KNOWN_BAD)):
-        if _control_name(KNOWN_BAD[kind]) not in proven:
+        name = _control_name(KNOWN_BAD[kind])
+        if name not in proven:
             raise CheckError(f"the vulnerability check missed {KNOWN_BAD[kind]}")
+        if kind in DISTRIBUTIONS and f"fixed {name}" not in proven:
+            raise CheckError(
+                f"the vulnerability check found no fix for {KNOWN_BAD[kind]}, although "
+                "its distribution has fixes: then each vulnerability of a Linux "
+                "distribution would look unfixed and stop nothing"
+            )
     for kind in sorted(kinds & set(KNOWN_MALWARE)):
         names = {f"malware {_kind_and_name(p)[1]}" for p in KNOWN_MALWARE[kind]}
         if not names & proven:
@@ -2296,17 +2411,19 @@ def check_packages(
     make_readable(tree)
     sources = [f"dir:{tree}"]
     if options.artifact:
-        path = Path(options.artifact)
+        kind = options.artifact.partition(":")[0]
+        path = _artifact_path(options.artifact)
         if path.exists():
-            kind = "dir" if path.is_dir() else "file"
+            # With the whole path: Syft runs in another folder.
+            if kind not in SAVED_IMAGES:
+                kind = "dir" if path.is_dir() else "file"
             sources.append(f"{kind}:{path.resolve()}")
-        elif options.artifact.partition(":")[0] in IMAGES:
+        elif kind in IMAGES:
             sources.append(options.artifact)
         else:
             # Syft would look for an image of this name in public registries.
-            raise CheckError(
-                f"there is no {options.artifact}; write an image as docker:NAME"
-            )
+            hint = "" if kind in SAVED_IMAGES else "; write an image as docker:NAME"
+            raise CheckError(f"there is no {path}{hint}")
     accepted, notes = _exceptions(tree)
     own = _own_packages(tree)
     purls: set[str] = set()
@@ -3117,7 +3234,13 @@ def setup(options: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").split("\n")[0],
-        epilog="Exit code: 0 nothing found, 1 something to fix, 2 could not run.",
+        epilog=(
+            "A vulnerability in a package of a Linux distribution that has no fix for "
+            "it yet is listed but does not stop. When the list of vulnerabilities "
+            "cannot be downloaded, the list of the last download that worked is used "
+            f"if it is up to {LIST_SECONDS // 86400} days old. Exit code: 0 nothing "
+            "found, 1 something to fix, 2 could not run."
+        ),
     )
     sub = parser.add_subparsers(dest="command")
     into = sub.add_parser("setup", help="Copy this check into the current repository")
@@ -3162,8 +3285,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sbom", type=Path, help="Write the CycloneDX SBOM here")
     parser.add_argument(
         "--artifact",
-        help="Also check this file, folder or image (docker:NAME); a file or folder, such "
-        "as a built web page, also for secrets",
+        help="Also check this file, folder or image: docker:NAME, or docker-archive:FILE "
+        "that `docker save -o FILE NAME` wrote. A file or folder, such as a built web "
+        "page, is also searched for secrets, and so are the layers of an image in a file",
     )
     parser.add_argument(
         "--fail-on", type=float, default=7.0, help="Lowest severity that fails (7.0)"

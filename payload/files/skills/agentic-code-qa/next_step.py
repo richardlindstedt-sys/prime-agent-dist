@@ -4,16 +4,17 @@
 Stdlib only. The state is what contract.py and commit_guard.py keep: the criteria
 and their results, the recorded files, the verdicts and the commit. This script
 reads it and names one step; it never edits, stages, commits or pushes anything.
-It only remembers, in the Git directory, how each task ends (`--until`), how often it
-gave the same step and which task it led last. contract.py and commit_guard.py run it
-after their own work, so that their output ends with the next step. `--arrive`
-compares what the project needs with this computer and remembers there what the user
-was asked.
+It only remembers, in the Git directory, how each task ends (`--until`), whether its
+push may start hosted CI (`--hosted-ci`), how often it gave the same step and which
+task it led last. contract.py and commit_guard.py run it after their own work, so
+that their output ends with the next step. `--arrive` compares what the project needs
+with this computer and remembers there what the user was asked.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,7 @@ GUARD = runpy.run_path(
 LIBRARY = runpy.run_path(str(HERE.parent / "script-library" / "library.py"))
 SCAN = runpy.run_path(str(HERE / "repo_scan.py"))
 DRIFT_SCRIPT = HERE / "project_drift.py"
+HOSTED_SCRIPT = HERE.parent / "version-control-workflows" / "hosted_ci.py"
 Problem = (CONTRACT["ContractError"], GUARD["GuardError"], OSError)
 
 SKILLS = "python3 ~/.prime/agent/skills"
@@ -45,6 +47,7 @@ CONTRACT_CMD = f"{SKILLS}/agentic-code-qa/contract.py"
 SCAN_CMD = f"{SKILLS}/agentic-code-qa/repo_scan.py"
 DOCS_CMD = f"{SKILLS}/project-docs/docs_search.py"
 GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
+HOSTED_CMD = f"{SKILLS}/version-control-workflows/hosted_ci.py"
 LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
 TAKEOVER_FILE = "~/.prime/agent/prompts/takeover.md"
 T = TypeVar("T")
@@ -67,7 +70,19 @@ REPEATED = 3
 AT_MOST = f"at most {CONTRACT['TEXT_MAX']} characters"  # what contract.py stores
 ONE_LINE = f"one line, at most {GUARD['TEXT_MAX']} characters"  # and commit_guard.py
 # The commands of these steps end with one that prints the next step itself.
-LEADS_ON = {"start", "cover", "prove", "repeat", "record", "stage", "review", "commit"}
+LEADS_ON = {
+    "start",
+    "cover",
+    "prove",
+    "repeat",
+    "rewrites",
+    "record",
+    "stage",
+    "review",
+    "commit",
+}
+# The steps that lead to a review of the files as they are: slow checks wait for them.
+TO_REVIEW = ("record", "stage", "review", "fix")
 NO_CONTRACT = "documentation only"
 NOTHING = "Nothing is changed yet. Make the change first."
 COMMITTED = (
@@ -96,6 +111,8 @@ class Task:
     merge_slug: str | None = None  # contract for a merge of a task without one
     after: bool = False  # asked by a command that did something, not by the agent
     broken: list[str] = field(default_factory=list)  # what `attempt` could not find
+    waiting: list[str] = field(default_factory=list)  # slow checks, until the review
+    hosted_ci: list[str] = field(default_factory=list)  # workflows the push lets run
 
     def attempt(self, instead: T, find: Callable[..., T], *args: Any) -> T:
         """What a hint needs, or `instead`: a broken helper must not stop the task."""
@@ -621,19 +638,25 @@ def _reopen(task: Task) -> str:
     stored = CONTRACT["load_runs"](task.repo, task.name)
     for criterion in task.report["criteria"]:
         if run := stored.get(criterion["id"]):
-            store = f"{CONTRACT_CMD} run {task.slug} {criterion['id']} --"
-            place = f" in the folder {run['folder']}" if run["folder"] != "." else ""
-            return f"`{store} {shlex.join(run['argv'])}`{place}"
+            return _rerun(task, [criterion["id"]], run)
     first = task.report["criteria"][0]["id"]
     store = f"{CONTRACT_CMD} set {task.slug} {first} passed"
     return f'`{store} --evidence "<check with these files: result>"`'
 
 
-def _outdated(task: Task) -> list[str]:
-    """The criteria that were proven before files changed."""
-    said = re.compile(r"warning: (.+?) (?:was|were) proven before .* --again`", re.S)
-    found = map(said.match, task.report.get("warnings", []))
-    return [i for match in found if match for i in match[1].split(", ")]
+def _outdated(task: Task, slow: bool | None = None) -> list[str]:
+    """The criteria that were proven before files changed; with `slow`, only those
+    whose check took long, or only the others."""
+    found = [i for group in task.report.get("outdated", []) for i in group["criteria"]]
+    if slow is None or not found:
+        return found
+    stored = CONTRACT["load_runs"](task.repo, task.name)
+    limit = CONTRACT["SLOW_SECONDS"]
+    return [i for i in found if (_took(stored.get(i)) >= limit) == slow]
+
+
+def _took(run: dict[str, Any] | None) -> float:
+    return float((run or {}).get("seconds") or 0)
 
 
 def _repeats(task: Task) -> int:
@@ -652,7 +675,7 @@ def _repeats(task: Task) -> int:
 
 
 def _count_anew(task: Task) -> None:
-    for key in ("fewest", "repeated"):
+    for key in ("fewest", "repeated", "ran", "to_repeat"):
         task.state.pop(key, None)
 
 
@@ -686,18 +709,175 @@ def contract_step(task: Task) -> Step | None:
     first = [gap for gap in gaps if not gap.endswith("--again`")]
     if first:
         return _cover(task, first)
-    # Checks that change files outdate each other forever, so go on after some time.
-    if 0 < _repeats(task) <= REPEATED:
-        again = f"`{CONTRACT_CMD} run {task.slug} --again`"
-        outdated = _outdated(task)
-        do = [f"All of them with one command: {again} ({', '.join(outdated)})."]
-        if len(outdated) > 1:
-            do.append(
-                "Or does one of their checks contain the others, as a full check does? "
-                "Then `run` only that one and name all these criteria."
-            )
-        return Step("repeat", "repeat the checks whose files changed", do)
-    return _cover(task, gaps) if gaps else None
+    times = _repeats(task)
+    if not times:
+        return _cover(task, gaps) if gaps else None
+    # Checks that change files outdate each other: one more repeat would not help.
+    if times > 1 and (written := task.attempt({}, _written, task)):
+        return _rewrites(task, written)
+    if not task.shown("repeat"):
+        _ask_to_repeat(task, _outdated(task))
+    return _repeat(task, _outdated(task))
+
+
+def _repeat(task: Task, outdated: list[str]) -> Step:
+    again = f"`{CONTRACT_CMD} run {task.slug} --again`"
+    do = [f"All of them with one command: {again} ({', '.join(outdated)})."]
+    if len(outdated) > 1:
+        do.append(
+            "Or does one of their checks contain the others, as a full check does? "
+            "Then `run` only that one and name all these criteria."
+        )
+    return Step("repeat", "repeat the checks whose files changed", do)
+
+
+def _ask_to_repeat(task: Task, criteria: list[str]) -> None:
+    """Remember which checks a step asks to repeat, and how they ran so far."""
+    task.state |= {"ran": task.attempt({}, _runs_now, task), "to_repeat": criteria}
+
+
+def _runs_now(task: Task) -> dict[str, str]:
+    """Each recorded run as a short hash: a run that came since then has another."""
+    stored = CONTRACT["load_runs"](task.repo, task.name)
+    return {criterion: _hash(run) for criterion, run in stored.items()}
+
+
+def _hash(run: dict[str, Any]) -> str:
+    text = json.dumps(run, sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _written(task: Task) -> dict[str, list[str]]:
+    """The outdated files that changed while checks ran again after the last step that
+    asked for that, by the criteria of the checks that saw them as they are now.
+
+    When all checks that the step named ran again, as `--again` does, a file that is
+    outdated after them, and as one of them left it, was changed by such a check."""
+    before, asked = task.state.get("ran"), task.state.get("to_repeat")
+    if not isinstance(before, dict) or not isinstance(asked, list):
+        return {}
+    repo, name = task.repo, task.name
+    stored = CONTRACT["load_runs"](repo, name)
+    again = {i: run for i, run in stored.items() if _hash(run) != before.get(i)}
+    if not set(asked) <= set(again):
+        return {}
+    now = CONTRACT["tested_state"](repo, CONTRACT["read_changes"](repo))
+    trees = CONTRACT["Trees"](repo, CONTRACT["_plan_file"](repo, name))
+    found: dict[str, set[str]] = {}
+    for group in task.report["outdated"]:
+        for path in group["files"]:
+            seen = trees.blob(now, path)
+            ids = [i for i, run in again.items() if trees.blob(run, path) == seen]
+            if ids:
+                found.setdefault(", ".join(ids), set()).add(path)
+    return {ids: sorted(paths) for ids, paths in found.items()}
+
+
+def _rewrites(task: Task, written: dict[str, list[str]]) -> Step:
+    """Checks that change files which other checks read."""
+    slug, outdated = task.slug, _outdated(task)
+    found = "; ".join(
+        f"{'one of the checks of' if ',' in ids else 'the check of'} {ids} changed "
+        f"{_files(paths)} while it ran"
+        for ids, paths in written.items()
+    )
+    do = [
+        f"Repeating them again does not help: {found}, and that outdates "
+        f"{', '.join(outdated)} each time. Let such a check leave the files of the "
+        "project alone: let it only report what it would change, as the check option "
+        "of a formatter does, or write what it makes into a file that Git ignores. "
+        f"Then `{CONTRACT_CMD} run {slug} --again`."
+    ]
+    # The project's checks and their proofs depend on all files.
+    if readers := [i for i in outdated if task.attempt(False, _may_read, task, i)]:
+        do.append(
+            f"Does the check of {', '.join(readers)} not read these files? Then say "
+            f"which ones it reads: `{CONTRACT_CMD} run {slug} <id> --reads '<glob>' -- "
+            "<command>` (--reads again for more); changes of other files then do not "
+            "outdate it."
+        )
+    do.append(
+        "Only when that cannot be done and the user alone can decide: "
+        f'`{CONTRACT_CMD} set {slug} <id> blocked --evidence "<which check changes '
+        'which file>"`, and name it in the final answer.'
+    )
+    return Step("rewrites", "stop the checks from changing what the others read", do)
+
+
+def _may_read(task: Task, criterion_id: str) -> bool:
+    """Whether `contract.py run --reads` takes this criterion with its command."""
+    run = CONTRACT["load_runs"](task.repo, task.name)[criterion_id]
+    criteria = [c for c in task.report["criteria"] if c["id"] == criterion_id]
+    try:
+        CONTRACT["_reads"](task.repo, criteria, run["argv"], run["folder"], ["*"])
+    except CONTRACT["ContractError"]:
+        return False
+    return True
+
+
+def _repeat_fast(task: Task, fast: list[str], slow: list[str]) -> Step:
+    """The fast checks now, one command each; the slow ones wait for the review."""
+    stored = CONTRACT["load_runs"](task.repo, task.name)
+    same: dict[str, list[str]] = {}
+    for criterion in fast:
+        run = stored[criterion]
+        key = json.dumps([run["folder"], run["argv"], run.get("reads", [])])
+        same.setdefault(key, []).append(criterion)
+    commands = [_rerun(task, ids, stored[ids[0]]) for ids in same.values()]
+    return Step(
+        "repeat",
+        "repeat the fast checks whose files changed",
+        [f"Only these, which are fast: {commands[0]}", *commands[1:]],
+        [_waits(slow)],
+    )
+
+
+def _rerun(task: Task, ids: list[str], run: dict[str, Any]) -> str:
+    """The command that repeats a recorded run for these criteria."""
+    reads = "".join(f" --reads {shlex.quote(glob)}" for glob in run.get("reads", []))
+    store = f"{CONTRACT_CMD} run {task.slug} {','.join(ids)}{reads} --"
+    place = f" in the folder {run['folder']}" if run["folder"] != "." else ""
+    return f"`{store} {shlex.join(run['argv'])}`{place}"
+
+
+def _waits(slow: list[str]) -> str:
+    return (
+        f"{', '.join(slow)} {'was' if len(slow) == 1 else 'were'} proven before the "
+        "last changes, by checks that take a minute or more. They run once more after "
+        "the review has approved these files, when this script asks for it."
+    )
+
+
+def _slow_last(
+    task: Task, repeat: Step, changed: list[str], before: dict[str, Any]
+) -> Step:
+    """While a review of the files as they are is due, slow checks wait for it, so that
+    they run once, after the last fix. Without a review to wait for, they run now.
+    `before`: the state before the step to repeat them was found."""
+    slow = _outdated(task, slow=True)
+    if not slow:
+        return repeat
+    counted = dict(task.state)
+    task.state.clear()
+    task.state.update(before)
+    task.waiting = _outdated(task)
+    if task.until == "finish":
+        later = finish_step(task)
+    else:
+        others = [name for name in _ended(task.repo, changed) if name != task.name]
+        later = commit_step(task, others)
+    fast = _outdated(task, slow=False)
+    if later.id in TO_REVIEW and not fast:
+        later.notes.append(_waits(slow))
+        return later
+    task.state.clear()
+    task.state.update(counted)
+    task.waiting = []
+    if later.id not in TO_REVIEW:
+        return repeat
+    if not task.shown("repeat"):
+        _ask_to_repeat(task, fast)
+    return _repeat_fast(task, fast, slow)
 
 
 def pipeline_first(task: Task, gaps: list[str]) -> Step | None:
@@ -1020,6 +1200,11 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
         subject.append(copy)
     if before := GUARD["_unsettled"](record):
         subject.append(f"findings that nobody has looked at again: {before}")
+    if task.waiting:
+        subject.append(
+            f"{', '.join(task.waiting)} ran before the last changes: their checks are "
+            "slow and run once after the approval, so older evidence there is no finding"
+        )
     if weaker := task.attempt([], _weaker, task, tree, record):
         more = len(weaker) - SHOWN_WEAKER
         subject.append(
@@ -1451,16 +1636,17 @@ def commit_step(task: Task, others: list[str]) -> Step:
         ready = ready and task.path in staged and task.path not in unstaged
         if task.path in staged:
             report = CONTRACT["cmd_report"](task.repo, task.name, True).data
+            gaps = _not_waiting(task, report)
             before = task.state.get("before", [])  # it can have changes of the user
             older = sorted((set(staged) & set(unstaged)).difference(before))
-            if report["gaps"] and older and not task.report["gaps"]:
+            if gaps and older and not _not_waiting(task, task.report):
                 notes.append(
                     f"What is staged of {_files(older)} is older than the file, and only "
                     "the file has all that the contract needs: stage it again."
                 )
             else:
-                notes += [f"Still missing: {gap}." for gap in report["gaps"]]
-            ready = ready and not report["gaps"]
+                notes += [f"Still missing: {gap}." for gap in gaps]
+            ready = ready and not gaps
     if ready and record is not None:
         see = "`git diff --cached`; `git write-tree` confirms the tree"
         step = _verdict(task, tree, record, judged, see)
@@ -1507,6 +1693,14 @@ def commit_step(task: Task, others: list[str]) -> Step:
     do.append(f"`{GUARD_CMD} record {LABEL}`")
     title = "stage the change and record it" + (" for the review" if judged else "")
     return Step("stage", title, do, notes)
+
+
+def _not_waiting(task: Task, report: dict[str, Any]) -> list[str]:
+    """The gaps of a report, without those of slow checks that wait for the review."""
+    outdated = {i for group in report.get("outdated", []) for i in group["criteria"]}
+    if not task.waiting or not outdated <= set(task.waiting):
+        return list(report["gaps"])
+    return [gap for gap in report["gaps"] if not gap.endswith("--again`")]
 
 
 def _commit(
@@ -1781,12 +1975,13 @@ def _looks_for_secrets(root: Path, path: str, check: str) -> bool:
     return re.search(SCAN["SCANS"]["secret scan"], text, re.I) is not None
 
 
-def _push(task: Task, push: str, scan: str) -> list[str]:
+def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
     """The points that end with the push. Whatever has to pass first is in one command
     with it, so that nobody has to read an exit code.
 
     `scan` looks for secrets. It is left out when the hook or the check that runs now has
-    one: one that only hosted CI runs, or a hook that is off, is too late."""
+    one: one that only hosted CI runs, or a hook that is off, is too late. Workflows on
+    GitHub that the push would start are stopped after it, unless they are wanted."""
     ran = "The checks of this task ran on these files: do not repeat them"
     ask = "Does the project require other checks before a push? Run those."
     first, check = [], ""
@@ -1821,9 +2016,47 @@ def _push(task: Task, push: str, scan: str) -> list[str]:
             "too: say so in the final answer."
         )
     command = " && ".join([*first, f"git push {push}"])
+    if hosted := task.attempt([], _workflows, task.root):
+        where = f"--remote {_word(remote)}"
+        kept = [path for path in hosted if path in task.hosted_ci]
+        keep = "".join(f" --keep {shlex.quote(path)}" for path in kept)
+        stop = f"{HOSTED_CMD} stop HEAD {where}{keep}"
+        command = f"{HOSTED_CMD} check {where} && {command} && {stop}"
+        do.append(_hosted_point(task, hosted, kept))
     if Path.cwd().resolve() != task.root.resolve():  # or it pushes another repository
         command = f"(cd {_word(str(task.root))} && {command})"
     return [*do, f"`{command}`"]
+
+
+def _hosted_point(task: Task, hosted: list[str], kept: list[str]) -> str:
+    """What the push does with the workflows on GitHub that it starts."""
+    stopped = [path for path in hosted if path not in kept]
+    said = f"This push would start {_files(hosted)} on GitHub. After it, the command "
+    said += f"below cancels {_files(stopped) or 'none of them'}"
+    if kept:
+        said += f" and keeps {_files(kept)}, which this task needs (`--hosted-ci`)"
+    said += "."
+    if unknown := [path for path in task.hosted_ci if path not in hosted]:
+        said += (
+            f" `--hosted-ci` names {_files(unknown)}, which this push does not start: "
+            "check the path."
+        )
+    return (
+        f"{said} Hosted CI runs only when the user asked for it in this repository "
+        "(`Wanted: hosted CI` in ENVIRONMENT.md keeps that answer, and then all "
+        "workflows run), or for the one workflow that a requested result needs, such "
+        "as a release: then take the next step with `--hosted-ci <its path>`, which is "
+        "remembered for the task. Does the check say to ask the user, or can it not "
+        "tell (exit 2)? Ask the user before the push. Does `stop` name a run that it "
+        "could not cancel? Tell the user."
+    )
+
+
+def _workflows(root: Path) -> list[str]:
+    """The workflows on GitHub that a push starts and that nobody wants here."""
+    hosted = runpy.run_path(str(HOSTED_SCRIPT))
+    found: list[str] = [] if hosted["wanted"](root) else hosted["workflows"](root)
+    return found
 
 
 def committed_step(task: Task, commit: str) -> Step:
@@ -1957,7 +2190,7 @@ def committed_step(task: Task, commit: str) -> Step:
     target = _word(branch) if branch else "HEAD:<branch>"
     push = f"{new if branch else ''}{_word(remote)} {target}"
     scan = GUARD["PUSH_SCAN"].format("HEAD").replace("<remote>", _word(remote))
-    step = Step("push", "push the commit", [*do, *_push(task, push, scan)])
+    step = Step("push", "push the commit", [*do, *_push(task, push, scan, remote)])
     step.notes.append(
         "The push succeeded and this step comes back? Then it is done. It was rejected "
         "because the remote has newer commits? `git fetch` and take the next step "
@@ -1989,6 +2222,8 @@ def remember_last(task: Task, step: Step) -> None:
     if not task.repo.is_git or step.id in ("choose", "start") or task.merge_slug:
         return
     last = {"contract": task.name, "until": task.until, "docs": OPTIONS["docs"]}
+    if task.hosted_ci:
+        last["hosted_ci"] = task.hosted_ci
     with suppress(OSError):
         path = GUARD["_git_path"](task.root, LAST_TASK)
         if step.id == "done":  # what comes now belongs to another task
@@ -2025,7 +2260,7 @@ def remember(task: Task, state: dict[str, Any], step: Step) -> None:
     times = 1
     if state.get("step") == said:
         times = state.get("times", 0) + (not task.reread)
-    if times >= REPEATED and step.id not in ("done", "review"):
+    if times >= REPEATED and step.id not in ("done", "review", "repeat"):
         step.notes.append(
             f"This same step came {times} times. Do not just repeat it: find out why "
             "it does not count. If only the user can solve it, set its criterion to "
@@ -2041,6 +2276,8 @@ def remember(task: Task, state: dict[str, Any], step: Step) -> None:
         new["after"] = task.after
         if not OPTIONS["docs"]:
             new["docs"] = False
+        if task.hosted_ci:
+            new["hosted_ci"] = task.hosted_ci
         path.write_text(json.dumps(new) + "\n", encoding="utf-8")
 
 
@@ -2108,9 +2345,12 @@ def work_step(task: Task, changed: list[str]) -> Step:
             if task.until == "finish":
                 return _committed_by_somebody(task, commit)
             return committed_step(task, commit)
+        before = dict(task.state)
         step = contract_step(task) or (
             check_scripts(task) if task.repo.is_git else None
         )
+        if step and step.id == "repeat" and task.repo.is_git:
+            step = _slow_last(task, step, changed, before)
         if step:
             return step
         if not task.repo.is_git:
@@ -2144,9 +2384,10 @@ def next_step(
     until: str | None,
     no_contract: bool,
     after: bool = False,
+    hosted_ci: list[str] | None = None,
 ) -> tuple[Task, Step]:
     repo = CONTRACT["find_repo"](where)
-    task = Task(repo, until or "finish", after=after)
+    task = Task(repo, until or "finish", after=after, hosted_ci=hosted_ci or [])
     if repo.is_git:
         with suppress(GUARD["GuardError"], OSError):
             GUARD["watch_commits"](repo.root)
@@ -2183,6 +2424,7 @@ def next_step(
     if ref is None and until not in (None, kept):  # perhaps meant for another task
         return Task(repo, until or kept), choose([task.name], "Unfinished")
     task.until = until or kept
+    task.hosted_ci = hosted_ci or task.state.get("hosted_ci") or []
     if task.state.get("docs") is False:  # the user forbade it when the task began
         OPTIONS["docs"] = False
     task.report = CONTRACT["cmd_report"](repo, task.name, False).data
@@ -2223,13 +2465,14 @@ def _again(task: Task, step: Step) -> str | None:
         return None
     if task.name:
         return f"{NEXT_CMD} --contract {task.slug}"
+    hosted = "".join(f" --hosted-ci {shlex.quote(path)}" for path in task.hosted_ci)
     if task.merge_slug:
-        return f"{NEXT_CMD} --contract {task.merge_slug} --until {task.until}"
+        return f"{NEXT_CMD} --contract {task.merge_slug} --until {task.until}{hosted}"
     if step.id == "choose":  # the default would replace the one it remembers
         return f"{NEXT_CMD} --contract <slug>{_ending(task.until)}"
     if step.id == "start":
         return f"{NEXT_CMD} --contract <slug> --until {task.until}"
-    return f"{NEXT_CMD} --no-contract --until {task.until}"
+    return f"{NEXT_CMD} --no-contract --until {task.until}{hosted}"
 
 
 def _with_options(text: str) -> str:
@@ -2301,6 +2544,14 @@ def main(argv: list[str] | None = None) -> int:
         help="How the task ends; commit and push only when the user asked for it. It "
         "is remembered for the contract (default: finish, the files stay uncommitted)",
     )
+    parser.add_argument(
+        "--hosted-ci",
+        action="append",
+        metavar="WORKFLOW",
+        help="A workflow on GitHub that the push lets run, because a requested result "
+        "needs it, such as a release (.github/workflows/<file>; repeatable). It is "
+        "remembered for the contract",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON")
     args = parser.parse_args(argv)
     OPTIONS["docs"] = not args.no_docs_sources
@@ -2314,9 +2565,15 @@ def main(argv: list[str] | None = None) -> int:
                 last = last_task(where)
                 args.contract, args.until = last["contract"], last["until"]
                 args.no_contract, args.after = args.contract is None, True
+                args.hosted_ci = args.hosted_ci or last.get("hosted_ci")
                 OPTIONS["docs"] = last.get("docs") is not False
             task, step = next_step(
-                where, args.contract, args.until, args.no_contract, args.after
+                where,
+                args.contract,
+                args.until,
+                args.no_contract,
+                args.after,
+                args.hosted_ci,
             )
             if task.broken:
                 step.notes.append(

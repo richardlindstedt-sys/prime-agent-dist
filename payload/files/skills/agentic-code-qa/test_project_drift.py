@@ -73,6 +73,10 @@ class Base(unittest.TestCase):
         git(self.repo, "config", "user.name", "Test User")
         git(self.repo, "config", "user.email", "test@example.invalid")
         git(self.repo, "config", "commit.gpgsign", "false")
+        # A newer Git maintains a repository in the background after a commit, which
+        # writes files while a test compares them.
+        git(self.repo, "config", "maintenance.auto", "false")
+        git(self.repo, "config", "gc.auto", "0")
         if files is not None:
             self.write(files)
             self.commit()
@@ -412,6 +416,28 @@ class NeedTests(Base):
         self.write({"ENVIRONMENT.md": f"# Environment\n\n{wanted}"})
         self.assertEqual(self.gaps(before), [])
 
+    def test_an_older_before_state_asks_nothing_since_this_change(self):
+        settings = "[project]\nname = 'a'\n\n[tool.ruff]\n"
+        self.start({"app.py": "x = 1\n", "pyproject.toml": settings})
+        before = project_drift.snapshot(self.repo)
+        # A task that began before the update of this setup noted less.
+        older = {key: value for key, value in before.items() if key != "version"}
+        text = ("whitespace check", "link check")
+        older["missing_checks"] = [n for n in before["missing_checks"] if n not in text]
+        self.write({"app.py": "x = 2\n", "README.md": "# A\n"})
+        self.assertEqual(self.gaps(older), [])
+        self.assertEqual([words[0] for _, words in self.gaps(before)], ["link check"])
+
+    def test_setup_documents_ask_no_link_check_since_this_change(self):
+        self.start({"adder.py": "def add(a, b):\n    return a + b\n"})
+        before = project_drift.snapshot(self.repo)
+        # The first task writes what this setup asks for, and no document of its own.
+        setup = {"ENVIRONMENT.md": "# Environment\n", "AGENTS.md": "Read it.\n"}
+        self.write({"adder.py": "def add(a, b):\n    return b + a\n", **setup})
+        self.assertEqual(self.gaps(before), [])
+        self.write({"README.md": "# Adder\n"})
+        self.assertEqual([words[0] for _, words in self.gaps(before)], ["link check"])
+
     def test_only_a_new_project_or_one_with_a_linter_needs_more_checks(self):
         go = {"go.mod": "module a\n", "main.go": "package main\n"}
         python = {"app.py": "x = 1\n", "ruff.toml": ""}
@@ -511,8 +537,16 @@ class NewProjectTests(Base):
     def test_it_is_new_until_the_task_ends(self):
         scaffold = {"SPEC.md": "# A\n", "plan.json": "{}", "package.json": "{}\n"}
         scaffold["vite.config.ts"] = ""
-        checks = ["linter for Go", "tests", "secret scan", "vulnerability scan"]
         for name, files in (("no commit", None), ("a scaffold", scaffold)):
+            # Only a project with a document is asked for a check of its links.
+            text = ["whitespace check", "link check"][: 1 + bool(files)]
+            checks = [
+                "linter for Go",
+                "tests",
+                *text,
+                "secret scan",
+                "vulnerability scan",
+            ]
             with self.subTest(name):
                 self.start(files)
                 before = project_drift.snapshot(self.repo)
@@ -619,14 +653,19 @@ class NewProjectTests(Base):
         self.write(
             {"ENVIRONMENT.md": "Not wanted: linter for Go, tests, scripts/check\n"}
         )
-        left = ["secret scan", "vulnerability scan", ".githooks/pre-push"]
-        self.assertEqual(list(self.lacks()), left)
+        self.assertEqual(
+            found["whitespace check"],
+            "whitespace check: no check runs one; `python3 ~/.prime/agent/skills/"
+            "delivery-pipeline/pipeline.py setup` sets it up",
+        )
+        left = ["whitespace check", "secret scan", "vulnerability scan"]
+        self.assertEqual(list(self.lacks()), [*left, ".githooks/pre-push"])
 
     def test_setup_is_named_only_for_a_language_that_it_knows(self):
-        self.write({"check-links.sh": "#!/bin/sh\necho links\n"})
+        self.write({"check_links.rb": "puts 'links'\n"})
         found = self.lacks()
-        self.assertIn("knows no tool for Shell: add one", found["linter for Shell"])
-        self.assertNotIn("sets it up", found["linter for Shell"])
+        self.assertIn("knows no tool for Ruby: add one", found["linter for Ruby"])
+        self.assertNotIn("sets it up", found["linter for Ruby"])
 
     def test_only_what_is_staged_counts_for_a_commit(self):
         self.write(self.GO)
@@ -639,14 +678,15 @@ class NewProjectTests(Base):
         shutil.rmtree(self.repo / ".git")
         self.write(self.GO)
         now = os.stat(self.repo / "main.go").st_mtime
-        checks = ["linter for Go", "tests", "secret scan", "vulnerability scan"]
+        checks = ["linter for Go", "tests", "whitespace check", "secret scan"]
         found = self.lacks(begun=now)
         self.assertEqual(
-            list(found), ["Git", *checks, "scripts/check", "ENVIRONMENT.md"]
+            list(found),
+            ["Git", *checks, "vulnerability scan", "scripts/check", "ENVIRONMENT.md"],
         )
         self.assertIn("needs no question for that: run `git init`.", found["Git"])
         self.write({"ENVIRONMENT.md": "Not wanted: Git\n"})
-        left = ["linter for Go", "tests", "scripts/check"]
+        left = ["linter for Go", "tests", "whitespace check", "scripts/check"]
         self.assertEqual(list(self.lacks(begun=now)), left)
         # An old folder with programs is no new project.
         self.write({"old.go": "package main\n"})

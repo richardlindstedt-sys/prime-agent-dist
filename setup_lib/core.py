@@ -41,6 +41,8 @@ PAYLOAD_FILES = (
     "skills/version-control-workflows/SKILL.md",
     "skills/version-control-workflows/commit_guard.py",
     "skills/version-control-workflows/test_commit_guard.py",
+    "skills/version-control-workflows/hosted_ci.py",
+    "skills/version-control-workflows/test_hosted_ci.py",
     "skills/delivery-pipeline/SKILL.md",
     "skills/delivery-pipeline/supply_chain.py",
     "skills/delivery-pipeline/test_supply_chain.py",

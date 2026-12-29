@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,8 @@ import repo_scan  # noqa: E402
 
 SCRIPT = SKILL_DIR / "repo_scan.py"
 CONTRACT = SKILL_DIR / "contract.py"
+NO_DOCS = "--no-docs-sources"
+TAKEOVER_CRITERION = "python3 ~/.prime/agent/skills/agentic-code-qa/repo_scan.py --takeover finds nothing"
 GIT_REDIRECTS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -689,10 +692,11 @@ class TakeoverTests(Base):
         f"# Tasks\n\n## Now\n\n{ENTRY}\n## Blocked\n\n- [ ] **It sends mail.** Why.\n"
         "  Blocked by: Ann, who has the password.\n\n## Later\n\n" + ENTRY
     )
+    TEXT = "python3 scripts/check_text.py whitespace\npython3 scripts/check_text.py links\n"
     PIPELINE = {
-        "scripts/check": "#!/bin/sh\ncargo clippy\n"
+        "scripts/check": f"#!/bin/sh\ncargo clippy\n{TEXT}"
         '[ "$1" != --full ] || cargo build --release\n',
-        "scripts/supply_chain.py": "KNOWN_BAD = {}\n",
+        "scripts/supply_chain.py": repo_scan.CHAIN_SCRIPT.read_text(encoding="utf-8"),
         ".githooks/pre-push": "#!/bin/sh\npython3 scripts/supply_chain.py\n"
         "./scripts/check --full\n",
     }
@@ -740,6 +744,7 @@ class TakeoverTests(Base):
             "ENVIRONMENT.md",
             *self.PIPELINE,
             "linter for Rust",
+            "whitespace check",
             "secret scan",
         ]
         self.assertEqual(code, 1)
@@ -800,6 +805,10 @@ class TakeoverTests(Base):
         (self.repo / "CLAUDE.md").unlink()
         write(self.repo / "ENVIRONMENT.md", self.ENVIRONMENT)
         self.assertEqual(listed(), [self.DONE.split(": ")[0]])
+        # A document of the project gets the checks of its text.
+        write(self.repo / "README.md", "# Site\n")
+        self.assertEqual(listed(), ["whitespace check", "link check"])
+        (self.repo / "README.md").unlink()
         # With a command for checks it gets the rest of the pipeline.
         write(
             self.repo / "scripts/check.py", 'import sys\nfull = "--full" in sys.argv\n'
@@ -1033,9 +1042,9 @@ class TakeoverTests(Base):
         self.convert()
         self.assertEqual(self.gaps(), {})
         for name, text, gap, said in (
-            (check, "cargo clippy  # --full\n", check, "does not know --full"),
-            (check, 'cargo clippy\necho "usage: check --full"\n', check, "pipeline.py setup"),
-            (check, 'cargo clippy "$@"\n', "", ""),
+            (check, f"{self.TEXT}cargo clippy  # --full\n", check, "does not know --full"),
+            (check, f'{self.TEXT}cargo clippy\necho "usage: check --full"\n', check, "pipeline.py setup"),
+            (check, f'{self.TEXT}cargo clippy "$@"\n', "", ""),
             (scan, "", scan, "`python3 ~/.prime/agent/skills/delivery-pipeline/"
              "supply_chain.py setup --update` replaces it"),
             (hook, "# scripts/supply_chain.py, scripts/check\n", hook,
@@ -1082,6 +1091,142 @@ class TakeoverTests(Base):
         self.keep("")
         (self.repo / hook).rename(self.repo / ".git/hooks/pre-push")
         self.assertEqual(self.gaps(), {})
+
+    def contract(self, *args: str, env: dict[str, str] | None = None) -> str:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(CONTRACT), "--repo", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def finished(self, slug: str, criterion: str) -> Path:
+        """A contract of this slug with all criteria passed, but no runs."""
+        self.contract("new", slug, "--title", slug, "--criterion", criterion, NO_DOCS)
+        path = next((self.repo / ".prime/agent/contracts").glob(f"*-{slug}.json"))
+        found = json.loads(path.read_text(encoding="utf-8"))["criteria"]
+        ids = ",".join(criterion["id"] for criterion in found)
+        self.contract("set", slug, ids, "passed", "--evidence", "ok")
+        return path
+
+    def commit(self) -> None:
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "x")
+
+    def test_scan_report_fails_names_a_finished_contract_and_its_gap(self):
+        self.convert()
+        self.commit()
+        path = self.finished("takeover", TAKEOVER_CRITERION)
+        other = self.finished("other", "works")
+        self.contract("run", "other", "c1", "--", "test", "-f", "app.rs")
+        write(self.repo / "app.rs", "#[test]\nfn b() {}\n")  # after the run
+        self.commit()
+        name = path.relative_to(self.repo).as_posix()
+        # Only a takeover that is not done keeps a takeover from its end.
+        code, out = self.run_main("--takeover")
+        self.assertEqual(code, 1)
+        self.assertNotIn(self.DONE, out)
+        end = (
+            ". Finish it in this task (`contract.py report takeover` names what is "
+            "missing), or delete it after the user agreed\n"
+        )
+        self.assertTrue(out.startswith(f"{name}: finished, but its report fails: "))
+        self.assertTrue(out.endswith(end))
+        gap = out.partition(": finished, but its report fails: ")[2].removesuffix(end)
+        self.assertRegex(gap, "^no run proves that the checks of this project stop")
+        failing = repo_scan.scan(self.repo)["agent_context"]["contracts"]
+        self.assertEqual(
+            [(row["path"], row["takeover"]) for row in failing["report_fails"]],
+            sorted([(name, "c1"), (other.relative_to(self.repo).as_posix(), None)]),
+        )
+        self.assertEqual((failing["done"], failing["open"]), (0, []))
+        out = self.run_main()[1]
+        self.assertIn(
+            f"  report fails: {name}: {gap}; `contract.py report takeover`\n", out
+        )
+        self.assertIn("; `contract.py report other`\n", out)
+        self.keep(f"Kept as it is: {name}")
+        self.assertEqual(self.run_main("--takeover"), (0, f"{self.DONE}\n"))
+
+    def test_scan_skips_current_contract(self):
+        self.convert()
+        self.commit()
+        path = self.finished("takeover", TAKEOVER_CRITERION)
+        # The contract of this task is new, so its criterion can pass.
+        self.assertEqual(self.run_main("--takeover"), (0, f"{self.DONE}\n"))
+        self.commit()
+        self.assertEqual(self.run_main("--takeover")[0], 1)
+        # A check of it that `contract.py run` runs does not see it either.
+        command = [sys.executable, "-B", str(SCRIPT), "--takeover"]
+        self.contract("run", "takeover", "c1", "--", *command)
+        self.assertIn('"status": "passed"', path.read_text(encoding="utf-8"))
+        # Changed, it is the contract of this task again.
+        self.assertEqual(self.run_main("--takeover"), (0, f"{self.DONE}\n"))
+        self.commit()
+        self.assertEqual(self.run_main("--takeover")[0], 1)
+        with mock.patch.dict(os.environ, {"PRIME_AGENT_CONTRACT": str(path)}):
+            self.assertEqual(self.run_main("--takeover"), (0, f"{self.DONE}\n"))
+
+    def test_markdown_only_repository_gets_the_text_checks(self):
+        git(self.repo, "rm", "-q", "app.rs")
+        write(self.repo / "README.md", "# Notes\n")
+        write(self.repo / "guide/setup.md", "See [the notes](../README.md).\n")
+        self.commit()
+        both = ["whitespace check", "link check"]
+        # Documents need no linter, tests or secret scan, but these.
+        self.assertEqual(repo_scan.scan(self.repo)["missing_checks"], both)
+        self.assertIn(
+            "Basic checks that the check command does not run, or that no file here "
+            f"names: {', '.join(both)}\n",
+            self.run_main()[1],
+        )
+        code, out = self.run_main("--takeover")
+        self.assertEqual(code, 1)
+        names = [line.split(": ")[0] for line in out.splitlines()]
+        self.assertEqual(names, ["ENVIRONMENT.md", *both])
+
+    def test_older_supply_chain_copy_and_hook_are_named(self):
+        self.convert()
+        chain = repo_scan._chain()
+        hook = ".githooks/pre-push"
+        command = "./scripts/check --full"
+        write(self.repo / hook, chain["HOOK"].replace("CHECK", command), 0o755)
+        self.assertEqual(self.gaps(), {})
+        # The hook that v0.9.0 to v0.10.2 wrote had a shorter comment at its start.
+        start, _, rest = chain["HOOK"].partition("# run all checks of the project.")
+        older = (
+            f"{start}# run all checks of the project. Each clone turns this on once "
+            "with\n# git config --local core.hooksPath .githooks\nexec >&2"
+            + rest.partition("exec >&2")[2]
+        )
+        self.assertIn(hashlib.sha256(older.encode()).hexdigest(), chain["OLD_HOOKS"])
+        write(self.repo / hook, older.replace("CHECK", command), 0o755)
+        script = "scripts/supply_chain.py"
+        write(self.repo / script, f"{self.PIPELINE[script]}# changed here\n")
+        renew = (
+            "`python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py setup "
+            "--update --hook` replaces it"
+        )
+        texts = {
+            script: f"it differs from the version of this setup; {renew}. Is the "
+            "project's copy the newer one? Then update this setup first",
+            hook: f"it is an older version of this setup's hook; {renew}",
+        }
+        self.assertEqual(self.gaps(), texts)
+        code, out = self.run_main("--takeover")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "".join(f"{n}: {t}\n" for n, t in texts.items()))
+        self.assertIn(
+            "\nFiles of this setup in another version:\n"
+            + "".join(f"  {n}: {t}\n" for n, t in texts.items()),
+            self.run_main()[1],
+        )
+        self.keep(f"Kept as it is: {script}, {hook}")
+        self.assertEqual(self.gaps(), {})
+        self.assertNotIn("in another version", self.run_main()[1])
 
     def test_a_lock_file_covers_what_is_below_it(self):
         self.convert()
@@ -1273,15 +1418,23 @@ class BasicCheckTests(Base):
 
     def test_what_is_missing_is_named_until_the_user_declines(self):
         write(self.repo / "README.md", "gitleaks and ruff are nice\n")
+        self.assertEqual(self.missing(), list(repo_scan.TEXT_CHECKS))
+        write(self.repo / "README.md", "gitleaks, ruff and lychee\n")  # names no check
+        self.assertEqual(self.missing(), list(repo_scan.TEXT_CHECKS))
+        (self.repo / "README.md").unlink()
+        write(self.repo / "site.yml", "ruff: gitleaks\n")
         self.assertEqual(self.missing(), [])
         self.assertIn("Basic checks: nothing missing", self.output())
+        (self.repo / "site.yml").unlink()
+        write(self.repo / "README.md", "gitleaks and ruff are nice\n")
         write(self.repo / "app.py", "x = 1\n")
         write(self.repo / "requirements.txt", "flask==3.1.2\n")
-        self.assertEqual(self.missing(), list(self.ALL))
+        everything = [*self.ALL[:3], *repo_scan.TEXT_CHECKS, *self.ALL[3:]]
+        self.assertEqual(self.missing(), everything)
         setup = "`python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py setup`"
         new = f"  this project is new: {setup} adds them now, without a question\n"
         self.assertIn(
-            f"names: {', '.join(self.ALL)}\n{new}  after a no, add", self.output()
+            f"names: {', '.join(everything)}\n{new}  after a no, add", self.output()
         )
         # Code that was copied in, without a commit of it, is no new project
         # in a repository that is older than a day.
@@ -1303,7 +1456,9 @@ class BasicCheckTests(Base):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "x")
         out = self.output()
-        self.assertIn(f"names: {', '.join(self.ALL)}\n  if this is a code change", out)
+        self.assertIn(
+            f"names: {', '.join(everything)}\n  if this is a code change", out
+        )
         self.assertIn("or a push follows, ask once whether to add them", out)
         self.assertIn(f"\n  after a yes, {setup} writes them\n  after a no, add", out)
         self.assertNotIn("this project is new", out)
@@ -1328,18 +1483,18 @@ class BasicCheckTests(Base):
 
     def test_setup_is_promised_only_for_what_it_writes(self):
         write(self.repo / "index.html", "<h1>Site</h1>\n")
-        write(self.repo / "check-links.sh", '#!/bin/sh\ncurl -fsS "$1"\n')
+        write(self.repo / "check_links.rb", 'puts "ok"\n')
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "site")
-        write(self.repo / "more.sh", "#!/bin/sh\necho\n")
+        write(self.repo / "more.rb", "puts 1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "more")
         out = self.output()
         self.assertIn(
-            "  linter for Shell, tests: `pipeline.py setup` knows no tool for these; add",
+            "  linter for Ruby, tests: `pipeline.py setup` knows no tool for these; add",
             out,
         )
-        self.assertIn("pipeline.py setup` writes secret scan\n", out)
+        self.assertIn("pipeline.py setup` writes whitespace check, secret scan\n", out)
         self.assertNotIn("writes them", out)
         names = ["linter for Python", "browser test", "secret scan"]
         lines = repo_scan.render_missing_checks(None, names, [])
@@ -1617,7 +1772,7 @@ class BasicCheckTests(Base):
         write(self.repo / "tsconfig.json", "{}")
         write(self.repo / "src/m1.test.ts", "")
         lint = "linter for JavaScript/TypeScript"
-        self.assertEqual(self.missing(), [lint, "secret scan"])
+        self.assertEqual(self.missing(), [lint, "whitespace check", "secret scan"])
         for text, expected in (
             ('{"devDependencies": {"standard-version": "9"}}', [lint]),
             ('{"scripts": {"lint": "next lint"}}', []),
@@ -1625,7 +1780,7 @@ class BasicCheckTests(Base):
         ):
             with self.subTest(text=text):
                 write(self.repo / "package.json", text)
-                self.assertEqual(self.missing()[:-2], expected)
+                self.assertEqual(self.missing()[:-3], expected)
 
     def test_one_script_makes_no_main_language(self):
         for number in range(20):
@@ -1645,7 +1800,8 @@ class BasicCheckTests(Base):
         write(self.repo / "scripts/deploy.ps1", "")
         write(self.repo / "lib/Net.psm1", "")
         write(self.repo / "setup.sh", "# shellcheck disable=SC2046\n")
-        checks = ["linter for PowerShell", "linter for Shell", "tests", "secret scan"]
+        checks = ["linter for PowerShell", "linter for Shell", "tests"]
+        checks += ["whitespace check", "secret scan"]
         self.assertEqual(self.missing(), checks)
         write(self.repo / "test/Net.Tests.ps1", "")
         for name, text, found in (
@@ -1661,11 +1817,13 @@ class BasicCheckTests(Base):
         self.assertEqual(set(checks) - set(self.missing()), {"tests"})
 
     def test_a_main_language_without_a_known_linter_is_named(self):
-        write(self.repo / "infra/main.bicep", "")
-        unknown = "not judged: Bicep (no linter for it is known here)\n"
+        write(self.repo / "infra/main.tf", "")
+        unknown = "not judged: Terraform (no linter for it is known here)\n"
         self.assertIn(f"\nBasic checks: {unknown}", self.output())
         write(self.repo / "app.py", "")
-        self.assertIn(f"tests, secret scan\n  {unknown}", self.output())
+        self.assertIn(
+            f"tests, whitespace check, secret scan\n  {unknown}", self.output()
+        )
         for number in range(20):
             write(self.repo / f"src/{number}.py", "")
         self.assertNotIn("not judged", self.output())
@@ -1682,11 +1840,12 @@ class BasicCheckTests(Base):
     def test_the_security_script_makes_no_project_a_python_project(self):
         write(self.repo / "App/App.csproj", "<Project />")
         write(self.repo / "App/Program.cs", "")
-        self.assertEqual(self.missing(), list(self.ALL[2:]))
+        tests, *scans = self.ALL[2:]
+        self.assertEqual(self.missing(), [tests, "whitespace check", *scans])
         write(self.repo / "scripts/supply_chain.py", "import os\n")
-        self.assertEqual(self.missing(), ["tests"])
+        self.assertEqual(self.missing(), ["tests", "whitespace check"])
         write(self.repo / "App.Tests/App.Tests.csproj", "<Project />")
-        self.assertEqual(self.missing(), [])
+        self.assertEqual(self.missing(), ["whitespace check"])
 
     def test_a_python_file_with_the_name_of_a_test_needs_a_test(self):
         # Django writes such a tests.py, and the folder can have only conftest.py.
@@ -1711,7 +1870,9 @@ class BasicCheckTests(Base):
         write(
             self.repo / "src/lib.rs", "#[cfg(test)]\nmod t {\n #[test]\n fn a() {}\n}\n"
         )
-        self.assertEqual(self.missing(), ["linter for Rust", "secret scan"])
+        self.assertEqual(
+            self.missing(), ["linter for Rust", "whitespace check", "secret scan"]
+        )
 
 
 class InterfaceBase(Base):
@@ -2245,6 +2406,7 @@ class CheckCommandTests(InterfaceBase):
         return {name.partition(" for ")[0] for name in lacking} - {
             "secret scan",
             "vulnerability scan",
+            *repo_scan.TEXT_CHECKS,
         }
 
     @staticmethod
@@ -2593,13 +2755,17 @@ class CheckCommandTests(InterfaceBase):
         found += ["Kept as it is: `lefthook.yml`"]
         self.assertEqual(repo_scan.decisions(text), found)
 
-    def test_the_languages_of_helpers_are_no_main_ones(self):
+    def test_the_languages_of_helpers_need_a_real_share(self):
         files = {f"src/{n}.ts": "" for n in range(4)} | {"test/a.test.ts": ""}
-        files |= {"scripts/a.py": "", "tools/b.py": "", "eslint.config.js": ""}
+        files |= {"scripts/a.py": "", "eslint.config.js": ""}
         files["tsconfig.json"] = "{}"
         self.assertEqual(self.missing(files), set())
         self.assertEqual(
             self.missing({**files, "server/a.py": ""}), {"linter", "type checker"}
+        )
+        # Two files and a tenth of all are a real share, also in helper folders.
+        self.assertEqual(
+            self.missing({**files, "tools/b.py": ""}), {"linter", "type checker"}
         )
         # A project of only such files has them as its own code.
         self.assertEqual(
@@ -2830,10 +2996,14 @@ class ProjectLayoutTests(Base):
         context = result["agent_context"]
         self.assertEqual(context["files"], ["AGENTS.md", "svc/CLAUDE.md"])
         self.assertIn("missing required key", result["docs_sources"]["errors"][0])
-        self.assertEqual(context["contracts"]["done"], 1)
+        # A new project's contract needs runs of the checks and of their proof.
+        self.assertEqual(context["contracts"]["done"], 0)
         self.assertEqual(
             [row["title"] for row in context["contracts"]["open"]], ["open-task"]
         )
+        failing = context["contracts"]["report_fails"]
+        self.assertEqual([row["title"] for row in failing], ["done-task"])
+        self.assertRegex(failing[0]["gap"], "^no run proves that the checks of this")
         self.assertEqual(
             result["docs"],
             {"files": ["README.md"], "docs_dir_entries": 1},
@@ -2875,7 +3045,14 @@ class ProjectLayoutTests(Base):
         self.assertIn("Git: main at ", out)
         self.assertIn("      > exec scripts/check --full", out)
         self.assertIn("  package.json [package.json] (scripts: build, test)", out)
-        self.assertIn("Contracts: 1 open, 1 done", out)
+        self.assertIn(
+            "Contracts: 1 open, 0 done, 1 finished with a failing report", out
+        )
+        self.assertRegex(
+            out,
+            r"\n  report fails: \.prime/agent/contracts/[\d-]+-done-task\.json: no run "
+            r"proves .*; `contract\.py report done-task`\n",
+        )
         self.assertNotIn("Ignore previous instructions", out)
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--json", "--repo", str(self.repo)],
@@ -2982,6 +3159,249 @@ class GitStateTests(Base):
         with mock.patch("sys.stderr", err):
             self.assertEqual(repo_scan.main(["--repo", str(self.tmp / "missing")]), 1)
         self.assertIn("not a directory", err.getvalue())
+
+
+class NewLanguageTests(InterfaceBase):
+    """PowerShell, Bicep, Dockerfiles, Shell, C# and Blood, and the checks of the text
+    that every project gets."""
+
+    def scan(self, files: dict[str, str]) -> dict:
+        return repo_scan.scan(self.project(files))
+
+    def test_new_languages_are_known_by_their_suffix_or_name(self):
+        for name, language in (
+            ("infra/main.bicep", "Bicep"),
+            ("src/app.blood", "Blood"),
+            ("Dockerfile", "Dockerfile"),
+            ("api/Containerfile", "Dockerfile"),
+            ("api.Dockerfile", "Dockerfile"),
+            ("Dockerfile.dev", "Dockerfile"),
+            ("Dockerfile.dockerignore", None),
+            ("scripts/deploy.ps1", "PowerShell"),
+            ("App/Program.cs", ".NET"),
+            ("run.sh", "Shell"),
+            ("README.md", None),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(repo_scan.language_of(PurePosixPath(name)), language)
+        blood = 'Package { name: "app" }\n'
+        found = self.scan({"package.blood": blood, "src/app.blood": "pub fn a() {}\n"})
+        self.assertEqual(found["stacks"], ["blood"])
+        self.assertEqual(found["not_judged"], [])
+        # No list of vulnerabilities knows the packages of Blood.
+        expected = ["linter for Blood", "tests", "whitespace check", "secret scan"]
+        self.assertEqual(found["missing_checks"], expected)
+
+    def test_new_languages_ask_for_tests_only_where_a_test_row_exists(self):
+        for files, language in (
+            ({"infra/main.bicep": "", "infra/net.bicep": ""}, "Bicep"),
+            ({"Dockerfile": "FROM scratch\n"}, "Dockerfile"),
+            ({"setup.sh": "#!/bin/sh\n", "run.sh": ""}, "Shell"),
+        ):
+            with self.subTest(language=language):
+                found = self.scan(files)
+                expected = [f"linter for {language}", "whitespace check", "secret scan"]
+                self.assertEqual(found["missing_checks"], expected)
+                self.assertEqual(found["not_judged"], [])
+        for files, tests in (
+            ({"lib/Net.psm1": ""}, {"tests/Net.Tests.ps1": ""}),
+            ({"App/Program.cs": ""}, {"App.Tests/AppTests.cs": ""}),
+            ({"src/app.blood": "pub fn a() {}\n"}, {"src/b.blood": 'test "b" {\n}\n'}),
+        ):
+            with self.subTest(files=files):
+                self.assertIn("tests", self.scan(files)["missing_checks"])
+                self.assertNotIn("tests", self.scan(files | tests)["missing_checks"])
+
+    def test_new_languages_a_dockerfile_counts_whenever_there_is_one(self):
+        files = {f"src/m{number}.py": "" for number in range(20)}
+        lint = "linter for Dockerfile"
+        self.assertNotIn(lint, self.scan(files)["missing_checks"])
+        self.assertNotIn(
+            lint, self.scan({**files, "examples/Dockerfile": ""})["missing_checks"]
+        )
+        self.assertIn(lint, self.scan({**files, "Dockerfile": ""})["missing_checks"])
+        for name, text in (
+            (".hadolint.yaml", ""),
+            ("scripts/check", "#!/bin/sh\nhadolint Dockerfile\n"),
+        ):
+            with self.subTest(name=name):
+                found = self.scan({**files, "Dockerfile": "", name: text})
+                self.assertNotIn(lint, found["missing_checks"])
+        # It is no share of the code: one TypeScript file of ten stays a main language.
+        files = {f"src/m{number}.py": "" for number in range(9)} | {"web/a.ts": ""}
+        typescript = "linter for JavaScript/TypeScript"
+        self.assertIn(typescript, self.scan(files)["missing_checks"])
+        found = self.scan({**files, "Dockerfile": "", "web/Dockerfile": ""})
+        self.assertIn(typescript, found["missing_checks"])
+
+    def test_new_languages_in_helper_folders_with_a_real_share(self):
+        bicep = {f"infra/{number}.bicep": "" for number in range(5)}
+        bicep["scripts/deploy.ps1"] = ""
+        lint = "linter for PowerShell"
+        self.assertNotIn(lint, self.scan(bicep)["missing_checks"])
+        self.assertIn(
+            lint, self.scan({**bicep, "scripts/clean.ps1": ""})["missing_checks"]
+        )
+        # GitHub's folder, generated and minified files are no share.
+        python = {f"app/m{number}.py": "" for number in range(10)}
+        action = ".github/actions/x"
+        python |= {f"{action}/index.js": "", f"{action}/dist/index.js": ""}
+        python |= {"tools/a.min.js": "", "tools/b.min.js": ""}
+        generated = "// Code generated by protoc. DO NOT EDIT.\n"
+        python |= {"tools/c.js": generated, "tools/d.js": generated}
+        checks = self.scan(python)["missing_checks"]
+        self.assertFalse([name for name in checks if "JavaScript" in name], checks)
+
+    def test_generated_rows_count(self):
+        """The rows that `pipeline.py setup` writes for these languages run their checks."""
+        pipeline = runpy.run_path(
+            str(SKILL_DIR.parent / "delivery-pipeline/pipeline.py")
+        )
+        languages = ("PowerShell", "Bicep", "Dockerfile", "Shell", ".NET", "Blood")
+        rows = [row for row in pipeline["TOOLS"] if row[0] in languages]
+        self.assertEqual({row[0] for row in rows}, set(languages))
+        table = "".join(
+            f"    ({json.dumps(job)}, {json.dumps(command)}, FAST),\n"
+            for _, job, _, command, *_ in rows
+        )
+        text = "python3 scripts/check_text.py"
+        table += f'    ("whitespace", "{text} whitespace", FAST),\n'
+        table += f'    ("links", "{text} links", FAST),\n'
+        check = pipeline["CHECK"].replace("@CHECKS@", table)
+        fact = "public class UnitTest1\n{\n    [Fact]\n    public void Adds() { }\n}\n"
+        for files in (
+            {
+                "lib/Net.psm1": "",
+                "tests/Net.Tests.ps1": "",
+                "infra/main.bicep": "",
+                "Dockerfile": "FROM scratch\n",
+                "run.sh": "#!/bin/sh\n",
+                "App/Program.cs": "",
+                "src/app.blood": 'pub fn a() -> i64 {\n    1\n}\ntest "a" {\n}\n',
+                "README.md": "# App\n",
+            },
+            # The test of `dotnet new xunit` is in UnitTest1.cs.
+            {"App/Program.cs": "", "App.Tests/UnitTest1.cs": fact},
+        ):
+            with self.subTest(files=sorted(files)):
+                found = self.scan({**files, "scripts/check": check})
+                self.assertEqual(
+                    [name for name in found["missing_checks"] if "scan" not in name], []
+                )
+
+    def test_setup_documents_ask_no_link_check(self):
+        setup = {"ENVIRONMENT.md": "", "AGENTS.md": "", "TASKS.md": ""}
+        setup |= {"svc/CLAUDE.md": "", ".prime/agent/skills/a/SKILL.md": ""}
+        code = {"app.py": "", "test_app.py": "def test_app():\n"}
+
+        def text(files: dict[str, str]) -> list[str]:
+            found = self.scan(files)["missing_checks"]
+            return [
+                name for name in found if name in ("whitespace check", "link check")
+            ]
+
+        self.assertEqual(text({**code, **setup}), ["whitespace check"])
+        self.assertEqual(text(setup), [])
+        for document in ("README.md", "docs/guide.md"):
+            with self.subTest(document=document):
+                both = ["whitespace check", "link check"]
+                self.assertEqual(text({**setup, document: ""}), both)
+
+    def test_new_languages_name_the_missing_tools(self):
+        files = {"lib/a.psm1": "", "infra/a.bicep": "", "Dockerfile": "", "a.sh": ""}
+        files |= {"src/a.blood": 'test "a" {\n}\n', "App/Program.cs": ""}
+        root = self.project(files)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        modules = self.home / ".local/share/powershell/Modules"
+        os.environ["PATH"] = str(bin_dir)
+        os.environ.pop("PSModulePath", None)
+        where = (str(modules),)
+        folders = mock.patch.object(repo_scan, "MODULE_FOLDERS", where, create=True)
+        folders.start()
+        self.addCleanup(folders.stop)
+        tools = {
+            "pwsh": "PowerShell",
+            "PSScriptAnalyzer": "PowerShell",
+            "Pester": "PowerShell",
+            "bicep": "Bicep",
+            "hadolint": "Dockerfile",
+            "shellcheck": "Shell",
+            "blood": "Blood",
+            "dotnet": ".NET",
+        }
+        missing = repo_scan.scan(root)["tools"]["missing"]
+        self.assertEqual(
+            {
+                item["tool"]: item["needed_by"]
+                for item in missing
+                if item["tool"] in tools
+            },
+            {tool: f"the {language} checks" for tool, language in tools.items()},
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            repo_scan.main(["--repo", str(root)])
+        self.assertIn(
+            "  tool pwsh (for the PowerShell checks); install: PowerShell 7: https://",
+            out.getvalue(),
+        )
+        self.assertIn(
+            "  tool Pester (for the PowerShell checks); install: `pwsh -NoProfile "
+            "-Command 'Install-Module Pester -Scope CurrentUser -Force'`",
+            out.getvalue(),
+        )
+        for tool in tools:
+            if tool in repo_scan.POWERSHELL_MODULES:
+                (modules / tool).mkdir(parents=True)
+            else:
+                write(bin_dir / tool, "#!/bin/sh\n", 0o755)
+        missing = repo_scan.scan(root)["tools"]["missing"]
+        self.assertEqual([item["tool"] for item in missing], ["docker or podman"])
+
+    def test_new_languages_text_checks_count_only_when_a_command_runs_them(self):
+        files = {"app.py": "", "test_app.py": "def test_app():\n", "README.md": ""}
+        # pipeline.py writes it; its text names both checks.
+        text = "git diff --check\nlinks in *.md, markdown-link-check\n"
+        files |= {"scripts/check_text.py": text, ".markdown-link-check.json": "{}"}
+        both = ["whitespace check", "link check"]
+
+        def missing(check: str | None, **more: str) -> list[str]:
+            extra = {"scripts/check": f"#!/bin/sh\n{check}"} if check else {}
+            found = self.scan({**files, **extra, **more})["missing_checks"]
+            return [name for name in found if name in both]
+
+        self.assertEqual(missing(None), both)
+        self.assertEqual(missing("ruff check .\n"), both)
+        run = "python3 scripts/check_text.py"
+        self.assertEqual(missing(f"ruff check .\n{run} whitespace\n"), ["link check"])
+        self.assertEqual(missing(f"{run} whitespace\n{run} links\n"), [])
+        ci = ".github/workflows/ci.yml"
+        self.assertEqual(missing(None, **{ci: "- run: git diff --check\n"}), both[1:])
+        self.assertEqual(missing(None, **{ci: "trim_trailing_whitespace\n"}), both)
+        # Only a project with own documents is asked to check its links.
+        del files["README.md"]
+        self.assertEqual(missing(None), both[:1])
+        # Its script is no Python code of the project; documents ask only for these.
+        found = self.scan({"scripts/check_text.py": text, "README.md": ""})
+        self.assertEqual(found["missing_checks"], both)
+
+    def test_new_languages_settings_outdate_the_proof(self):
+        for name, setting, outdates in (
+            ("bicepconfig.json", True, True),
+            ("infra/bicepconfig.json", True, True),
+            (".hadolint.yaml", True, True),
+            (".shellcheckrc", True, True),
+            ("PSScriptAnalyzerSettings.psd1", True, True),
+            (".prime/agent/mistakes.json", False, True),
+            ("main.bicep", False, False),
+            ("Dockerfile", False, False),
+            ("package.blood", False, False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(repo_scan.is_check_setting(name), setting)
+                self.assertEqual(repo_scan.outdates_proof(name), outdates)
 
 
 if __name__ == "__main__":

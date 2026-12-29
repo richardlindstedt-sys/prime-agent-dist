@@ -33,12 +33,33 @@ work, so do not write these files by hand:
    at the end of a `pyproject.toml` that has none for these tools. It leaves out what a
    `Not wanted:` line in `ENVIRONMENT.md` names, and prints what is left to do, in order.
    The packages that it names need no `look` and no lock file first. It knows JavaScript,
-   TypeScript, Python, Go and Rust; for another language add its formatter, linter and
-   tests to the table in `scripts/check` yourself.
+   TypeScript, Python, Go, Rust, C# (`dotnet format whitespace`, a build with
+   `-warnaserror`, `dotnet test`), PowerShell (PSScriptAnalyzer with its settings file,
+   Pester), Bicep (`bicep lint` with `bicepconfig.json` rules at `error`), Dockerfiles
+   (hadolint), shell scripts (shellcheck) and Blood (`blood check`, `lint` and `test`, each
+   with its own store). Every project also gets `scripts/check_text.py` with two rows: no
+   trailing whitespace (excuse a file with `<path> -whitespace` in `.gitattributes`; a line
+   break in Markdown is a backslash; CRLF line ends are fine) and no broken relative link in Markdown (excuse one
+   with `<!-- link-check: ignore -->` in its line). In the table, `{*.sh,*.bash}` stands
+   for the files that Git knows. A repository of only Markdown documents gets these two
+   rows and the hook as well (`--language Markdown` when it has no file yet). Declining
+   uses the names of the scan: `Not wanted: whitespace check` or `link check`. In a project
+   with a check of its own, setup names each
+   missing row with its command. It installs nothing and names how to get a missing tool.
+   For another language add its formatter, linter and tests to the table yourself.
 2. `python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py prove`. It plants typical
    mistakes in a copy of the project, one at a time: a wrong type, a swallowed error, a
-   forgotten promise, a failing test. The check has to fail for each. Repair what lets one
-   through and repeat it, also after a later change of `scripts/check` or of the settings.
+   forgotten promise, a failing test, an empty catch block, an unused Bicep variable,
+   `MAINTAINER` in a Dockerfile, an unquoted `[ -n $VAR ]`, trailing whitespace, a broken
+   link, and a token where the check itself scans for secrets. The check has to fail for
+   each. A product bug that a test of the product catches, and what prove does not know,
+   go into `.prime/agent/mistakes.json`: `{"mistakes": [{"name": "...", "check": "<row>",
+   "file": "<path>", "replace": "...", "with": "..."}]}`, or `"text"` for a new file;
+   `"failed_line"` (default `^FAILED  {check}: `) says how the check names a failed row.
+   Each counts only when its own row fails and no other. Without them prove says that no
+   product bug was planted. Copies run one after another, with one run of the check at a
+   time. Repair what lets one through and repeat it, also after a later change of
+   `scripts/check`, of the settings or of `mistakes.json`.
    Is a port fixed in the tests, or a container name or host port in a compose file? Then
    stop your own server or containers first. A database outside the project, such as one
    that `.env` names, is used by each run of prove too, and so is a Docker volume with a
@@ -49,10 +70,10 @@ work, so do not write these files by hand:
 
 | Part | What it does |
 | --- | --- |
-| `scripts/check` | The one command for all checks. It can be in the language that the project uses for scripts (`scripts/check.sh`, `scripts/check.ps1`). Without an option it is fast enough to run after every change: format, lint, types and the quick tests. `--full` (`-Full` in PowerShell) adds the slow tests and builds, among them the browser or terminal tests of a project with an interface: without a visible window, and with the browser of the computer (`ui-testing` skill). It only calls the tools of the project, side by side where they do not depend on each other, and ends with exit code 0 only when all of them ran and passed; a missing tool is a failure. No records of what passed before, no more levels, no switches that skip a check |
+| `scripts/check` | The one command for all checks. It can be in the language that the project uses for scripts (`scripts/check.sh`, `scripts/check.ps1`). Without an option it is fast enough to run after every change: format, lint, types and the quick tests. `--full` (`-Full` in PowerShell) adds the slow tests and builds, among them the browser or terminal tests of a project with an interface: without a visible window, and with the browser of the computer (`ui-testing` skill). It only calls the tools of the project, side by side where they do not depend on each other, and ends with exit code 0 only when all of them ran and passed; a missing tool is a failure. One record only: a `scripts/check` that setup wrote remembers a passed `--full` run for exactly these files (contracts left out) for 24 hours, so the hook does not repeat the run of the task; `--again` repeats it, and a tool that changes outside the lock files within those hours is not noticed. No other records, no more levels, no switches that skip a check |
 | `scripts/supply_chain.py` | Secrets, vulnerable packages and the SBOM, from `supply_chain.py setup` (below) |
 | `.githooks/pre-push` | Written by `pipeline.py setup`: a look for secrets in the outgoing commits and, when these change a lock file or a manifest, for malicious packages and vulnerabilities that they bring in, then `scripts/check --full` on the files as they are here. It stops when a file that the pushed commits have changed is changed again and not committed, and only names other differences. Each clone turns it on with `git config --local core.hooksPath .githooks`, the "Once after cloning" command in `ENVIRONMENT.md`. That turns off every hook in the folder that `git config core.hooksPath` names now, or else in `.git/hooks`, so look there first: what has to go on needs a place in ours. The upload of Git LFS is part of it already. The hook reads Git's list of pushed commits once, into `$refs`: give that to a command that wants it on standard input. A branch or worktree from before this commit has no hook at all: merge the new commit into it before you push it. A small `.gitattributes` beside each of the two lets them work in a clone with Windows line ends. It replaces a hook manager |
-| Hosted CI, such as GitHub Actions | Only where the project has one already or the user asks for it. It runs `scripts/check --full` and `scripts/supply_chain.py` once more, nothing that only exists there, and never replaces the run on this computer. `supply_chain.py setup --github` writes a workflow for the second one |
+| Hosted CI, such as GitHub Actions | Only where the user asks for it, or a result that the user asked for has no other way. Otherwise the runs that a push starts are cancelled (`version-control-workflows`, Hosted CI). It runs `scripts/check --full` and `scripts/supply_chain.py` once more, nothing that only exists there, and never replaces the run on this computer. `supply_chain.py setup --github` writes a workflow for the second one |
 | Release or deployment | The command that delivers runs `scripts/supply_chain.py` first, with `--artifact` for what is delivered (a folder with a built web page, a file, an image), and stops when it fails or cannot run. This finds vulnerabilities that became known since the last change, and secrets that the build put into the pages |
 
 `ENVIRONMENT.md` names these commands below "Commands".
@@ -142,22 +163,28 @@ work, so do not write these files by hand:
    - for a Maven project, or a Gradle one without lock files, check what it builds with
      `--artifact` and accept its project file with `--unlocked-ok <path>`;
    - for software that is delivered as a file or an image, run it after the build with
-     `--artifact <path or docker:image> --sbom <file>` and ship that SBOM. A path is also
-     searched for secrets, and for the values of the project's `.env` files; a value that
-     is public by design, such as an anon key or a Google API key for the browser, is
-     only named. An image is not searched for secrets. Has the release of its Linux
+     `--artifact <path, docker-archive:FILE or docker:image> --sbom <file>` and ship that
+     SBOM. A path is also searched for secrets, and for the values of the project's `.env`
+     files; a value that is public by design, such as an anon key or a Google API key for
+     the browser, is only named. An image is searched for secrets only as a file: `docker
+     save -o image.tar NAME`, then `--artifact docker-archive:image.tar` (or
+     `oci-archive:FILE`), layer by layer with the scanner's rules, but not for the values of
+     the `.env` files; `docker:NAME` checks only its packages. Has the release of its Linux
      distribution fixes that the image lacks? Build on the newest image of that release,
      or update its packages in the Dockerfile, such as `apk upgrade --no-cache` or
      `apt-get update && apt-get upgrade -y`.
 
    It scans the commit and its history for secrets, writes a CycloneDX SBOM and fails on
-   known vulnerabilities from severity 7 (`--fail-on`). In an image, a vulnerability that
-   the release of its Linux distribution has not fixed yet is only named. A comment such
+   known vulnerabilities from severity 7 (`--fail-on`). A vulnerability in a package of a
+   Linux distribution that has no fix for it yet is listed but does not stop. When the
+   download of the vulnerability list fails, the list of the last download that worked is
+   used if it is up to 7 days old, and the output says from when it is. A comment such
    as `betterleaks:allow` in a line does not count, only `.betterleaksignore` does. A
    finding of a general rule that is not sure, in tests and their data, translations and
    samples, is named but does not fail; a token fails everywhere. Pictures, fonts, binary
    files over 20 MB, the files that Git LFS keeps and the message of a tag are not
-   searched. A path in `.betterleaks.toml` begins with `(?:^|/)`, not `^`, because binary
+   searched. The lines of a key inside a program (ELF, Mach-O or PE) are named as left
+   out; in other binary files they count. A path in `.betterleaks.toml` begins with `(?:^|/)`, not `^`, because binary
    files are scanned below another folder. It downloads pinned scanners and the
    vulnerability list, and sends nothing about the project; `--online` is faster but
    sends package names, so use it only when the user agrees. It runs on Linux and macOS.

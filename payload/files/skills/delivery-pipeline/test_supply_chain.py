@@ -26,7 +26,7 @@ import supply_chain  # noqa: E402
 
 # Each fake answers from a JSON file, and finds what the check plants on purpose.
 FAKE = r"""#!{python}
-import hashlib, json, os, re, sys, time
+import gzip, hashlib, io, json, os, re, sys, tarfile, time
 from pathlib import Path
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 version = {versions}[name]
@@ -36,16 +36,42 @@ if args in (["version"], ["--version"]):
 plan = json.loads(Path({plan!r}).read_text())
 with open({log!r}, "a") as log:
     log.write(json.dumps([name, args, sorted(os.environ)]) + "\n")
+
+
+def inside(path, data):
+    # A file, and the files in it when it is a (compressed) tar, as Betterleaks names them.
+    yield path, data
+    if not plan["finds_in_archives"]:
+        return
+    try:
+        data = gzip.decompress(data)
+    except (OSError, EOFError):
+        pass
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            for member in tar.getmembers():
+                if member.isfile():
+                    more = tar.extractfile(member).read()
+                    yield from inside(f"{{path}}!{{member.name}}", more)
+    except tarfile.TarError:
+        pass
+
+
 if name == "betterleaks":
     if args[0] == "fs":
         place = Path(args[1])
         files = [place] if place.is_file() else place.rglob("*")
-        texts = {{p: p.read_bytes() for p in files if p.is_file()}}
+        texts = {{
+            path: text
+            for p in files
+            if p.is_file()
+            for path, text in inside(str(p), p.read_bytes())
+        }}
         found = [
             {{
                 "rule_id": "private-key" if b"KEY" in text else "token",
-                "match": {{}} if p.suffix == ".p12" else {{"fingerprint": "b1"}},
-                "location": {{"path": str(p), "start_line": 2}},
+                "match": {{}} if p.endswith(".p12") else {{"fingerprint": "b1"}},
+                "location": {{"path": p, "start_line": 2}},
             }}
             for p, text in texts.items()
             if b"TOKEN = " in text and plan["finds_binary"]
@@ -111,6 +137,8 @@ if plan["osv_kept"] is not None:  # the list cannot be downloaded, but one is ke
     if not plan["osv_kept"]:
         sys.exit(127)
     print("Loaded PyPI local db from", plan["osv_kept"], file=sys.stderr)
+for path in plan["osv_loaded"]:  # the lists that the run used
+    print("Loaded Debian local db from", path, file=sys.stderr)
 results = []
 for path in [args[i + 1] for i, a in enumerate(args) if a == "--lockfile"]:
     packages = []
@@ -226,6 +254,8 @@ class CheckTests(Base):
             "config": "",
             "finds_binary": True,
             "osv_kept": None,
+            "osv_loaded": [],
+            "finds_in_archives": True,
             # By purl; another than E has a fix only in a later one, unless "+fix" ends it.
             "ecosystems": {},
         }
@@ -974,6 +1004,40 @@ class CheckTests(Base):
         self.plan(osv_kept="")
         self.assertEqual(self.run_check()[0], 2)
 
+    def test_the_download_time_of_a_kept_list_comes_from_its_stamp(self):
+        lists = self.base / "cache/osv/osv-scalibr"
+        debian, pypi = lists / "Debian/all.zip", lists / "PyPI/all.zip"
+        # osv-scanner leaves a list that did not change as it is, also its time.
+        for path, days in ((debian, 8), (pypi, 2)):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+            old = (datetime.now() - timedelta(days=days)).timestamp()
+            os.utime(path, (old, old))
+
+        def shown(out):
+            day = re.search(
+                r"the list of vulnerabilities is from ([-\d]+ [:\d]+);", out
+            )
+            self.assertIsNotNone(day, out)
+            return day[1]
+
+        start = datetime.now().replace(second=0, microsecond=0)
+        self.plan(osv_loaded=[str(debian)])
+        self.assertEqual(self.run_check()[0], 0)
+        # Then the download fails: the list is from the last download that worked.
+        self.plan(osv_kept=str(debian))
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        day = datetime.strptime(shown(out), "%Y-%m-%d %H:%M")
+        self.assertTrue(start <= day <= datetime.now(), out)
+        # Each list has its own stamp, and the oldest list counts. A list without one
+        # counts by its time, and a download that failed stamps nothing.
+        mtime = datetime.fromtimestamp(pypi.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        self.plan(osv_kept=str(pypi), osv_loaded=[str(debian)])
+        for _ in range(2):
+            code, out = self.run_check()
+            self.assertEqual((code, shown(out)), (0, mtime), out)
+
     def test_a_requirements_file_without_the_packages_they_bring(self):
         said = "  requirements.txt: only the packages that it names were checked, not"
         self.assertIn(said, self.run_check()[1])
@@ -1028,6 +1092,26 @@ class CheckTests(Base):
         )
         self.assertIn(said, out)
         self.assertIn("The Linux distribution of the image has these fixes", out)
+
+    def test_the_fixed_control_of_a_distribution_is_not_taken_for_waiting(self):
+        # The planted package of the distribution has vulnerabilities that its release
+        # fixed. When they all look unfixed, so would every other one: that is an error.
+        for kind, purl, release in (
+            ("deb", "pkg:deb/debian/glibc@2.36-9?distro=debian-12", "Debian:12"),
+            ("apk", "pkg:apk/alpine/musl@1.2.3-r4?distro=alpine-3.17", "Alpine:v3.17"),
+        ):
+            with self.subTest(kind=kind):
+                control = supply_chain.KNOWN_BAD[kind]
+                parts = [[purl, "requirements.txt"], ALPHA]
+                self.plan(parts=parts, ecosystems={control: release})
+                code, out = self.run_check()
+                self.assertEqual(code, 2, out)
+                said = f"ERROR: the vulnerability check found no fix for {control}, "
+                self.assertIn(said, out)
+                self.plan(parts=parts, ecosystems={control: f"{release}+fix"})
+                code, out = self.run_check()
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("ERROR", out)
 
     def test_malware_has_its_own_advice(self):
         groups = [{"ids": ["MAL-1", "GHSA-1"], "max_severity": ""}]
@@ -1212,7 +1296,7 @@ class CheckTests(Base):
                 self.assertIn("publishable key? Then add its fingerprint to .bett", out)
         # What a build and a compiled program always contain is no secret.
         self.write("../made/manifest.json", 'TOKEN = "UNSURE"')
-        self.write("../made/program", "\0ELF TOKEN = KEY")
+        self.write("../made/program", "\x7fELF\0 TOKEN = KEY")
         made = str(self.base / "made")
         self.assertEqual(self.run_check("--artifact", made)[0], 0)
         self.write("../made/server.pem", "TOKEN = KEY")
@@ -1232,8 +1316,92 @@ class CheckTests(Base):
         code, out = self.run_check("--artifact", whole)
         self.assertEqual(code, 0, out)
         self.assertIn(f"Secrets in {whole}: 0 found", out)
+
+    def image(self, name, files):
+        """An image as `docker save` writes it: each layer is a compressed tar."""
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w:gz") as tar:
+            for path, data in files.items():
+                info = tarfile.TarInfo(path)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha256(layer.getvalue()).hexdigest()
+        with tarfile.open(self.base / name, "w") as tar:
+            for path, data in (
+                (f"blobs/sha256/{digest}", layer.getvalue()),
+                ("index.json", b"{}"),
+            ):
+                info = tarfile.TarInfo(path)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return digest
+
+    def test_in_a_folder_or_docker_archive_only_a_program_hides_a_key(self):
+        # A program that reads keys has the lines around one; another binary file can
+        # hold a real key. The output names what it left out.
+        pe = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0"
+        files = {
+            "bin/tool": b"\x7fELF\0 TOKEN = KEY",
+            "bin/tool.exe": pe + b"\0 TOKEN = KEY",
+            "bin/tool-mac": b"\xcf\xfa\xed\xfe\0 TOKEN = KEY",
+            "data/key.bin": b"\0\0 TOKEN = KEY",
+        }
+        for path, data in files.items():
+            (self.base / "made" / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.base / "made" / path).write_bytes(data)
+        digest = self.image("image.tar", files)
+        for artifact, inside in (
+            (str(self.base / "made"), ""),
+            ("docker-archive:../image.tar", f"image.tar!blobs/sha256/{digest}!"),
+        ):
+            with self.subTest(artifact=artifact):
+                code, out = self.run_check("--artifact", artifact)
+                self.assertEqual((code, out.count("FAILED")), (1, 1), out)
+                said = f"FAILED: secret in the artifact: private-key in {inside}data/"
+                self.assertIn(said, out)
+                for path, kind in (
+                    ("bin/tool", "ELF"),
+                    ("bin/tool.exe", "PE"),
+                    ("bin/tool-mac", "Mach-O"),
+                ):
+                    said = (
+                        f"  left out: private-key in {inside}{path}: a program ({kind})"
+                    )
+                    self.assertIn(said, out)
+
+    def test_an_image_in_a_docker_archive_is_searched_for_secrets(self):
+        # A program that can read keys contains the lines around a key.
+        program = {"usr/lib/libssl.so": b"\x7fELF\0 TOKEN = KEY"}
+        self.image("clean.tar", {"app/main.py": b"print()", **program})
+        digest = self.image("leak.tar", {"app/settings.py": b'TOKEN = "x"', **program})
+        sbom = self.base / "sbom.cdx.json"
+        for kind in ("docker-archive", "oci-archive"):
+            with self.subTest(kind=kind):
+                artifact = f"{kind}:{self.base / 'clean.tar'}"
+                code, out = self.run_check("--artifact", artifact)
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"Secrets in {artifact}: 0 found", out)
+                self.assertIn("usr/lib/libssl.so: a program (ELF), which has the", out)
+                # A path is taken from here, though Syft runs in another folder.
+                code, out = self.run_check(
+                    "--artifact", f"{kind}:../leak.tar", "--sbom", str(sbom)
+                )
+                self.assertEqual(code, 1, out)
+                source = json.loads(sbom.read_text())["source"]
+                self.assertEqual(source, f"{kind}:{self.base / 'leak.tar'}")
+                said = f"token in leak.tar!blobs/sha256/{digest}!app/settings.py:2, "
+                self.assertIn(f"FAILED: secret in the artifact: {said}", out)
+                self.assertEqual(out.count("FAILED"), 1, out)
+        # The scan has to find a token that is planted in a layer.
+        self.plan(finds_in_archives=False)
+        code, out = self.run_check("--artifact", "docker-archive:../clean.tar")
+        self.assertEqual(code, 2, out)
+        said = "ERROR: the secret scan did not find a token in a layer of an image"
+        self.assertIn(said, out)
+        # An image by its name is not searched, and the output says so.
+        self.plan()
         out = self.run_check("--artifact", "docker:app")[1]
-        said = "docker:app is no file or folder, so not searched for secrets"
+        said = "docker:app is not searched for secrets. Only an image in a file is: "
         self.assertIn(said, out)
 
     def test_values_of_the_env_files_in_an_artifact(self):
@@ -1885,6 +2053,25 @@ class HookTests(Base):
         self.assertIn(
             "chmod +x scripts/check", supply_chain._check_command(self.repo)[1]
         )
+
+    def test_a_script_that_runs_checks_new_languages_too(self):
+        # A check of such a project can run only the tools of its languages.
+        for text in (
+            "Invoke-ScriptAnalyzer -Path . -Recurse -EnableExit\n",
+            "Invoke-Pester -CI\n",
+            "hadolint Dockerfile\n",
+            "bicep build main.bicep\n",
+            "bicep lint main.bicep\n",
+            "blood check\n",
+            "blood test\n",
+        ):
+            with self.subTest(text=text):
+                self.write("scripts/check.ps1", text)
+                expected = ("pwsh -NoProfile -File scripts/check.ps1 -Full", "")
+                self.assertEqual(supply_chain._check_command(self.repo), expected)
+        self.write("scripts/check.ps1", "az deployment group create -f main.bicep\n")
+        none = "there is no command for all checks"
+        self.assertIn(none, supply_chain._check_command(self.repo)[1])
 
     def test_a_different_hook_stays(self):
         self.check_file("scripts/check", "#!/bin/sh\n", 0o755)

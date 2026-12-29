@@ -36,6 +36,9 @@ MAX_OUTPUT = 20_000_000  # bytes of one Git command; what has more is not looked
 MAX_NAMES = 400  # of each kind that a change removes
 MAX_LINES = 5000  # of the documentation that can name one of them
 MAX_PLACES = 5
+# Of what `_look` notes. A note of another version is no `before` for what a change
+# brought: 2 adds the checks of whitespace and links, and Bicep, Dockerfile and Blood.
+LOOK_VERSION = 2
 LONG_LINE = 2000  # characters; such a line is generated
 SPECIAL_RE = re.compile(r"[\\.*+?(){}\[\]|^$]")  # in the patterns of `git grep -E`
 
@@ -830,11 +833,12 @@ def _look(
     }
     listed = scan["listed_tools"](root)
     rows = {row["tool"] for row in listed or ()}
-    main = scan["_main_languages"](files, scan["LINTERS"])
+    main = scan["_main_languages"](files, scan["LINTERS"], root=root)
     missing = scan["missing_checks"](root, files, found, places, seen)[0]
     linters = {f"linter for {language}" for language in main} - {*missing}
     unlisted = [need for need in needs if rows.isdisjoint(need.split(" or "))]
     return {
+        "version": LOOK_VERSION,
         "languages": dict(scan["_languages"](files)),
         "main_languages": main,
         "manifests": {item["kind"]: item["path"] for item in reversed(found)},
@@ -899,7 +903,7 @@ def _new_needs(
 ) -> list[Item]:
     items = []
     touched = _touched(state)  # what others committed since then is not this change
-    written = {scan["LANGUAGE_OF"].get(splitext(path)[1].lower()) for path in touched}
+    written = {scan["language_of"](PurePosixPath(path)) for path in touched}
     for name in now["missing_checks"]:
         language = name.partition(" for ")[2]
         grew = now["languages"].get(language, 0) > before["languages"].get(language, 0)
@@ -1008,7 +1012,7 @@ def _linter_settings(scan: dict[str, Any], here: set[str]) -> dict[str, str]:
 
 def _languages_left(scan: dict[str, Any], state: State, files: set[str]) -> set[str]:
     """The languages of these files, also of notebooks and scripts without a suffix."""
-    left = {scan["LANGUAGE_OF"].get(splitext(path)[1]) for path in files}
+    left = {scan["language_of"](PurePosixPath(path)) for path in files}
     if any(path.endswith(".ipynb") for path in files):
         left.add("Python")
     for place in state.grep(["#!"], ["."]) or []:
@@ -1025,7 +1029,7 @@ def _leftovers(
     touched, here = _touched(state), state.files()
     if not state.staged:
         here = {path for path in here if os.path.lexists(state.root / path)}
-    removed = {scan["LANGUAGE_OF"].get(splitext(path)[1]) for path in touched - here}
+    removed = {scan["language_of"](PurePosixPath(path)) for path in touched - here}
     settings = _linter_settings(scan, here)
     if removed - {None}:
         files = here - settings.keys() - {"scripts/supply_chain.py"}
@@ -1192,7 +1196,7 @@ def gaps(root: Path, staged: bool, before: dict[str, Any] | None) -> list[Item]:
     # In a merge nearly all of it is the work of others.
     merging = _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
     now = _look(scan, state, _files(scan, state)) if before and not merging else {}
-    if now and before and before.keys() >= now.keys():  # it is from this version
+    if now and before and before.get("version") == now["version"]:
         if not before.get("new"):  # else `new_project` names everything
             items += _new_needs(scan, state, before, now)
         items += _leftovers(scan, state, before, now)

@@ -43,8 +43,11 @@ ty() { :; }
 ruff check .
 ty check
 python3 -B -m unittest
+python3 scripts/check_text.py whitespace
+python3 scripts/check_text.py links
 [ "$1" != --full ] || python3 -c 1
 """,
+    "scripts/check_text.py": "",
     "scripts/supply_chain.py": "KNOWN_BAD = {}  # --worktree\n",
     ".githooks/pre-push": """#!/bin/sh -e
 python3 scripts/supply_chain.py
@@ -1180,7 +1183,8 @@ class StepTests(StepBase):
         self.assertEqual(step["step"], "stage")
         self.assertIn("ENVIRONMENT.md", "\n".join(step["notes"][1:]))
 
-    def test_checks_that_outdate_each_other_are_repeated_once(self) -> None:
+    def test_rewriting_check_named(self) -> None:
+        """Checks that change a file which the other reads outdate each other forever."""
         self.new("task", "one", "two")
         self.change()
         write = "import time; open('stamp.txt', 'w').write(str(time.time_ns()))"
@@ -1190,13 +1194,21 @@ class StepTests(StepBase):
         self.sh("git add stamp.txt && git commit -qm stamp")
         for criterion in ("c1", "c2"):
             self.sh(f"{run} {criterion} --json -- {check} {criterion}")
-        for _ in range(3):
-            self.assertEqual(self.step()["step"], "repeat")
-            self.sh(f"{run} --again --json")
-        for _ in range(2):
-            self.assertEqual(self.step()["step"], "record")
-        done = self.follow()
-        self.assertIn("Files changed after some checks ran", "\n".join(done["do"]))
+        self.assertEqual(self.step()["step"], "repeat")
+        said = self.sh(f"{run} --again")
+        self.assertIn("NEXT STEP: stop the checks from changing what the others", said)
+        step = self.step()
+        self.assertEqual(step["step"], "rewrites")
+        self.assertIn(
+            "the check of c1 changed stamp.txt while it ran, and that outdates c2",
+            step["do"][0],
+        )
+        self.assertIn("run task <id> --reads '<glob>' -- <command>`", step["do"][1])
+        self.assertIn("set task <id> blocked", step["do"][2])
+        # A check that says what it reads is no longer outdated by the other one.
+        for criterion in ("c1", "c2"):
+            self.sh(f"{run} {criterion} --reads app.py -- {check} {criterion}")
+        self.assertEqual(self.step()["step"], "record")
 
     def test_checks_that_are_proven_one_at_a_time_all_come_back(self) -> None:
         self.new("task", *"abcde")
@@ -1215,7 +1227,7 @@ class StepTests(StepBase):
         self.sh(f"{run} c5 -- {check} 5")
         self.assertEqual(self.step()["step"], "record")
 
-    def test_checks_that_outdate_now_more_and_now_less_come_to_an_end(self) -> None:
+    def test_checks_that_outdate_now_more_and_now_less_are_named(self) -> None:
         self.new("task", "one", "two", "three")
         self.change()
         self.write("a.txt", "0\n")
@@ -1230,8 +1242,11 @@ class StepTests(StepBase):
         while (step := self.step())["step"] == "repeat" and len(left) < 9:
             left.append(step["do"][0].count("c", step["do"][0].index("(")))
             self.sh(f"{run} --again --json")
-        self.assertEqual(left, [1, 2, 1])
-        self.assertEqual(step["step"], "record")
+        self.assertEqual(left, [1])
+        self.assertEqual(step["step"], "rewrites")
+        self.assertIn(
+            "of c1 changed a.txt while it ran, and that outdates c2, c3", step["do"][0]
+        )
 
     def test_every_outdated_check_is_repeated(self) -> None:
         self.new("task", "one", "two")
@@ -1884,6 +1899,158 @@ TASKS = (
 )
 
 
+class RepeatTests(StepBase):
+    """Checks that ran before the last change: repeated as often as needed, and the slow
+    ones once, after the review."""
+
+    RUN = f"{SKILLS}/agentic-code-qa/contract.py run task"
+
+    def counter(self, name: str) -> str:
+        """A check that counts its runs in a file outside the repository."""
+        count = self.tmp / f"{name}.count"
+        script = self.tmp / f"{name}.py"
+        script.write_text(
+            f"from pathlib import Path\ncount = Path({str(count)!r})\n"
+            "count.write_text(str(int(count.read_text()) + 1) if count.exists() else '1')\n"
+        )
+        return f"{shlex.quote(sys.executable)} -B {shlex.quote(str(script))}"
+
+    def count(self, name: str) -> int:
+        return int((self.tmp / f"{name}.count").read_text())
+
+    def slow(self, *criteria: str) -> None:
+        """Let the recorded runs of these criteria have taken two minutes."""
+        name = next((self.repo / ".prime/agent/contracts").glob("*-task.json")).name
+        runs = self.sh(f"git rev-parse --git-path prime-agent-contract/{name}")
+        path = self.repo / runs.strip()
+        stored = json.loads(path.read_text())
+        for criterion in criteria:
+            stored[criterion]["seconds"] = 120.0
+        path.write_text(json.dumps(stored) + "\n")
+
+    def in_a_row(self) -> int:
+        """The most times that the same step came one after another."""
+        most, times = 0, 0
+        for number, step in enumerate(self.seen):
+            times = times + 1 if number and self.seen[number - 1] == step else 1
+            most = max(most, times)
+        return most
+
+    def drive(self, verdicts: list[str], after_approval: str = "") -> dict:
+        """Do what the steps say, with these verdicts. `after_approval` is a file that
+        changes right after the first approval."""
+        for _ in range(30):
+            step = self.step("--contract", "task")
+            if step["step"] == "done":
+                return step
+            commands = self.commands(step)
+            if step["step"] == "fix":
+                self.change(f"X = 4  # {len(verdicts)}\n")
+                commands = []
+            elif step["step"] == "review":
+                verdict = verdicts.pop(0)
+                commands = [
+                    commands[-1]
+                    .replace("<name>", "qa")
+                    .replace("approved|changes-requested", verdict)
+                    .replace("<what they checked and found>", "looked at it")
+                ]
+            for command in commands:
+                self.sh(command)
+            if step["step"] == "review" and verdict == "approved" and after_approval:
+                self.write(after_approval, "changed\n")
+                after_approval = ""
+        self.fail(f"no end: {self.seen}")
+
+    def test_outdated_same_in_guard_and_next_step(self) -> None:
+        self.new()
+        self.change()
+        self.sh(f"{self.RUN} c1 -- {sys.executable} -B -c 'import app'")
+        self.change("X = 3\n")
+        report = f"{SKILLS}/agentic-code-qa/contract.py report task --json"
+        gaps = json.loads(self.sh(report, expect=1))["gaps"]
+        self.assertEqual(len(gaps), 1, gaps)
+        self.assertIn("c1 was proven before these files changed: app.py", gaps[0])
+        # However often it comes, the step is to repeat it, as long as the gap is there.
+        for _ in range(4):
+            step = self.step()
+            self.assertEqual(step["step"], "repeat")
+            self.assertIn("run task --again` (c1).", step["do"][0])
+            self.assertNotIn("This same step came", "\n".join(step["notes"]))
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.judge(self.record("--worktree"), "approved")
+        self.assertIn(gaps[0], self.sh(f"{guard} finish --contract task", expect=1))
+
+    def test_slow_checks_after_review(self) -> None:
+        self.new()
+        self.change()
+        self.sh(f"{self.RUN} c1 -- {self.counter('slow')}")
+        self.slow("c1")
+        self.change("X = 3\n")
+        step = self.step()
+        self.assertEqual(step["step"], "record")
+        waits = "c1 was proven before the last changes, by checks that take a minute"
+        self.assertIn(waits, "\n".join(step["notes"]))
+        tree = self.record("--worktree")
+        step = self.step()
+        self.assertEqual(step["step"], "review")
+        self.assertIn(
+            "c1 ran before the last changes: their checks are slow", step["do"][1]
+        )
+        self.assertIn(waits, "\n".join(step["notes"]))
+        self.judge(tree, "approved")
+        step = self.step()
+        self.assertEqual(step["step"], "repeat")
+        self.assertIn("run task --again` (c1).", step["do"][0])
+        self.sh(self.commands(step)[0])
+        self.assertEqual(self.count("slow"), 2)
+        self.assertEqual(self.step()["step"], "record")
+        self.record("--worktree")
+        self.assertEqual(self.step("--contract", "task")["step"], "done")
+
+    def optimized_flow(self, after_approval: str = "") -> None:
+        """Edit, a fast and a slow check, a review with findings, a fix: the slow check
+        runs once more, after the approval."""
+        self.new("task", "the fast check passes", "the slow check passes")
+        self.change()
+        self.sh(f"{self.RUN} c1 -- {self.counter('fast')}")
+        self.sh(f"{self.RUN} c2 -- {self.counter('slow')}")
+        self.slow("c2")
+        self.change("X = 3\n")
+        step = self.step()
+        self.assertEqual(step["step"], "repeat")
+        self.assertIn(f"run task c1 -- {self.counter('fast')}`", step["do"][0])
+        self.seen.clear()
+        self.drive(["changes-requested", "approved"], after_approval)
+        self.assertEqual(self.count("slow"), 2, self.seen)
+        self.assertLess(self.in_a_row(), 3, self.seen)
+
+    def test_optimized_flow(self) -> None:
+        self.optimized_flow()
+        self.assertEqual(
+            self.seen,
+            [
+                "repeat",
+                "record",
+                "review",
+                "fix",
+                "repeat",
+                "record",
+                "review",
+                "repeat",
+                "record",
+                "done",
+            ],
+        )
+        self.assertEqual(self.count("fast"), 3)
+
+    def test_optimized_flow_with_changelog_after_it(self) -> None:
+        self.optimized_flow("CHANGELOG")
+
+    def test_optimized_flow_with_image_after_it(self) -> None:
+        self.optimized_flow("screen.png")
+
+
 class BeforeReviewTests(StepBase):
     """What the step before the snapshot for the review asks for."""
 
@@ -2256,6 +2423,65 @@ class PushTests(StepBase):
         ahead = self.sh("cd ../other && git rev-list --count up/main..HEAD")
         self.assertEqual(ahead, "1\n")
 
+    def test_hosted_ci_runs_only_when_asked(self) -> None:
+        self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        self.write(".github/workflows/by-hand.yml", "on: workflow_dispatch\n")
+        self.sh("git add -A && git commit -qm workflows")
+        first = self.committed()
+        hosted = f"{SKILLS}/version-control-workflows/hosted_ci.py"
+        said = "\n".join(first["do"])
+        self.assertIn(
+            "This push would start .github/workflows/ci.yml on GitHub. After it, the "
+            "command below cancels .github/workflows/ci.yml.",
+            said,
+        )
+        self.assertIn("or can it not tell (exit 2)? Ask the user before the push", said)
+        self.assertNotIn("by-hand.yml", said)
+        command = first["do"][-1]
+        self.assertTrue(command.startswith(f"`{hosted} check --remote up && "), command)
+        self.assertTrue(
+            command.endswith(
+                f" && git push up main && {hosted} stop HEAD --remote up`"
+            ),
+            command,
+        )
+        # The user wants hosted CI in this repository.
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\n- Wanted: hosted CI\n")
+        self.assertNotIn(
+            "hosted_ci.py", "\n".join(self.step("--contract", "task")["do"])
+        )
+        (self.repo / "ENVIRONMENT.md").unlink()
+        # This remote is not on GitHub, so both commands let the push go.
+        self.push(first)
+        self.assertTrue(self.pushed())
+
+    def test_hosted_ci_keep_only_the_workflow_that_the_task_needs(self) -> None:
+        self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        self.write(".github/workflows/release.yml", "on: [push]\njobs: {}\n")
+        self.sh("git add -A && git commit -qm workflows")
+        self.committed()
+        release = ".github/workflows/release.yml"
+        hosted = f"{SKILLS}/version-control-workflows/hosted_ci.py"
+        stop = f"{hosted} stop HEAD --remote up --keep {release}`"
+        for options in (("--hosted-ci", release), ()):  # it is remembered
+            step = self.step("--contract", "task", *options)
+            self.assertEqual(step["step"], "push")
+            self.assertTrue(step["do"][-1].endswith(f" && git push up main && {stop}"))
+            self.assertIn(
+                "the command below cancels .github/workflows/ci.yml and keeps "
+                f"{release}, which this task needs (`--hosted-ci`).",
+                step["do"][-2],
+            )
+        step = self.step("--contract", "task", "--hosted-ci", ".github/release.yml")
+        self.assertIn(
+            "`--hosted-ci` names .github/release.yml, which this push does not start",
+            step["do"][-2],
+        )
+        self.assertTrue(step["do"][-1].endswith("stop HEAD --remote up`"))
+        # This remote is not on GitHub, so both commands let the push go.
+        self.push(self.step("--contract", "task", "--hosted-ci", release))
+        self.assertTrue(self.pushed())
+
     def test_a_check_that_passed_on_these_files_is_not_repeated(self) -> None:
         self.add_check()
         self.write("ENVIRONMENT.md", ENVIRONMENT)
@@ -2400,7 +2626,9 @@ class PushTests(StepBase):
 
     def test_a_scan_that_only_hosted_ci_runs_comes_too_late(self) -> None:
         workflow = ".github/workflows/ci.yml"
-        self.write(workflow, "jobs:\n  a:\n    steps:\n      - run: gitleaks git\n")
+        # By hand, so that the push starts no hosted CI.
+        text = "on: workflow_dispatch\njobs:\n  a:\n    steps:\n      - run: gitleaks git\n"
+        self.write(workflow, text)
         self.sh("git add -A && git commit -qm ci")
         self.assertIn("supply_chain.py --commit", self.committed()["do"][-1])
         self.write("ENVIRONMENT.md", "Not wanted: secret scan (no reason)\n")
