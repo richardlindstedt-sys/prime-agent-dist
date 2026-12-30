@@ -170,9 +170,14 @@ DOCS_USED = "a project that used it may still exist"
 DOCS_NEW = "does not name its project, but is newer than 90 days"
 # What Python's tempfile makes for setup.sh, the programs in scripts and the skills.
 TEMPORARY = re.compile(
-    r"(?:prime-(?:agent-setup|check(?:-fixtures)?|ci|library|qa-bootstrap|release"
-    r"|supply-chain|tree|ui)|\.prime-(?:qa|security)-stage)-[a-z0-9_]{8}"
+    r"(?:prime-(?:agent-setup|agent-serena|agent-uv|agent-npm|agent-web"
+    r"|check(?:-fixtures)?|ci|contract|library|mirror|next|pipeline|qa-bootstrap"
+    r"|supply-chain|tree|ui)-[a-z0-9_]{8}"
+    r"|prime-release[.-][A-Za-z0-9_]{8}"  # tempfile and mktemp -d
+    r"|\.prime-(?:qa|security)-stage-[a-z0-9_]{8})"
 )
+# Folders that programs use directly, whatever TMPDIR says.
+SYSTEM_TEMPORARY = ("/tmp", "/var/tmp")  # noqa: S108 - only owned folders in them are touched
 TOOLS = (
     (
         re.compile(r"(cpython-\d+\.\d+)-ruff-.+"),
@@ -1672,13 +1677,11 @@ def clean_leftovers(root_path, home, tmp, *, delete=False, stopped=True):
             root_path + "/qa-tools", result, delete
         ),
     }
-    if tmp == "/tmp":  # noqa: S108 - only compared
-        # Local runs of the CI use this one, which has more space.
-        steps["large temporary folders"] = lambda: clean_temporary(
-            "/var/tmp",  # noqa: S108 - only owned folders in it are touched
-            result,
-            delete,
-        )
+    for folder in SYSTEM_TEMPORARY:
+        if folder != tmp:
+            steps[f"temporary folders in {folder}"] = lambda where=folder: (
+                clean_temporary(where, result, delete)
+            )
     if stopped:
         steps["subagent folders without a session"] = lambda: clean_families(
             root, root_path, result, delete

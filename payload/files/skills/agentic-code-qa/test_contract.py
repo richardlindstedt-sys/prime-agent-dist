@@ -819,6 +819,116 @@ class NewAddSetTests(Base):
         self.ok("--repo", str(self.repo), "add", "demo", "--criterion", "c")
         self.assertEqual([c["id"] for c in self.read(path)["criteria"]], ["c2", "c3"])
 
+    def _pushed_done(self, slug: str = "old") -> Path:
+        self.write("app.py", "x = 1\n")
+        commit_all(self.repo, "init")
+        remote = self.tmp / "remote.git"
+        git(self.tmp, "init", "-q", "--bare", str(remote))
+        git(self.repo, "remote", "add", "origin", str(remote))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        path = self.new(slug, "works")
+        self.set(slug, "c1", "passed")
+        self.ok("--repo", str(self.repo), "run", slug, "c1", "--", "test", "1")
+        commit_all(self.repo, slug)
+        git(self.repo, "push", "-q", "origin", "main")
+        return path
+
+    def test_new_prunes_finished_contracts_and_reports(self):
+        old = self._pushed_done()
+        out_dir = self.repo / ".git" / contract.OUTPUT_DIR / old.stem
+        self.assertTrue(out_dir.is_dir())
+        code, out, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "next",
+            "--title",
+            "Next",
+            "--criterion",
+            "works",
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Removed 1 finished contract(s):", out)
+        self.assertIn(f"{contract.CONTRACTS_DIR}/{old.name}", out)
+        self.assertFalse(old.exists() or out_dir.exists())
+        status = git(self.repo, "status", "--porcelain", "--", contract.CONTRACTS_DIR)
+        self.assertIn(f" D {contract.CONTRACTS_DIR}/{old.name}", status)
+        second = self.new("second", "works")
+        self.set("second", "c1", "passed")
+        commit_all(self.repo, "second")
+        git(self.repo, "push", "-q", "origin", "main")
+        code, out, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "third",
+            "--title",
+            "Third",
+            "--criterion",
+            "works",
+            "--json",
+        )
+        self.assertEqual(code, 0, out + err)
+        data = json.loads(out)
+        self.assertEqual(data["pruned"], [f"{contract.CONTRACTS_DIR}/{second.name}"])
+        self.assertFalse(second.exists())
+        self.assertTrue((self.repo / data["path"]).exists())
+
+    def test_new_does_not_prune_when_the_slug_exists(self):
+        old = self._pushed_done()
+        code, _, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "old",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("exists", err)
+        self.assertTrue(old.exists())
+
+    def test_new_warns_when_prune_fails(self):
+        with mock.patch.object(
+            contract, "cmd_prune", side_effect=contract.ContractError("boom")
+        ):
+            code, out, err = self.cli(
+                "--repo",
+                str(self.repo),
+                "new",
+                "demo",
+                "--title",
+                "T",
+                "--criterion",
+                "x",
+                "--json",
+            )
+        self.assertEqual(code, 0, out + err)
+        data = json.loads(out)
+        self.assertIn(
+            "warning: could not remove finished contracts: boom", data["warnings"]
+        )
+        self.assertTrue((self.repo / data["path"]).exists())
+
+    def test_new_warns_about_an_invalid_contract_while_pruning(self):
+        self.write(f"{contract.CONTRACTS_DIR}/2026-12-25-bad.json", "{")
+        code, out, err = self.cli(
+            "--repo",
+            str(self.repo),
+            "new",
+            "demo",
+            "--title",
+            "T",
+            "--criterion",
+            "x",
+            "--json",
+        )
+        self.assertEqual(code, 0, out + err)
+        data = json.loads(out)
+        self.assertTrue(any("invalid contract" in w for w in data["warnings"]))
+
 
 class ReportListTests(Base):
     def setUp(self):
@@ -1102,11 +1212,11 @@ class PruneTests(Base):
         open_ = self.new("open", "a")
         modified = self.done("modified")
         commit_all(self.repo)
-        git(self.repo, "push", "-q", "origin", "main")
         uncommitted = self.done("uncommitted")
         data = json.loads(modified.read_text(encoding="utf-8"))
         data["title"] = "Changed"
         modified.write_text(json.dumps(data), encoding="utf-8")
+        git(self.repo, "push", "-q", "origin", "main")
         dry = self.prune("--dry-run")
         self.assertEqual(
             dry["removed"], [".prime/agent/contracts/2026-12-25-committed.json"]
@@ -1203,7 +1313,7 @@ class PruneTests(Base):
         self.assertEqual(result["removed"], [])
         self.assertEqual(
             result["kept"][0]["reason"],
-            "HEAD is detached, so the push cannot be confirmed",
+            "HEAD is detached, so the branch cannot be confirmed",
         )
         # A new branch has no upstream, but the work of the old one is pushed.
         git(self.repo, "checkout", "-q", "-b", "feature", "main")
@@ -1227,6 +1337,126 @@ class PruneTests(Base):
         )
         data = json.loads(self.ok("--repo", str(fresh), "prune", "--json"))
         self.assertEqual(data["kept"][0]["reason"], "not committed in HEAD")
+
+    def test_prune_removes_output_logs_and_dry_run_keeps_them(self):
+        self.add_upstream()
+        path = self.done("logged")
+        self.ok("--repo", str(self.repo), "run", "logged", "c1", "--", "test", "1")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        self.assertTrue(out.is_dir())
+        dry = self.prune("--dry-run")
+        self.assertEqual(dry["removed"], [f"{contract.CONTRACTS_DIR}/{path.name}"])
+        self.assertEqual(dry["outputs"], [f"./.git/{contract.OUTPUT_DIR}/{path.stem}"])
+        self.assertTrue(out.is_dir())
+        result = self.prune()
+        self.assertEqual(result["removed"], dry["removed"])
+        self.assertFalse(out.exists() or path.exists())
+
+    def test_prune_after_commit_result_taken_by_later_commit(self):
+        self.add_upstream()
+        path = self.new("after", "works")
+        self.ok(
+            "--repo",
+            str(self.repo),
+            "add",
+            "after",
+            "--after-commit",
+            "--criterion",
+            "the release exists",
+        )
+        self.ok("--repo", str(self.repo), "run", "after", "c1", "--", "test", "1")
+        commit_all(self.repo, "work")
+        first = git(self.repo, "rev-parse", "HEAD").strip()
+        git(self.repo, "push", "-q", "origin", "main")
+        self.set("after", "c2", "passed", "the release exists")
+        self.write("app.py", "x = 1\n")  # the next task changes what c1 read
+        commit_all(self.repo, "next task")
+        git(self.repo, "push", "-q", "origin", "main")
+        report = self.report("after")
+        self.assertEqual((report["ok"], report["at_commit"]), (True, first))
+        result = self.prune()
+        self.assertEqual(result["removed"], [f"{contract.CONTRACTS_DIR}/{path.name}"])
+
+    def test_a_later_commit_that_changes_more_moves_the_commit(self):
+        self.add_upstream()
+        path = self.new("after", "works")
+        self.ok("--repo", str(self.repo), "run", "after", "c1", "--", "test", "1")
+        commit_all(self.repo, "work")
+        git(self.repo, "push", "-q", "origin", "main")
+        data = self.read(path)
+        data["title"] = "Changed"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        commit_all(self.repo, "edited")
+        later = git(self.repo, "rev-parse", "HEAD").strip()
+        report = self.report("after")
+        self.assertEqual(report["at_commit"], later)
+
+    def test_prune_without_a_remote_uses_the_commit(self):
+        path = self.done("local")
+        commit_all(self.repo)
+        dry = self.prune("--dry-run")
+        self.assertEqual(dry["removed"], [f"{contract.CONTRACTS_DIR}/{path.name}"])
+        self.assertTrue(path.exists())
+        result = self.prune()
+        self.assertEqual(result["removed"], dry["removed"])
+        self.assertFalse(path.exists())
+
+    def test_prune_keeps_detached_head_and_unpushed_remote(self):
+        path = self.done("detached")
+        commit_all(self.repo)
+        git(self.repo, "checkout", "-q", "--detach")
+        result = self.prune()
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(
+            result["kept"][0]["reason"],
+            "HEAD is detached, so the branch cannot be confirmed",
+        )
+        git(self.repo, "checkout", "-q", "main")
+        self.add_upstream()
+        unpushed = self.done("unpushed")
+        commit_all(self.repo)
+        result = self.prune("--dry-run")
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(
+            [item["path"] for item in result["kept"]],
+            [f"{contract.CONTRACTS_DIR}/{unpushed.name}"],
+        )
+        self.assertTrue(unpushed.exists())
+        self.assertFalse(path.exists())
+
+    def test_prune_does_not_follow_an_output_symlink(self):
+        self.add_upstream()
+        path = self.done("linked")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        out.parent.mkdir(parents=True, exist_ok=True)
+        target = self.tmp / "target"
+        target.mkdir()
+        (target / "keep").write_text("x", encoding="utf-8")
+        out.symlink_to(target)
+        result = self.prune()
+        self.assertEqual((result["removed"], result["outputs"]), ([], []))
+        self.assertIn("symbolic link", result["kept"][0]["reason"])
+        self.assertTrue(path.exists() and (target / "keep").exists())
+
+    def test_prune_keeps_the_contract_when_its_output_cannot_be_removed(self):
+        self.add_upstream()
+        path = self.done("stuck")
+        self.ok("--repo", str(self.repo), "run", "stuck", "c1", "--", "test", "1")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR
+        out.chmod(0o500)
+        try:
+            result = self.prune()
+        finally:
+            out.chmod(0o700)
+        self.assertEqual(result["removed"], [])
+        self.assertTrue(path.exists())
+        self.assertIn("could not remove its output folder", result["kept"][0]["reason"])
 
     def test_prune_outside_git_fails(self):
         plain = self.tmp / "plain"

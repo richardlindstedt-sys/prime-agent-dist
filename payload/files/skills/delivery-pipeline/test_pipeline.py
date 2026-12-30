@@ -539,7 +539,9 @@ class ProveTest(PipelineTest):
         bin_folder = self.temp / "bin"
         # A docker that knows one object of each kind of the copy's project.
         fake = f'#!/bin/sh\necho "$*" >> {log}\n'
-        fake += 'case "$*" in *" ls "*project=pipeline-*) echo "$1-1 $1-2";; esac\n'
+        fake += (
+            'case "$*" in *" ls "*project=prime-pipeline-*) echo "$1-1 $1-2";; esac\n'
+        )
         fake += 'case "$*" in "volume rm"*) exit 1;; esac\n'
         self.write({"docker": fake}, bin_folder)
         compose = "services: {}\nvolumes:\n  data:\n    name: shop-data\n"
@@ -557,7 +559,7 @@ class ProveTest(PipelineTest):
         # compose file, which can name a volume of the project itself.
         self.assertFalse([line for line in lines if line.startswith("compose")])
         project = lines[0].rpartition("project=")[2]
-        self.assertTrue(project.startswith("pipeline-"))
+        self.assertTrue(project.startswith("prime-pipeline-"))
         label = f"--quiet --filter label=com.docker.compose.project={project}"
         self.assertEqual(
             lines,
@@ -568,6 +570,8 @@ class ProveTest(PipelineTest):
                 "network rm network-1 network-2",
                 f"volume ls {label}",
                 "volume rm --force volume-1 volume-2",
+                f"image ls {label}",
+                "image rm --force image-1 image-2",
             ],
         )
         self.assertIn(

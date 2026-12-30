@@ -152,32 +152,32 @@
       "derived": true,
       "path": "files/skills/agentic-code-qa/SKILL.md",
       "role": "source",
-      "sha256": "03b7f9f06b42191edfba461d4b19fd4ec6fdbbbf77348b33bb6f27195b9c9cac",
+      "sha256": "3dd1a093e95737b8b147589971dd3bf452bd0b169c6d0fbef7f6677dc23cede2",
       "source": "~/.prime/agent/skills/agentic-code-qa/SKILL.md",
       "source_sha256": "a3a14500fc91c103375f79a019b4b42800ad7cce78191fc067a3c946c581a135"
     },
     {
       "path": "files/skills/agentic-code-qa/contract.py",
       "role": "source",
-      "sha256": "cb33943de8e7a7d13daa44486b0c032a52a85093c1f3f5b89bc16a771422408e",
+      "sha256": "2716d703bb4b0ceaa10c885754330ca35f6f7f0aa8e8584df25310781547ec9f",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_contract.py",
       "role": "source",
-      "sha256": "4ca9b64288016926ccbc89a92173aec7e71d0c304f2878ceb8065d8dbda13ee3",
+      "sha256": "7763b98068632513c111b67715dd56fc07f34cf20e2302e51eabbe95f0fbf4d1",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "c239aa4d78630368afd9b60982edef1553ed90f789f4204b2bd1886df17987d6",
+      "sha256": "c7c6ccc0d9ab69982cebc4fb702173298d01d84c7dbb217911b02367d22e1666",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "b3ea787b30a16e486d34e93d26ae9258360edd4a4b33032c0de3b92898c998d3",
+      "sha256": "25dae5259767c4a54591e38e66e13c0cf7c2da0b28bac8cc70244867e0fdcff8",
       "source": "project-authored"
     },
     {
@@ -278,13 +278,13 @@
     {
       "path": "files/skills/delivery-pipeline/pipeline.py",
       "role": "source",
-      "sha256": "218454ebd9b12c76a27125772fe1757050565e51cebb9974cb8228983facd1ed",
+      "sha256": "314aebe6f9ba56f532599120d28b4abf35d56c2228fdd55e0b6aa100ea1db596",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/test_pipeline.py",
       "role": "source",
-      "sha256": "ba74f85c2197d235f21502c2992ae1c4aadd1d2cb04ef25f60c7b6fcb082120e",
+      "sha256": "910d9c721eb2e8de517e0b39d51bce2fec243ec63579d6f80209d92cc393b254",
       "source": "project-authored"
     },
     {

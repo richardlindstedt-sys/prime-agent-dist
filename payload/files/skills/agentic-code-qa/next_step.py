@@ -446,10 +446,6 @@ def start(root: Path, until: str, slug: str = "<slug>") -> Step:
         "effects that are hard to undo: have `project-planner` write a plan and "
         "`independent-plan-reviewer` review it.",
     ]
-    if until != "finish":
-        do.append(
-            f"Remove contracts that are finished and pushed: `{CONTRACT_CMD} prune`"
-        )
     do += _goal_and_contract(until, slug, _new_project(root, found["git"] is not None))
     return Step(
         "start",
@@ -1116,7 +1112,7 @@ def _form_notes(task: Task) -> list[str]:
     ]
     if not names:
         return []
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(prefix="prime-next-") as folder:
         old = Path(folder)
         for name in names:
             if text := _git(root, "cat-file", "blob", f"HEAD:{name}"):

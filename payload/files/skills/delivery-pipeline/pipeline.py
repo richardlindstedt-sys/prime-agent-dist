@@ -229,7 +229,7 @@ def files_tree():
     objects = git(ROOT, "rev-parse", "--git-path", "objects")
     if objects is None:
         return None
-    with tempfile.TemporaryDirectory(prefix="check-") as folder:
+    with tempfile.TemporaryDirectory(prefix="prime-check-") as folder:
         (Path(folder) / "objects").mkdir()
         variables = {
             "GIT_INDEX_FILE": str(Path(folder) / "index"),
@@ -2791,7 +2791,8 @@ class Proof:
 
     def remove_containers(self) -> None:
         """Remove what docker compose made for the copy: only what has the label of the
-        copy's own project. A volume with a fixed name keeps the label of its project."""
+        copy's own project. A volume with a fixed name keeps the label of its project,
+        and an image built for it has the label too."""
         if not shutil.which("docker") or not _has_compose(self.copy):
             return
         label = f"label=com.docker.compose.project={self.env['COMPOSE_PROJECT_NAME']}"
@@ -2800,6 +2801,7 @@ class Proof:
             ("container", ("ls", "--all"), ("rm", "--force", "--volumes")),
             ("network", ("ls",), ("rm",)),
             ("volume", ("ls",), ("rm", "--force")),
+            ("image", ("ls",), ("rm", "--force")),
         ):
             ids = (
                 self.docker(kind, *listed, "--quiet", "--filter", label) or ""
@@ -3044,7 +3046,9 @@ def prove(root: Path, is_git: bool) -> int:
     print(
         f"Running `{command}` in a copy of the project, then with one mistake at a time."
     )
-    temp = tempfile.TemporaryDirectory(prefix="pipeline-", ignore_cleanup_errors=True)
+    temp = tempfile.TemporaryDirectory(
+        prefix="prime-pipeline-", ignore_cleanup_errors=True
+    )
     try:
         copy = Path(temp.name).resolve() / root.name
         _copy(root, copy)

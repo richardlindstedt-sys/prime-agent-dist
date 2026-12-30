@@ -952,7 +952,14 @@ class StepTests(StepBase):
         again = re.findall(r"next_step\.py ([^`]+)`", done["do"][0])[0]
         self.sh("git add NEW.md")
         self.follow(*shlex.split(again), files="NEW.md")
-        self.assertEqual(self.sh("git show --format= --name-only"), "NEW.md\n")
+        # With no remote the finished contract is pruned in the next commit.
+        self.assertEqual(
+            self.sh("git show --format= --name-only"),
+            ".prime/agent/contracts/2026-12-30-task.json\nNEW.md\n",
+        )
+        self.assertFalse(
+            (self.repo / ".prime/agent/contracts/2026-12-30-task.json").exists()
+        )
 
     def test_code_that_was_left_out_opens_the_contract_again(self) -> None:
         for slug, proof in (
@@ -1878,7 +1885,7 @@ class StepTests(StepBase):
         self.assertEqual(step["step"], "start")
         text = "\n".join(step["do"])
         self.assertIn("contract.py new log-in --until commit --from", text)
-        self.assertIn("contract.py prune", text)
+        self.assertNotIn("contract.py prune", text)
         self.assertTrue(step["then"].endswith("--contract <slug> --until commit"))
         self.write(".prime/agent/contracts/2026-01-01-bad.json", "{")
         err = io.StringIO()

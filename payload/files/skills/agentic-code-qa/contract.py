@@ -1770,10 +1770,21 @@ def cmd_new(
     _refuse_symlinked_dir(repo)
     similar = similar_tasks(repo, slug, today)
     repo.contracts_dir.mkdir(parents=True, exist_ok=True)
+    pruned: list[str] = []
     with locked(repo):
         existing = [n for n in worktree_names(repo) if _slug_of(n) == slug]
         if existing:
             raise ContractError(f"a contract for slug {slug!r} exists: {existing[0]}")
+        if repo.is_git:
+            try:
+                found = cmd_prune(repo, False)
+                pruned = found.data["removed"]
+                warnings += [
+                    f"warning: invalid contract {item['path']}: {item['error']}"
+                    for item in found.data["invalid"]
+                ]
+            except ContractError as exc:
+                warnings.append(f"warning: could not remove finished contracts: {exc}")
         write_contract(repo.contracts_dir / name, contract)
     warnings += _review_warnings(contract["criteria"])
     warnings += _uncovered_warnings(contract, slug) + _similar_note(similar)
@@ -1791,12 +1802,16 @@ def cmd_new(
             "with the work, so fix the ignore rule"
         )
     text = [f"Created {_rel(name)}", *_criterion_lines(contract["criteria"], "")]
+    if pruned:
+        text.append(f"Removed {len(pruned)} finished contract(s):")
+        text += [f"  {path}" for path in pruned]
     if proofs:
         last = [c["id"] for c in contract["criteria"][-len(proofs) :]]
         text.append(
             f"{' and '.join(last)} come last: they prove the checks on the final files."
         )
     data = {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract}
+    data["pruned"] = pruned
     data["similar"] = similar
     return Result(0, data, "\n".join(text), warnings)
 
@@ -2972,16 +2987,43 @@ def _not_taken(
     }
 
 
+def _without_after(contract: dict[str, Any]) -> dict[str, Any]:
+    """The contract without the results of the criteria that only a step after its
+    commit can prove."""
+    criteria = [
+        c | {"status": "", "evidence": ""} if is_after_commit(c) else c
+        for c in contract["criteria"]
+    ]
+    return contract | {"criteria": criteria}
+
+
 def _commit_of(repo: Repo, name: str) -> str:
     """The commit that has the contract as it is now, but for the results of what came
-    after it, or ""."""
+    after it, or "".
+
+    A later commit that only records those results does not move the commit: the
+    contract stays judged where its task ended, not at the next task's commit."""
     rel = _rel(name)
     then = _git(repo.root, "rev-parse", "-q", "--verify", f"HEAD:{rel}").stdout.strip()
     if not then or (
         then != _worktree_blob(repo, rel) and not changed_after_commit(repo, name)
     ):
         return ""
-    return _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout.strip()
+    try:
+        now = _without_after(load_contract(repo.contracts_dir / name, rel))
+    except ContractError:
+        return ""
+    commits = _git(repo.root, "log", "--format=%H", "HEAD", "--", rel).stdout.split()
+    found = ""
+    for commit in commits:
+        blob = _git(repo.root, "cat-file", "blob", f"{commit}:{rel}").stdout
+        try:
+            if _without_after(_load_text(blob, rel)) != now:
+                break
+        except ContractError:
+            break
+        found = commit
+    return found
 
 
 @dataclass
@@ -3536,14 +3578,7 @@ def changed_after_commit(repo: Repo, name: str) -> bool:
     except ContractError:
         return False
 
-    def without_results(contract: dict[str, Any]) -> dict[str, Any]:
-        criteria = [
-            c | {"status": "", "evidence": ""} if is_after_commit(c) else c
-            for c in contract["criteria"]
-        ]
-        return contract | {"criteria": criteria}
-
-    return then != now and without_results(then) == without_results(now)
+    return then != now and _without_after(then) == _without_after(now)
 
 
 def _committed(repo: Repo, name: str) -> str:
@@ -3565,7 +3600,7 @@ def _files_at(repo: Repo, commit: str) -> Generator[Path, None, None]:
     proc = _git(repo.root, "ls-tree", "-r", "-z", commit, "--", *where)
     if proc.returncode != 0:
         raise ContractError(f"git ls-tree {commit} failed: {proc.stderr.strip()}")
-    with tempfile.TemporaryDirectory(prefix="contract-") as folder:
+    with tempfile.TemporaryDirectory(prefix="prime-contract-") as folder:
         for entry in filter(None, proc.stdout.split("\0")):
             meta, _, path = entry.partition("\t")
             mode, kind, blob = meta.split(" ")
@@ -3720,8 +3755,28 @@ def _on_a_remote(repo: Repo, rel: str) -> bool:
     return bool(last and _git(repo.root, "for-each-ref", *options).stdout.strip())
 
 
+def _has_remote(repo: Repo) -> bool:
+    """Whether the repository has a remote; a failing Git command is an error."""
+    proc = _git(repo.root, "remote")
+    if proc.returncode != 0:
+        raise ContractError(f"git remote failed: {proc.stderr.strip()}")
+    return bool(proc.stdout.strip())
+
+
+def _output_problem(path: Path) -> str | None:
+    """Why the output folder of a contract cannot be removed safely, else None."""
+    if path.is_symlink():
+        return "its output folder is a symbolic link; not followed"
+    if path.parent.is_symlink():
+        return "the folder of its output folder is a symbolic link; not followed"
+    if path.exists() and not path.is_dir():
+        return "its output folder is not a directory"
+    return None
+
+
 def cmd_prune(repo: Repo, dry_run: bool) -> Result:
-    """Delete finished contracts whose final commit is committed and pushed."""
+    """Delete finished contracts whose final commit is committed and pushed, with
+    their local records and output folders."""
     if not repo.is_git:
         raise ContractError("prune needs a Git repository")
     valid, invalid = _scan(repo)
@@ -3732,6 +3787,7 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
     remote = None
     if upstream and _rev_exists(repo, upstream):
         remote = _tree_blobs(repo, upstream)
+    has_remote = _has_remote(repo)
     judged = {name: verdict(repo, name, c) for name, c in valid}
     done = [name for name, _ in valid if judged[name][0]]
     work: dict[str, str] = {}
@@ -3762,7 +3818,9 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
         elif index.get(rel) != head[rel]:
             reason = "staged copy differs from HEAD"
         elif branch is None:
-            reason = "HEAD is detached, so the push cannot be confirmed"
+            reason = "HEAD is detached, so the branch cannot be confirmed"
+        elif not has_remote:
+            pass  # no remote: the commit is where the task ends
         elif upstream is None:
             if not _on_a_remote(repo, rel):
                 reason = "the branch has no upstream, and no remote branch has it"
@@ -3772,17 +3830,42 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
             reason = f"not in {upstream} with the same content"
         if reason:
             kept.append({"path": rel, "reason": reason})
+            continue
+        output = _runs_path(repo, Path(rel).stem, OUTPUT_DIR)
+        if problem := _output_problem(output):
+            kept.append({"path": rel, "reason": problem})
         else:
-            removed.append(rel)
-    if not dry_run:
-        for rel in removed:
-            (repo.root / rel).unlink()
+            removed.append((rel, output if output.is_dir() else None))
+    if dry_run:
+        deleted = [rel for rel, _ in removed]
+        outputs = [out for _, out in removed if out is not None]
+    else:
+        deleted, outputs = [], []
+        for rel, output in removed:
+            if output is not None:
+                try:
+                    shutil.rmtree(output)
+                except OSError as exc:
+                    kept.append(
+                        {
+                            "path": rel,
+                            "reason": "could not remove its output folder: "
+                            f"{exc.strerror or exc}",
+                        }
+                    )
+                    continue
+                outputs.append(output)
+            (repo.root / rel).unlink(missing_ok=True)
             for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR, SEEN_DIR):
                 _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
+            deleted.append(rel)
+    removed = deleted
+    shown = [portable(repo, str(out)) for out in outputs]
     open_count = len(valid) - len(done)
     verb = "Would remove" if dry_run else "Removed"
     lines = [f"{verb} {len(removed)} finished contract(s)."]
     lines += [f"  {rel}" for rel in removed]
+    lines += [f"  output {path}" for path in shown]
     if removed and not dry_run:
         lines.append("Stage these deletions with the current task's changes.")
     lines += [f"Kept {item['path']}: {item['reason']}" for item in kept]
@@ -3799,6 +3882,7 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
             "ok": not invalid,
             "dry_run": dry_run,
             "removed": removed,
+            "outputs": shown,
             "kept": kept,
             "open": open_count,
             "possibly_abandoned": abandoned,
