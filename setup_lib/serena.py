@@ -7,10 +7,12 @@ continues. `start_serena.py` of the code-navigation skill starts it. The web
 servers (web.py) are installed the same way, with `environment` and `download`.
 
 Serena installs some language servers itself at their first use, in whatever
-version npm or the PowerShell Gallery has then. language-servers.json pins them:
-setup installs each one whose programs are there (node and npm, or pwsh) into the
-folder where Serena looks, and marks the folder with the hash of its pin.
-start_serena.py serves these languages only once that mark is there.
+version npm, the PowerShell Gallery or GitHub has then. language-servers.json
+pins them: setup installs each one whose programs are there (node and npm, or
+pwsh) into the folder where Serena looks, and marks the folder with the hash of
+its pin. PowerShell Editor Services is installed before PSScriptAnalyzer, which
+lives inside its folder. start_serena.py serves these languages only once that
+mark is there.
 Serena runs Pyright with uvx, which would get it from PyPI, and the PyPI package
 downloads Pyright from npm; start_serena.py runs the pinned one in its place.
 Pyright always gets a pinned Node.js of its own (NODE), which installs and runs it
@@ -36,7 +38,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-from . import core, version
+from . import core, offline, safe_tar, version
 
 
 SOURCE = Path(__file__).resolve().parent.parent / "serena"
@@ -46,6 +48,7 @@ FOLDER = ".local/share/prime-agent-serena"
 # Where Serena keeps the language servers, with SERENA_HOME=<FOLDER>/home.
 STATIC = "home/language_servers/static"
 PYTHON = ">=3.12,<3.14"
+BUNDLED_PYTHON = "3.13"
 MARKER = "installed"
 PINNED = ".prime-agent-pinned"  # start_serena.py looks for it too
 # The official archives, as in scripts/ci_tools.py; start_serena.py knows the folder.
@@ -111,6 +114,13 @@ def _fetch(url):
 
 def download(pin, target):
     """Download pin["url"] into the new file target; check its size and SHA-256."""
+    bundle = offline.bundle()
+    if bundle is not None:
+        try:
+            bundle.copy(pin["url"], target, size=pin["size"], sha256=pin["sha256"])
+        finally:
+            bundle.close()
+        return
     digest, size = hashlib.sha256(), 0
     try:
         with _fetch(pin["url"]) as source, open(target, "xb") as file:
@@ -151,10 +161,8 @@ def unpack(archive, target):
 def untar(archive, target, top):
     """Unpack the folder top of a tar archive into the new folder target.
 
-    tarfile's data filter refuses links and paths that lead out of target.
+    safe_tar refuses links and paths that lead out of target, also on Python 3.11.0.
     """
-    if not hasattr(tarfile, "data_filter"):
-        raise core.SetupError("this Python cannot unpack it safely; 3.11.4 can")
     prefix = top + "/"
 
     def inside(name):
@@ -163,17 +171,20 @@ def untar(archive, target, top):
             raise core.SetupError(f"unsafe entry in the download: {name}")
         return name.removeprefix(prefix)
 
-    def check(member, path):
-        if member.name.removeprefix("./").rstrip("/") == top:
+    def check(member):
+        if member.name.rstrip("/") == top:
             return None
         changes = {"name": inside(member.name)}
         if member.islnk():
             changes["linkname"] = inside(member.linkname)
-        return tarfile.data_filter(member.replace(**changes, deep=False), path)
+        return safe_tar.replace_member(member, **changes)
 
     target.mkdir(mode=0o755)
     with tarfile.open(archive) as bundle:
-        bundle.extractall(target, filter=check)  # noqa: S202 - data filter, see check
+        try:
+            safe_tar.extract(bundle, target, check=check)
+        except (safe_tar.UnsafeMember, tarfile.TarError) as exc:
+            raise core.SetupError(f"unsafe entry in the download: {exc}") from exc
 
 
 def environment(home, *, name, folder, pins, sync, works, env=None, finish=None):
@@ -193,6 +204,14 @@ def environment(home, *, name, folder, pins, sync, works, env=None, finish=None)
         current = marker.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError):
         current = None
+    bundle = offline.bundle()
+    if bundle is not None:
+        try:
+            wheels = str(bundle.wheels())
+        finally:
+            bundle.close()
+    else:
+        wheels = None
     works_now = works(folder)
     if works_now and current == wanted:
         return "unchanged"
@@ -200,8 +219,34 @@ def environment(home, *, name, folder, pins, sync, works, env=None, finish=None)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Without the marker, an interrupted update is not started.
     marker.unlink(missing_ok=True)
-    uv_venv = [uv, "venv", "--quiet", "--clear", "--python", PYTHON, str(venv)]
-    pip = ("pip", "sync", "--quiet", "--python", str(venv), "--require-hashes")
+    if wheels is not None:
+        python = _python_runtime(home, env)
+        uv_venv = [
+            uv,
+            "venv",
+            "--quiet",
+            "--clear",
+            "--offline",
+            "--no-python-downloads",
+            "--python",
+            str(python),
+            str(venv),
+        ]
+        pip = (
+            "pip",
+            "sync",
+            "--quiet",
+            "--python",
+            str(venv),
+            "--require-hashes",
+            "--offline",
+            "--no-index",
+            "--find-links",
+            wheels,
+        )
+    else:
+        uv_venv = [uv, "venv", "--quiet", "--clear", "--python", PYTHON, str(venv)]
+        pip = ("pip", "sync", "--quiet", "--python", str(venv), "--require-hashes")
     with tempfile.TemporaryDirectory(prefix="prime-agent-uv-") as cache:
         # Copies, not links into the cache, which goes away.
         uv_env = {**(env or {}), "UV_CACHE_DIR": cache, "UV_LINK_MODE": "copy"}
@@ -214,6 +259,60 @@ def environment(home, *, name, folder, pins, sync, works, env=None, finish=None)
     if complete is not False:
         marker.write_text(wanted + "\n", encoding="ascii")
     return "installed"
+
+
+def _python_runtime(home, env=None):
+    """Install the bundled Python persistently; return its program path."""
+    pin = offline.PYTHON_RUNTIME.get(platform.machine())
+    if pin is None:
+        raise core.SetupError(f"there is no bundled Python for {platform.machine()}")
+    target = home / FOLDER / pin["folder"]
+    program = target / pin["program"]
+    mark = hashlib.sha256(json.dumps(pin, sort_keys=True).encode()).hexdigest()
+    marker = target.with_name(target.name + ".installed")
+    try:
+        current = marker.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        current = None
+    if current == mark and program.is_file():
+        try:
+            _check_python(program, home, env)
+            return program
+        except core.SetupError:
+            pass
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.unlink(missing_ok=True)
+    new, old = (target.with_name(f".{target.name}.{end}") for end in ("new", "old"))
+    archive = target.with_name(f".{target.name}.download")
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    archive.unlink(missing_ok=True)
+    try:
+        download(pin, archive)
+        untar(archive, new, pin["top"])
+        if not (new / pin["program"]).is_file():
+            raise core.SetupError(f"the bundled Python has no {pin['program']}")
+        _check_python(new / pin["program"], home, env)
+        if os.path.lexists(target):
+            target.rename(old)
+        new.rename(target)
+        marker.write_text(mark + "\n", encoding="ascii")
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        raise core.SetupError(str(exc)) from exc
+    finally:
+        archive.unlink(missing_ok=True)
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+    return program
+
+
+def _check_python(program, home, env=None):
+    version = run([str(program), "--version"], home, "Python", env).strip()
+    if not version.startswith(f"Python {BUNDLED_PYTHON}"):
+        raise core.SetupError(
+            f"the bundled Python is {version or 'unknown'}, "
+            f"expected Python {BUNDLED_PYTHON}"
+        )
 
 
 def _programs(pin):
@@ -243,7 +342,19 @@ def _install_server(home, name, pin, env, npm=None):
     try:
         if "lock" in pin:
             new.mkdir()
-            files = {"package.json": pin["package"], "package-lock.json": pin["lock"]}
+            lock = pin["lock"]
+            bundle = offline.bundle()
+            offline_mode = bundle is not None
+            if bundle is not None:
+                try:
+                    lock = json.loads(json.dumps(lock))
+                    for entry in lock["packages"].values():
+                        url = entry.get("resolved")
+                        if url:
+                            entry["resolved"] = bundle.path(url).as_uri()
+                finally:
+                    bundle.close()
+            files = {"package.json": pin["package"], "package-lock.json": lock}
             for file, data in files.items():
                 (new / file).write_text(json.dumps(data, indent=2) + "\n", "utf-8")
             # npm ci checks each package against the lock. Its cache stays out of the
@@ -256,6 +367,9 @@ def _install_server(home, name, pin, env, npm=None):
                     "npm_config_update_notifier": "false",
                 }
                 ci = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+                if offline_mode:
+                    ci.append("--offline")
+                    npm_env["npm_config_offline"] = "true"
                 command = npm or [shutil.which("npm") or "npm"]
                 run([*command, *ci], home, name, npm_env, cwd=new)
         else:
@@ -286,18 +400,28 @@ def _install_server(home, name, pin, env, npm=None):
     return True
 
 
+def _warning(name, exc):
+    """One line for a server that was not installed; run() starts with the name."""
+    reason = str(exc).removeprefix(f"{name} was not installed:")
+    return f"{name} was not installed: {' '.join(reason.split())}; run setup again"
+
+
 def language_servers(home, env=None):
     """Install Pyright and the pinned language servers whose programs are on PATH.
 
-    Return whether one changed, and a warning for each one that failed: Serena
-    works without it, and the next run tries again. Every npm server comes with
-    the npm of Pyright's Node.js; the npm on PATH only has to be there, as Serena
-    checks it.
+    PowerShell Editor Services is installed before PSScriptAnalyzer, which lives
+    inside its folder. Return whether one changed, and a warning for each one that
+    failed: Serena works without it, and the next run tries again. Every npm
+    server comes with the npm of Pyright's Node.js; the npm on PATH only has to
+    be there, as Serena checks it.
     """
     home = Path(home)
-    pins = json.loads(SERVERS.read_text(encoding="utf-8"))["servers"]
+    document = json.loads(SERVERS.read_text(encoding="utf-8"))
+    pins = document["servers"]
+    pses = document["powershell_editor_services"]
     changed, warnings = False, []
     npm = None
+    powershell = None
     # Pyright first: the npm of its Node.js installs every other npm server. Without
     # that Node.js, the npm on PATH installs them, as it did before.
     order = sorted(pins, key=lambda name: pins[name]["language"] != "python")
@@ -315,12 +439,22 @@ def language_servers(home, env=None):
                 npm = [str(folder / "bin/node"), str(folder / NPM)]
             elif not all(shutil.which(program) for program in _programs(pin)):
                 continue
+            elif pin["language"] == "powershell":
+                if powershell is None:
+                    powershell = False
+                    try:
+                        changed = (
+                            _install_server(home, "PowerShellEditorServices", pses, env)
+                            or changed
+                        )
+                        powershell = True
+                    except core.SetupError as exc:
+                        warnings.append(_warning("PowerShellEditorServices", exc))
+                if not powershell:
+                    continue
             changed = _install_server(home, name, pin, env, npm) or changed
         except core.SetupError as exc:
-            # One line; run() starts its message with the same words.
-            reason = str(exc).removeprefix(f"{name} was not installed:")
-            reason = " ".join(reason.split())
-            warnings.append(f"{name} was not installed: {reason}; run setup again")
+            warnings.append(_warning(name, exc))
     return changed, warnings
 
 

@@ -16,6 +16,11 @@ ran, or after `--trust yes`. The same goes for its own `.serena/project.yml`.
 
 Serena and its language servers get a new temporary folder of their own at each
 start: PowerShell's server uses a fixed name in it, which another user can take first.
+PowerShell's analyzer runs in an empty private folder of ours unless the project is
+trusted and its PSScriptAnalyzerSettings.psd1 existed at start; then it runs in the
+project so relative rule paths resolve. PSScriptAnalyzer loads a settings file that
+lies in its working directory and starts the rule modules that file names, so a
+settings file that appears during a session is never loaded.
 """
 
 from __future__ import annotations
@@ -118,6 +123,27 @@ trusted_project_path_patterns: []
 # program that Serena then starts, also in one that was only cloned to look at it.
 TRUST_ALL = re.compile(
     r"^trusted_project_path_patterns:\n- ['\"]\*\*['\"]\n(?!- )", re.M
+)
+POWERSHELL_CWD = "powershell-cwd"
+# Serena hands ls_specific_settings.powershell to SolidLSP, which merges
+# initializationOptions into the LSP initialize request. PSES sets its own runspace
+# there, but PSScriptAnalyzer runs in a runspace pool of its own, which starts in
+# the process's working directory; PWSH_SHIM puts that in the empty folder too.
+POWERSHELL_SETTING = (
+    "ls_specific_settings",
+    "powershell",
+    "initializationOptions",
+    "initialWorkingDirectory",
+)
+PWSH_SHIM = """\
+#!/bin/sh
+# PSScriptAnalyzer looks for PSScriptAnalyzerSettings.psd1 in the working directory
+# of its runspace, which is the process's: SolidLSP starts PSES in the project.
+cd {folder} || exit 1
+exec {pwsh} "$@"
+"""
+YAML_KEY = re.compile(
+    r"^(?P<indent> *)(?P<key>[A-Za-z0-9_.-]+):(?P<rest>(?:[ \t].*)?)$"
 )
 # Serena starts Pyright and other language servers with uvx. This runs the pinned
 # Pyright instead, with the pinned node. Pyright asks the first Python in PATH for the
@@ -366,15 +392,190 @@ def may_run(root: Path) -> bool:
     return said == "yes" or said != "no" and bool(made_here(root))
 
 
+def _powershell_cwd() -> Path:
+    """The empty private folder PowerShell's analyzer uses when it may not use the project."""
+    folder = DATA / POWERSHELL_CWD
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        info = None
+    if info is not None and not stat.S_ISDIR(info.st_mode):
+        folder.unlink()  # a link or a file: replace it, never write through it
+        info = None
+    if info is None:
+        try:
+            folder.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"{folder} is not a folder")
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"{folder} is not owned by this user")
+    os.chmod(folder, 0o700)
+    for entry in os.scandir(folder):
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
+    return folder
+
+
+def _powershell_workdir(root: Path | None, folder: Path) -> Path:
+    """Where PowerShell's analyzer starts.
+
+    Untrusted projects and projects without analyzer rules at start use the empty
+    private folder, so a settings file added later in the session is not loaded.
+    A trusted project whose settings file exists at start runs in the project, so
+    its relative rule paths resolve.
+    """
+    if root is not None and trusted(root) == "yes" and _names_rules(root):
+        return root
+    return folder
+
+
+def _powershell_shim(folder: Path, directory: Path) -> Path | None:
+    """A per-start folder with a pwsh that starts in folder; None without pwsh."""
+    path = os.pathsep.join(
+        filter(None, (os.environ.get("PATH"), str(Path.home() / ".local/bin")))
+    )
+    pwsh = shutil.which("pwsh", path=path)
+    if not pwsh:
+        return None
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    script = PWSH_SHIM.format(folder=shlex.quote(str(folder)), pwsh=shlex.quote(pwsh))
+    _write(directory / "pwsh", script, 0o755)
+    return directory
+
+
+def _yaml_rest(rest: str) -> str:
+    """The value after a key, without a trailing comment outside quotes."""
+    quote = ""
+    for index, char in enumerate(rest):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (index == 0 or rest[index - 1] in " \t"):
+            return rest[:index].strip()
+    return rest.strip()
+
+
+def _yaml_block_end(lines: list[str], index: int, indent: int) -> int:
+    end = index + 1
+    while end < len(lines):
+        line = lines[end]
+        if line.strip() and not line.lstrip().startswith("#"):
+            if len(line) - len(line.lstrip(" ")) <= indent:
+                break
+        end += 1
+    while end > index + 1 and (
+        not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")
+    ):
+        end -= 1
+    return end
+
+
+def _yaml_find(
+    lines: list[str], start: int, end: int, indent: int, key: str
+) -> tuple[int, str] | None:
+    for index in range(start, end):
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = YAML_KEY.match(line)
+        if match and len(match["indent"]) == indent and match["key"] == key:
+            return index, match["rest"]
+    return None
+
+
+def _yaml_child_indent(lines: list[str], index: int, end: int, indent: int) -> int:
+    for line in lines[index + 1 : end]:
+        if line.strip() and not line.lstrip().startswith("#"):
+            child = len(line) - len(line.lstrip(" "))
+            if child > indent:
+                return child
+            break
+    return indent + 2
+
+
+def _yaml_set(
+    lines: list[str],
+    path: tuple[str, ...],
+    value: str,
+    start: int = 0,
+    end: int | None = None,
+    indent: int = 0,
+) -> None:
+    """Set a nested mapping key of a block YAML document, keeping other lines."""
+    end = len(lines) if end is None else end
+    key = path[0]
+    found = _yaml_find(lines, start, end, indent, key)
+    if found is None:
+        pad = " " * indent
+        block = []
+        for depth, name in enumerate(path):
+            prefix = f"{pad}{'  ' * depth}{name}:"
+            if depth == len(path) - 1:
+                block.append(f"{prefix} {json.dumps(value)}")
+            else:
+                block.append(prefix)
+        lines[end:end] = block
+        return
+    index, rest = found
+    line_end = _yaml_block_end(lines, index, indent)
+    if len(path) == 1:
+        lines[index] = f"{' ' * indent}{key}: {json.dumps(value)}"
+        return
+    current = _yaml_rest(rest)
+    if current == "{}":
+        lines[index] = f"{' ' * indent}{key}:"
+        line_end = index + 1
+    elif current:
+        raise ValueError(f"cannot set {'.'.join(path)}: {key} is not a mapping")
+    child = _yaml_child_indent(lines, index, line_end, indent)
+    _yaml_set(lines, path[1:], value, index + 1, line_end, child)
+
+
+def _with_powershell_cwd(text: str, folder: Path) -> str:
+    ends_newline = text.endswith("\n") or not text
+    lines = text.splitlines()
+    _yaml_set(lines, POWERSHELL_SETTING, str(folder))
+    return "\n".join(lines) + ("\n" if ends_newline and lines else "")
+
+
 def configure(root: Path | None) -> None:
     """Write what Serena reads at its start."""
+    folder = _powershell_cwd()
+    workdir = _powershell_workdir(root, folder)
     settings = DATA / "serena_config.yml"
-    if not settings.is_file():
+    try:
+        current = settings.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        current = None
+    if current is None:
         # Serena puts the project's whole path in place of $projectDir.
         location = json.dumps(f"{DATA}/projects$projectDir")
-        _write(settings, CONFIG.format(location=location))
-    elif TRUST_ALL.search(text := settings.read_text(encoding="utf-8")):
-        _write(settings, TRUST_ALL.sub("trusted_project_path_patterns: []\n", text))
+        text = CONFIG.format(location=location)
+    else:
+        text = current
+        if TRUST_ALL.search(text):
+            text = TRUST_ALL.sub("trusted_project_path_patterns: []\n", text)
+    try:
+        updated = _with_powershell_cwd(text, folder)
+    except ValueError as exc:
+        print(
+            f"start_serena: leaving {settings} unchanged: {exc}",
+            file=sys.stderr,
+        )
+        updated = text
+    if updated != current:
+        _write(settings, updated)
     if root is None:
         return
     project, local = (_folder(root) / f"project{x}.yml" for x in ("", ".local"))
@@ -399,6 +600,13 @@ def configure(root: Path | None) -> None:
         local.unlink(missing_ok=True)
         return
     languages = f"language_servers: {json.dumps(chosen)}\n"
+    if workdir != folder:
+        languages += (
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f"      initialWorkingDirectory: {json.dumps(str(workdir))}\n"
+        )
     if not project.is_file():
         _write(project, f"project_name: {json.dumps(root.name)}\n{languages}")
     # Serena rewrites project.yml, but takes these settings over its own.
@@ -556,13 +764,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     configure(root)
+    folder = _powershell_cwd()
+    temp = private_temp()
+    shim = _powershell_shim(_powershell_workdir(root, folder), Path(temp) / "bin")
     command = [str(serena), "start-mcp-server", "--context", "ide"]
     command += ["--agent-interface", "tools", "--log-level", "ERROR"]
     command += ["--enable-web-dashboard", "false", "--open-web-dashboard", "false"]
     if root:
         command += ["--project", str(root)]
     path = os.pathsep.join(
-        filter(None, (os.environ.get("PATH"), str(Path.home() / ".local/bin")))
+        filter(
+            None,
+            (
+                str(shim) if shim else None,
+                os.environ.get("PATH"),
+                str(Path.home() / ".local/bin"),
+            ),
+        )
     )
     environment = dict(
         os.environ, PATH=path, SERENA_HOME=str(DATA), SERENA_USAGE_REPORTING="false"
@@ -579,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
     environment["UVX"] = str(DATA / "uvx")
     if programs:
         environment["PROJECT_PROGRAMS"] = programs
-    environment["TMPDIR"] = private_temp()
+    environment["TMPDIR"] = temp
     os.execve(serena, command, environment)  # noqa: S606 - fixed program, no shell
 
 

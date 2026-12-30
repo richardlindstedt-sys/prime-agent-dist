@@ -44,7 +44,7 @@ sys.modules["setup_lib"] = package
 package_spec.loader.exec_module(package)
 
 from setup_lib.core import SetupError
-from setup_lib import agent_bootstrap, direct_install, serena, version, web
+from setup_lib import agent_bootstrap, direct_install, kernel, serena, version, web
 
 
 def main(argv=None):
@@ -66,7 +66,7 @@ def main(argv=None):
                 action="store_true",
                 help="accepted for compatibility; stop other writers before installation",
             )
-    for name in ("bootstrap", "prepare-home", "serena", "web"):
+    for name in ("bootstrap", "prepare-home", "kernel", "serena", "web"):
         command = commands.add_parser(name, help="internal setup launcher command")
         command.add_argument("--home", required=True, help="absolute selected home")
     commands.add_parser("resolve-native", help="internal setup launcher command")
@@ -83,6 +83,9 @@ def main(argv=None):
             return 0
         if args.command == "prepare-home":
             agent_bootstrap.prepare_home(args.home)
+            return 0
+        if args.command == "kernel":
+            print(kernel.install(args.home))
             return 0
         if args.command == "serena":
             status, warnings = serena.install(args.home)

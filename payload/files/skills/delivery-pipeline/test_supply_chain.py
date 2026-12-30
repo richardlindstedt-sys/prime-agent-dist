@@ -140,17 +140,41 @@ if plan["osv_kept"] is not None:  # the list cannot be downloaded, but one is ke
 for path in plan["osv_loaded"]:  # the lists that the run used
     print("Loaded Debian local db from", path, file=sys.stderr)
 results = []
-for path in [args[i + 1] for i, a in enumerate(args) if a == "--lockfile"]:
+lockfiles = []
+for index, arg in enumerate(args):
+    if arg == "--lockfile" and index + 1 < len(args):
+        lockfiles.append(args[index + 1])
+    elif arg.startswith("--lockfile="):
+        lockfiles.append(arg.split("=", 1)[1])
+for path in lockfiles:
+    real = path.removeprefix("osv-scanner:")
+    data = json.loads(Path(real).read_text())
+    entries = []
+    if "components" in data:
+        for part in data["components"]:
+            entries.append((part["purl"], part["name"], part["version"], None))
+    else:
+        for result in data["results"]:
+            for item in result["packages"]:
+                package = item["package"]
+                entries.append(
+                    (
+                        item.get("purl", ""),
+                        package["name"],
+                        package["version"],
+                        package["ecosystem"],
+                    )
+                )
     packages = []
-    for part in json.loads(Path(path).read_text())["components"]:
-        groups = plan["groups"].get(part["purl"], [])
-        if "planted" in path and plan["finds_planted"]:
-            kind = "MAL-9" if part["purl"] in plan["malware"] else "X-1"
+    for purl, name, version, ecosystem in entries:
+        groups = plan["groups"].get(purl, [])
+        if "planted" in real and plan["finds_planted"]:
+            kind = "MAL-9" if purl in plan["malware"] else "X-1"
             groups = [{{"ids": [kind], "max_severity": "9.0"}}]
         if groups:
-            kind = plan["ecosystems"].get(part["purl"], "E")
+            kind = plan["ecosystems"].get(purl, ecosystem or "E")
             own_fix, kind = kind == "E" or kind.endswith("+fix"), kind.removesuffix("+fix")
-            info = {{"name": part["name"], "version": part["version"], "ecosystem": kind}}
+            info = {{"name": name, "version": version, "ecosystem": kind}}
             events = [{{"events": [{{"fixed": "9.9"}}]}}]
             fixed = [{{"package": info, "ranges": events}}]
             if not own_fix:  # Only a later release has a fix.
@@ -160,7 +184,7 @@ for path in [args[i + 1] for i, a in enumerate(args) if a == "--lockfile"]:
             packages.append(
                 {{"package": info, "groups": groups, "vulnerabilities": known}}
             )
-    results.append({{"source": {{"path": path}}, "packages": packages}})
+    results.append({{"source": {{"path": real}}, "packages": packages}})
 print(json.dumps({{"results": results}}))
 sys.exit(1)
 """
@@ -1139,6 +1163,12 @@ class CheckTests(Base):
         for kind, purl, release in (
             ("deb", "pkg:deb/debian/glibc@2.36-9?distro=debian-12", "Debian:12"),
             ("apk", "pkg:apk/alpine/musl@1.2.3-r4?distro=alpine-3.17", "Alpine:v3.17"),
+            (
+                "rpm",
+                "pkg:rpm/almalinux/glibc@2.34-83.el9_3?arch=x86_64"
+                "&distro=almalinux-9.3&epoch=1&upstream=glibc-2.34-83.el9_3.src.rpm",
+                "AlmaLinux:9",
+            ),
         ):
             with self.subTest(kind=kind):
                 control = supply_chain.KNOWN_BAD[kind]
@@ -1152,6 +1182,26 @@ class CheckTests(Base):
                 code, out = self.run_check()
                 self.assertEqual(code, 0, out)
                 self.assertNotIn("ERROR", out)
+
+    def test_rpm_packages_use_an_osv_scanner_json_lockfile(self):
+        purl = supply_chain.KNOWN_BAD["rpm"]
+        bad = [{"ids": ["ALSA-1"], "max_severity": "9.8"}]
+        self.plan(
+            parts=[[purl, "image.tar"]],
+            groups={purl: bad},
+            ecosystems={purl: "AlmaLinux:9+fix"},
+        )
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "FAILED: vulnerable: openssl 1:3.0.7-25.el9_3 (AlmaLinux:9): "
+            "9.8, ALSA-1, fixed in 9.9",
+            out,
+        )
+        ((args, _),) = self.calls("osv-scanner")
+        self.assertTrue(
+            any(a.startswith("--lockfile=osv-scanner:") for a in args), args
+        )
 
     def test_malware_has_its_own_advice(self):
         groups = [{"ids": ["MAL-1", "GHSA-1"], "max_severity": ""}]
@@ -2644,17 +2694,74 @@ class ProjectFileTests(Base):
                 "pkg:deb/ubuntu/bash@5.2?distro=ubuntu-24.04",
                 "pkg:deb/ubuntu/bash@5.2?distro=ubuntu-24.04",
             ),
+            (
+                "pkg:rpm/almalinux/openssl@3.0.7-25.el9_3?arch=x86_64"
+                "&distro=almalinux-9.3&epoch=1"
+                "&upstream=openssl-3.0.7-25.el9_3.src.rpm",
+                "pkg:rpm/almalinux/openssl@3.0.7-25.el9_3?arch=x86_64"
+                "&distro=almalinux-9.3&epoch=1"
+                "&upstream=openssl-3.0.7-25.el9_3.src.rpm",
+            ),
             ("pkg:npm/a@1?x=1", "pkg:npm/a@1?x=1"),
             ("pkg:deb/debian/bash", "pkg:deb/debian/bash"),
         ):
             with self.subTest(purl=purl):
                 self.assertEqual(source(purl), expected)
 
+    def test_rpm_purls_map_to_osv_scanner_packages(self):
+        convert = supply_chain._rpm_package
+        self.assertEqual(
+            convert(supply_chain.KNOWN_BAD["rpm"]),
+            {
+                "name": "openssl",
+                "version": "1:3.0.7-25.el9_3",
+                "ecosystem": "AlmaLinux:9",
+            },
+        )
+        self.assertEqual(
+            convert(
+                "pkg:rpm/rocky/openssl-libs@3.0.7-24.el9?arch=x86_64"
+                "&distro=rocky-9.3&epoch=1&upstream=openssl-3.0.7-24.el9.src.rpm"
+            ),
+            {
+                "name": "openssl-libs",
+                "version": "1:3.0.7-24.el9",
+                "ecosystem": "Rocky Linux:9",
+            },
+        )
+        self.assertEqual(
+            convert("pkg:rpm/almalinux/openssl@3.0.7-25.el9_3?distro=almalinux-9.3"),
+            {
+                "name": "openssl",
+                "version": "3.0.7-25.el9_3",
+                "ecosystem": "AlmaLinux:9",
+            },
+        )
+        self.assertEqual(
+            convert(
+                "pkg:rpm/almalinux/openssl@1%3A3.0.7-25.el9_3"
+                "?distro=almalinux-9.3&epoch=1"
+            )["version"],
+            "1:3.0.7-25.el9_3",
+        )
+        for purl in (
+            "pkg:rpm/fedora/openssl@3.0.7-25.fc37?distro=fedora-37",
+            "pkg:rpm/redhat/openssl@1%3A3.0.7-25.el8?distro=rhel-8.6&epoch=1",
+            "pkg:rpm/almalinux/openssl@3.0.7?distro=rocky-9.3",
+            "pkg:rpm/almalinux/openssl@3.0.7",
+            "pkg:deb/debian/openssl@3.0.7?distro=debian-12",
+        ):
+            with self.subTest(purl=purl):
+                self.assertIsNone(convert(purl))
+
     def test_known_bad_packages_are_named_as_the_scanner_names_them(self):
         for kind, purl in supply_chain.KNOWN_BAD.items():
             self.assertEqual(supply_chain._kind_and_name(purl)[0], kind)
         self.assertEqual(
             supply_chain._control_name(supply_chain.KNOWN_BAD["apk"]), "openssl"
+        )
+        self.assertEqual(
+            supply_chain._control_name(supply_chain.KNOWN_BAD["rpm"]), "openssl"
         )
         name = supply_chain._kind_and_name
         self.assertEqual(name("pkg:npm/%40a/b@1.0?x=1"), ("npm", "@a/b"))

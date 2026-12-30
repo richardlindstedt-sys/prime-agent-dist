@@ -45,6 +45,39 @@ cd prime-agent-setup
 ./setup.sh
 ```
 
+### Without network
+
+On a computer with network, build an offline bundle for the architecture of the
+computer without network (x86_64 or aarch64):
+
+```sh
+tar -xzf prime-agent-setup.tar.gz
+cd prime-agent-setup
+python3 -I -B scripts/build_offline.py --output ~/prime-agent-offline --machine x86_64
+```
+
+`--machine` selects `x86_64` or `aarch64`; it defaults to this computer's
+architecture. It writes `~/prime-agent-offline/prime-agent-setup-offline-<arch>.tar.gz`.
+Copy that file to the computer without network, unpack it and run `./setup.sh` there.
+Setup finds `offline/manifest.json` beside it; `./setup.sh --offline <dir>` selects
+another bundle directory and setup prints the selected path. The bundle holds the
+pinned downloads of setup: Prime Agent, uv, Serena with Python 3.13, Node.js,
+PowerShellEditorServices, PSScriptAnalyzer and its language servers, the Prime Agent
+kernel (Python 3.11, the wheels of its runtime and default packages, and the runtime
+source from the installed Prime Agent), the web search packages and Chromium, and
+agent-browser. Setup builds the kernel venv from it, so the first session needs no
+network for the kernel. The npm language servers still need `node` and `npm`, and
+PowerShell needs `pwsh`, on PATH. System packages (`gh`, `pdftotext`, `tmux`, Docker, a
+browser package) and the QA tools that `scripts/bootstrap` installs in a project are
+not bundled: setup names missing system packages and continues. Without a system
+browser, page tests use the bundled Chromium. Every file of the bundle is checked
+against the manifest's size and SHA-256 before use. A missing manifest stops setup
+before any step. An invalid manifest fails the step that reads it: bootstrap on a fresh
+install stops setup, while on an existing Prime Agent and uv install each optional step
+prints its error and setup continues. A missing or changed Prime Agent or uv file stops
+the mandatory bootstrap step; an optional component whose file is missing or changed
+fails that step, and setup prints its output and continues without it.
+
 Setup shows one line per step and prints the output of a step that fails.
 `NO_COLOR` turns colors off. It continues without asking, except for:
 
@@ -75,11 +108,17 @@ Setup shows one line per step and prints the output of a step that fails.
    not resumed; transcripts stay.
 4. **The harness.** Writes the packaged files, [settings](docs/SETTINGS.md) and <!-- link-check: ignore -->
    harness entries below `~/.prime/agent`, and removes what older versions of
-   this setup left there. A leftover that you changed is kept and named.
+   this setup left there. A leftover that you changed is kept and named. With an
+   offline bundle it also builds the Prime Agent kernel venv under
+   `~/.prime/agent/kernel-venv` from the bundled Python 3.11 and wheels, and
+   records the installed built-in Python skills, so the first session needs no
+   network for the kernel.
 5. **Serena 2.1.0**, for code navigation. Downloads it and its packages from PyPI
    (about 90 MB, each checked against a hash in this archive) into
    `~/.local/share/prime-agent-serena` (uv's cache stays in a temporary folder), and Python 3.13 with uv if you have neither
-   3.12 nor 3.13. Serena is separate software under GPL-3.0-or-later. A failure is
+   3.12 nor 3.13. With `pwsh` it also installs PowerShellEditorServices 4.4.0 (pinned
+   by URL and SHA-256, so its first PowerShell use needs no download) and
+   PSScriptAnalyzer 1.25.0 into the same folder. Serena is separate software under GPL-3.0-or-later. A failure is
    only a warning, because everything else works without it. Pyright, the language server for
    Python, comes with a Node.js 26.15.1 of its own (a 35 MB download checked against
    its size and SHA-256, about 230 MB unpacked), whatever `node` you have; it is
@@ -113,7 +152,9 @@ Setup shows one line per step and prints the output of a step that fails.
 
 At the end, setup tells you if you have to log out and in again, for example to
 use Docker, or to add `~/.local/bin` to PATH. It does not edit shell startup
-files. The first session after setup may download Python packages.
+files. Online, the first session after setup may download Python packages for the
+kernel; with an offline bundle, setup prepares the kernel venv from the bundle and
+records its built-in Python skills.
 
 To update, unpack the new version and run its `./setup.sh`. A project keeps its copy of
 the security check until a task there changes packages; then the agent replaces it.
@@ -165,7 +206,9 @@ for you to look at. Is something urgent or tiny? Say "without a review".
   switched off.
 - **To remove Serena,** delete `~/.local/share/prime-agent-serena` and the entry
   `mcpServers.serena` in `~/.prime/agent/settings.json`. The next setup run
-  installs both again.
+  installs both again. In an offline install the web search environment uses the
+  bundled Python stored under `~/.local/share/prime-agent-serena`, so delete that
+  directory only if you also stop using web search until the next setup run.
 - **Web search sends data out.** Search words go to DuckDuckGo, or to Bing when
   DuckDuckGo blocks or finds nothing, and opened pages are fetched from their sites, from your IP
   address. While it runs, the browser also contacts Google by itself, as Chrome does. Sites' terms may forbid automated
@@ -231,7 +274,18 @@ The cleaner also deletes these leftovers, by the same rules for deleted projects
   Agent;
 - temporary folders of this setup's programs that were killed more than a day ago;
 - checking tools in `~/.prime/agent/qa-tools` that `scripts/bootstrap` or
-  `scripts/bootstrap-security` installed, a week after a newer version.
+  `scripts/bootstrap-security` installed, a week after a newer version;
+- older pinned tools in `~/.cache/prime-agent-setup-ci` and
+  `~/.cache/supply-chain`, a week after a newer pinned version is there (the CI
+  Python 3.11 under `~/.cache/prime-agent-setup-ci/home/.local/share/prime-agent-ci-python` stays);
+- an old install copy (`~/.local/share/prime-agent.old.*` and
+  `~/.local/share/.prime-agent-install-generations`) once the current
+  `~/.local/share/prime-agent` installation exists;
+- owned staging leftovers of an interrupted setup (`.prime-setup-stage-*` and
+  `.prime-setup-*.tmp`) older than a day;
+- containers, networks, volumes and images of stopped `prime-pipeline-*` compose
+  projects that a killed `pipeline.py prove` left; a project with a running
+  container keeps its objects.
 
 Setup runs the cleaner each time and reports what it removed. You can also run it
 yourself:

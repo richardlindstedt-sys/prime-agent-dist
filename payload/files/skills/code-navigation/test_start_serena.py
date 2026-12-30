@@ -123,7 +123,10 @@ class StartSerenaTests(unittest.TestCase):
 
     def served(self):
         text = (self.settings / "project.local.yml").read_text()
-        return json.loads(text.removeprefix("language_servers: "))
+        for line in text.splitlines():
+            if line.startswith("language_servers: "):
+                return json.loads(line.removeprefix("language_servers: "))
+        raise AssertionError(f"no language_servers in {text!r}")
 
     def test_every_used_language_with_its_tools_is_served(self):
         self.tools("node", "npm")
@@ -276,6 +279,226 @@ class StartSerenaTests(unittest.TestCase):
         self.assertIn(no, self.status("--trust", "no"))
         self.assertIn("shop: powershell from", self.status("--trust", "yes"))
 
+    def test_powershell_analyzer_runs_in_an_empty_private_folder(self):
+        self.tools("pwsh")
+        # The fake pwsh reports where the shim starts it.
+        (self.bin / "pwsh").write_text("#!/bin/sh\npwd\n")
+        self.files("a.ps1", "b.ps1", "c.ps1")
+        fake = f"""#!{sys.executable}
+import json, os, sys
+print(json.dumps(dict(args=sys.argv[1:], path=os.environ["PATH"])))
+"""
+        self.status("--trust", "yes")
+        out = json.loads(self.start(fake=fake)[0])
+        self.assertEqual(sorted(self.served()), ["powershell"])
+        folder = self.data / "powershell-cwd"
+        info = os.lstat(folder)
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        self.assertEqual(info.st_uid, os.getuid())
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertNotEqual(folder, self.project)
+        self.assertNotIn(self.project, folder.parents)
+        config = (self.data / "serena_config.yml").read_text()
+        self.assertIn(
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f'      initialWorkingDirectory: "{folder}"\n',
+            config,
+        )
+        # PSScriptAnalyzer's runspace starts in the process's working directory, which
+        # SolidLSP sets to the project: the pwsh on PATH changes there first.
+        shim_dir = Path(out["path"].split(os.pathsep)[0])
+        shim = shim_dir / "pwsh"
+        self.assertEqual(shim_dir.name, "bin")
+        self.assertTrue(shim_dir.parent.name.startswith(START.TEMPORARY))
+        self.assertTrue(os.access(shim, os.X_OK))
+        self.assertEqual(
+            subprocess.run(
+                [str(shim)],
+                cwd=self.project,
+                env=self.environment(),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip(),
+            str(folder),
+        )
+        self.assertFalse((self.project / "PSScriptAnalyzerSettings.psd1").exists())
+
+    def test_trusted_project_rules_run_in_the_project_folder(self):
+        self.tools("pwsh")
+        (self.bin / "pwsh").write_text("#!/bin/sh\npwd\n")
+        self.files("a.ps1", "b.ps1", "c.ps1", "PSScriptAnalyzerSettings.psd1")
+        self.status("--trust", "yes")
+        fake = f"""#!{sys.executable}
+import json, os, sys
+print(json.dumps(dict(path=os.environ["PATH"])))
+"""
+        out = json.loads(self.start(fake=fake)[0])
+        folder = self.data / "powershell-cwd"
+        self.assertEqual(list(folder.iterdir()), [])
+        config = (self.data / "serena_config.yml").read_text()
+        self.assertIn(
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f'      initialWorkingDirectory: "{folder}"\n',
+            config,
+        )
+        local = (self.settings / "project.local.yml").read_text()
+        self.assertIn(
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f'      initialWorkingDirectory: "{self.project}"\n',
+            local,
+        )
+        # The shim is per start, inside the private temporary folder.
+        shim_dir = Path(out["path"].split(os.pathsep)[0])
+        self.assertEqual(shim_dir.name, "bin")
+        self.assertTrue(shim_dir.parent.name.startswith(START.TEMPORARY))
+        shim = shim_dir / "pwsh"
+        self.assertEqual(
+            subprocess.run(
+                [str(shim)],
+                cwd=self.project,
+                env=self.environment(),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip(),
+            str(self.project),
+        )
+
+    def test_two_projects_keep_separate_powershell_workdirs(self):
+        self.tools("pwsh")
+        (self.bin / "pwsh").write_text("#!/bin/sh\npwd\n")
+        self.files("a.ps1", "b.ps1", "c.ps1", "PSScriptAnalyzerSettings.psd1")
+        self.status("--trust", "yes")
+        fake = f"""#!{sys.executable}
+import json, os, sys
+print(json.dumps(dict(path=os.environ["PATH"])), flush=True)
+sys.stdin.read()
+"""
+        self.install(fake)
+        other = self.home / "code/other"
+        other.mkdir()
+        (other / "x.ps1").write_text("x\n")
+        processes = []
+        try:
+            for cwd in (self.project, other):
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-B", str(SCRIPT)],
+                    cwd=cwd,
+                    env=self.environment(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                processes.append(process)
+            first = json.loads(processes[0].stdout.readline())
+            second = json.loads(processes[1].stdout.readline())
+            first_shim = Path(first["path"].split(os.pathsep)[0]) / "pwsh"
+            second_shim = Path(second["path"].split(os.pathsep)[0]) / "pwsh"
+            self.assertNotEqual(first_shim, second_shim)
+            self.assertEqual(
+                subprocess.run(
+                    [str(first_shim)],
+                    cwd=self.project,
+                    env=self.environment(),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip(),
+                str(self.project),
+            )
+            self.assertEqual(
+                subprocess.run(
+                    [str(second_shim)],
+                    cwd=self.project,
+                    env=self.environment(),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip(),
+                str(self.data / "powershell-cwd"),
+            )
+        finally:
+            for process in processes:
+                process.stdin.close()
+                process.wait()
+                process.stdout.close()
+
+    def test_the_powershell_folder_is_emptied_and_never_a_link(self):
+        self.files("a.py")
+        folder = self.data / "powershell-cwd"
+        folder.mkdir(parents=True)
+        (folder / "PSScriptAnalyzerSettings.psd1").write_text("x\n")
+        (folder / "sub").mkdir()
+        (folder / "sub/x").write_text("x\n")
+        folder.chmod(0o755)
+        self.start()
+        self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        self.assertEqual(list(folder.iterdir()), [])
+        # A link in its place is replaced, and its target stays untouched.
+        other = self.base / "other"
+        other.mkdir()
+        (other / "keep").write_text("x\n")
+        shutil.rmtree(folder)
+        folder.symlink_to(other)
+        self.start()
+        self.assertTrue(folder.is_dir() and not folder.is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual((other / "keep").read_text(), "x\n")
+
+    def test_existing_config_keys_and_settings_are_kept(self):
+        self.files("a.py")
+        config = self.data / "serena_config.yml"
+        config.write_text(
+            "custom_key: keep\n"
+            "ls_specific_settings:\n"
+            "  python:\n"
+            "    python_path: /opt/python\n"
+            "  powershell:\n"
+            "    pses_version: 4.4.0\n"
+            "    initializationOptions:\n"
+            "      useLanguageServer: true\n"
+            "      initialWorkingDirectory: /old/place\n"
+            "other_key: 2\n"
+        )
+        self.start()
+        text = config.read_text()
+        folder = self.data / "powershell-cwd"
+        for kept in (
+            "custom_key: keep\n",
+            "  python:\n    python_path: /opt/python\n",
+            "    pses_version: 4.4.0\n",
+            "      useLanguageServer: true\n",
+            "other_key: 2\n",
+        ):
+            self.assertIn(kept, text)
+        self.assertEqual(text.count("ls_specific_settings:"), 1)
+        self.assertEqual(text.count("initialWorkingDirectory:"), 1)
+        self.assertIn(f'      initialWorkingDirectory: "{folder}"\n', text)
+        self.assertNotIn("/old/place", text)
+        self.start()
+        self.assertEqual(config.read_text(), text)
+        # A flow-style empty mapping becomes the block.
+        config.write_text("a: 1\nls_specific_settings: {}\nb: 2\n")
+        self.start()
+        self.assertEqual(
+            config.read_text(),
+            "a: 1\n"
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f'      initialWorkingDirectory: "{folder}"\n'
+            "b: 2\n",
+        )
+
     def test_languages_are_chosen_again_at_each_start(self):
         self.tools("node", "npm")
         self.start()
@@ -353,19 +576,26 @@ class StartSerenaTests(unittest.TestCase):
         self.start()
         config = self.data / "serena_config.yml"
         self.assertIn("\ntrusted_project_path_patterns: []\n", config.read_text())
+        block = (
+            "ls_specific_settings:\n"
+            "  powershell:\n"
+            "    initializationOptions:\n"
+            f'      initialWorkingDirectory: "{self.data / "powershell-cwd"}"\n'
+        )
         # Serena wrote its default there while an older version of this script ran.
         for own in ("- '**'\n", '- "**"\n'):
             config.write_text(f"a: 1\ntrusted_project_path_patterns:\n{own}\nb: 2\n")
             self.start()
             self.assertEqual(
-                config.read_text(), "a: 1\ntrusted_project_path_patterns: []\n\nb: 2\n"
+                config.read_text(),
+                "a: 1\ntrusted_project_path_patterns: []\n\nb: 2\n" + block,
             )
         # A choice of the user stays.
         for own in ("", "- '**'\n"):
             chosen = f"trusted_project_path_patterns:\n{own}- /home/me/code/**\n"
             config.write_text(chosen)
             self.start()
-            self.assertEqual(config.read_text(), chosen)
+            self.assertEqual(config.read_text(), chosen + block)
 
     AS = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
 

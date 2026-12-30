@@ -1,5 +1,12 @@
 {
   "serena": "2.1.0",
+  "powershell_editor_services": {
+    "folder": "PowerShellLanguageServer/powershell",
+    "program": "PowerShellEditorServices/Start-EditorServices.ps1",
+    "url": "https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.4.0/PowerShellEditorServices.zip",
+    "size": 20397817,
+    "sha256": "690b91092989a0f66e6f43986166aaef69d64b559a9fda51feed882e1103fbcc"
+  },
   "servers": {
     "bash-language-server": {
       "language": "bash",

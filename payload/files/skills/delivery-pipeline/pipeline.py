@@ -439,9 +439,9 @@ TOOLS = _rows(r"""
 JavaScript/TypeScript  format  prettier|\.prettierrc.*|prettier\.config\..+  prettier --check .  prettier
 JavaScript/TypeScript  format  oxfmt|\.oxfmtrc\..+  oxfmt --check  oxfmt
 JavaScript/TypeScript  format  @biomejs/biome|biome\.jsonc?  biome ci --error-on-warnings .  @biomejs/biome
-JavaScript/TypeScript  linter  oxlint|\.oxlintrc\..+|oxlint\.config\..+  oxlint --type-aware --deny-warnings  oxlint oxlint-tsgolint
-JavaScript/TypeScript  linter  eslint|\.eslintrc.*|eslint\.config\..+  eslint --max-warnings 0 .  eslint
 JavaScript/TypeScript  linter  @biomejs/biome|biome\.jsonc?  biome ci --error-on-warnings .  @biomejs/biome
+JavaScript/TypeScript  linter  eslint|\.eslintrc.*|eslint\.config\..+  eslint --max-warnings 0 .  eslint
+JavaScript/TypeScript  linter  oxlint|\.oxlintrc\..+|oxlint\.config\..+  oxlint --type-aware --deny-warnings  oxlint oxlint-tsgolint
 JavaScript/TypeScript  types  vue|vue-tsc  vue-tsc  vue-tsc typescript @types/node
 JavaScript/TypeScript  types  svelte|svelte-check  svelte-check  svelte-check typescript @types/node
 JavaScript/TypeScript  types  astro|@astrojs/check  astro check  @astrojs/check typescript @types/node
@@ -560,6 +560,39 @@ BIOME = """{
     }
   }}
 }""".replace("SHELL", SHELL)
+# A new Oxlint project gets these settings, and type-aware checks for promises that a
+# library returns, which Biome's noFloatingPromises misses.
+OXLINT = """{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "vitest"],
+  "rules": {
+    "no-empty": "error",
+    "no-empty-function": "error",
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "child_process",
+            "importNames": ["exec", "execSync"],
+            "message": "SHELL"
+          },
+          {
+            "name": "node:child_process",
+            "importNames": ["exec", "execSync"],
+            "message": "SHELL"
+          }
+        ]
+      }
+    ],
+    "typescript/no-explicit-any": "error",
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "vitest/no-disabled-tests": "error",
+    "vitest/no-focused-tests": "error"
+  }
+}
+""".replace("SHELL", SHELL)
 # The rules that a kept ESLint does not have without typescript-eslint.
 SECURITY = {"noDangerouslySetInnerHtml": "error", "noGlobalEval": "error"}
 # Calls that run text as a command, in every form of import, for Biome. A shell reads it.
@@ -1575,7 +1608,7 @@ class Setup:
             if command.startswith("biome"):
                 self.biome(unit, jobs, kept)
             if command.startswith("oxlint"):
-                self.settings(unit, ".oxlintrc.json")
+                self.settings(unit, ".oxlintrc.json", OXLINT)
             if "types" in jobs:
                 self.typescript(unit)
             if command.endswith("tsc"):
@@ -2341,6 +2374,7 @@ JavaScript/TypeScript  linter  export const canary = 1;\ndebugger;\n  warnings h
 JavaScript/TypeScript  format  export const canary=1;\n
 JavaScript/TypeScript  swallowed errors  export const canary = 1;\ntry {\n\tcanary.toFixed();\n} catch {}\n  biome needs the rule noEmptyBlockStatements, oxlint and eslint "no-empty": "error"
 JavaScript/TypeScript  unawaited promises  export const canary = () => Promise.resolve(1);\ncanary();\n  biome needs the rule noFloatingPromises, oxlint --type-aware with the package oxlint-tsgolint and "typescript/no-floating-promises": "error", eslint "@typescript-eslint/no-floating-promises": "error"
+JavaScript/TypeScript  unawaited library promises  import { readFile } from "node:fs/promises";\nexport const canary = () => readFile("canary.txt");\ncanary();\n  oxlint --type-aware with the package oxlint-tsgolint and "typescript/no-floating-promises": "error" stops promises that a library returns; biome's noFloatingPromises misses library promises, and eslint needs "@typescript-eslint/no-floating-promises": "error"
 JavaScript/TypeScript  swallowed promise errors  export const canary = () => Promise.resolve(1).catch(() => {});\n  biome needs the rule noEmptyBlockStatements, oxlint and eslint "no-empty-function": "error"
 JavaScript/TypeScript  commands built from input  import { execSync } from "node:child_process";\n\nexport const canary = (name = "") => execSync(`ls ${name}`);\n  biome needs the plugin scripts/no-shell.grit, which `pipeline.py setup` writes
 Python  -  CANARY = 1\n

@@ -247,9 +247,11 @@ KNOWN_BAD = {
     # The scanner names these without the distribution, and only with it in `distro`.
     "apk": "pkg:apk/alpine/openssl@3.0.7-r0?distro=alpine-3.17",
     "deb": "pkg:deb/debian/openssl@3.0.11-1~deb12u1?distro=debian-12",
+    "rpm": "pkg:rpm/almalinux/openssl@3.0.7-25.el9_3?arch=x86_64"
+    "&distro=almalinux-9.3&epoch=1&upstream=openssl-3.0.7-25.el9_3.src.rpm",
 }
 # Packages of a Linux distribution. The advisories name their source package.
-DISTRIBUTIONS = ("apk", "deb")
+DISTRIBUTIONS = ("apk", "deb", "rpm")
 # Malicious versions. One of them is enough: an advisory can be withdrawn.
 KNOWN_MALWARE = {
     "npm": (
@@ -1953,8 +1955,12 @@ def _package_files(
 
 def _source(purl: str) -> str:
     """For a package of a Linux distribution, the source package, which the advisories
-    name: openssl for libssl3. Debian names no point release there: debian-12."""
+    name: openssl for libssl3. Debian names no point release there: debian-12. An rpm
+    purl keeps its binary name and version: its upstream qualifier is a source-rpm
+    filename, and the OSV lockfile uses the binary package."""
     kind = purl.removeprefix("pkg:").partition("/")[0]
+    if kind == "rpm":
+        return purl
     head, _, rest = purl.partition("?")
     if kind not in DISTRIBUTIONS or not rest or "@" not in head:
         return purl
@@ -2031,7 +2037,76 @@ def _write_bom(path: Path, purls: Iterable[str]) -> None:
 NO_FIX = "no fix yet"
 MALWARE = "malware: "
 # What a Linux distribution has not fixed yet, no image of it can avoid.
-DISTRIBUTION_LISTS = ("Alpine", "Chainguard", "Debian", "Ubuntu", "Wolfi")
+DISTRIBUTION_LISTS = (
+    "AlmaLinux",
+    "Alpine",
+    "Chainguard",
+    "Debian",
+    "Rocky Linux",
+    "Ubuntu",
+    "Wolfi",
+)
+# The rpm namespaces of syft purls whose OSV ecosystem can be derived. Fedora has no OSV
+# ecosystem, and Red Hat advisories need a repository-qualified ecosystem (such as
+# Red Hat:enterprise_linux:8::baseos) that a syft purl does not carry: those purls are
+# skipped instead of failing the scan.
+RPM_ECOSYSTEMS = {"almalinux": "AlmaLinux", "rocky": "Rocky Linux"}
+
+
+def _rpm_package(purl: str) -> dict[str, str] | None:
+    """The OSV-scanner JSON package of an rpm purl, or None when OSV has no list for
+    its distribution. The version gets the epoch from the purl's epoch qualifier."""
+    kind, _, rest = purl.removeprefix("pkg:").partition("/")
+    if kind != "rpm":
+        return None
+    head, _, query = rest.partition("?")
+    namespace, slash, path = head.partition("/")
+    if not slash or "@" not in path:
+        return None
+    name, _, version = path.rpartition("@")
+    if not name or not version:
+        return None
+    qualifiers = {}
+    for pair in query.partition("#")[0].split("&"):
+        key, equal, value = pair.partition("=")
+        if equal:
+            qualifiers[key] = unquote(value)
+    distro_id, _, release = qualifiers.get("distro", "").partition("-")
+    ecosystem = RPM_ECOSYSTEMS.get(namespace.lower())
+    if not ecosystem or distro_id.lower() != namespace.lower():
+        return None
+    major = release.partition(".")[0]
+    if not major.isdigit():
+        return None
+    version = unquote(version)
+    if ":" not in version and qualifiers.get("epoch"):
+        version = f"{qualifiers['epoch']}:{version}"
+    return {
+        "name": unquote(name),
+        "version": version,
+        "ecosystem": f"{ecosystem}:{major}",
+    }
+
+
+def _write_osv(path: Path, purls: Iterable[str]) -> bool:
+    """Write the rpm purls as an OSV-scanner custom JSON lockfile, when any convert."""
+    packages = [
+        {"package": package, "purl": purl}
+        for purl in purls
+        if (package := _rpm_package(purl))
+    ]
+    if not packages:
+        return False
+    payload = {
+        "results": [
+            {
+                "source": {"path": path.name, "type": "lockfile"},
+                "packages": packages,
+            }
+        ]
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return True
 
 
 @dataclass(frozen=True)
@@ -2149,23 +2224,36 @@ def _vulnerabilities(
     `before`: the packages that were there before. A vulnerability counts as old when
     a package of the same name had it then, also in another version."""
     tool = find_tool("osv-scanner", scratch, env)
-    planted = scratch / "planted.cdx.json"
     kinds = {_kind_and_name(purl)[0] for purl in purls}
     command = [tool, "scan", "source", "--format", "json"]
-    # By file: the packages in it, and whether they were there before.
+    # By file: the packages in it, and whether they were there before. rpm packages go
+    # into an OSV-scanner custom JSON lockfile; all other packages keep their CDX file.
     sources = {
-        "packages.cdx.json": [purl for purl in purls if purl not in before],
-        "before.cdx.json": [purl for purl in purls if purl in before],
-        "gone.cdx.json": sorted(before - set(purls)),  # only for what they had
+        "packages": [purl for purl in purls if purl not in before],
+        "before": [purl for purl in purls if purl in before],
+        "gone": sorted(before - set(purls)),  # only for what they had
     }
-    for name, wanted in sources.items():
+    for role, wanted in sources.items():
         if wanted:
-            _write_bom(scratch / name, wanted)
-            command += ["--lockfile", str(scratch / name)]
+            cdx = [p for p in wanted if _kind_and_name(p)[0] != "rpm"]
+            if cdx:
+                path = scratch / f"{role}.cdx.json"
+                _write_bom(path, cdx)
+                command += ["--lockfile", str(path)]
+            path = scratch / f"{role}.osv.json"
+            if _write_osv(path, wanted):
+                command += [f"--lockfile=osv-scanner:{path}"]
     bad = [KNOWN_BAD[kind] for kind in sorted(kinds & set(KNOWN_BAD))]
     malware = {purl for kind in kinds for purl in KNOWN_MALWARE.get(kind, ())}
-    _write_bom(planted, [*bad, *sorted(malware)])
-    command += ["--lockfile", str(planted)]
+    planted = [*bad, *sorted(malware)]
+    cdx = [p for p in planted if _kind_and_name(p)[0] != "rpm"]
+    if cdx:
+        path = scratch / "planted.cdx.json"
+        _write_bom(path, cdx)
+        command += ["--lockfile", str(path)]
+    path = scratch / "planted.osv.json"
+    if _write_osv(path, planted):
+        command += [f"--lockfile=osv-scanner:{path}"]
     limit, note = PUSH_SECONDS if push else TIMEOUT_SECONDS, ""
     if online:
         result = _osv(command, scratch, env, limit)
@@ -2218,9 +2306,15 @@ def _vulnerabilities(
             f"the vulnerability check failed: {text[-600:]}{hint}"
         ) from None
     pending, proven, had = [], set(), set()
+    roles = {
+        f"{role}.{kind}.json": role
+        for role in ("packages", "before", "gone", "planted")
+        for kind in ("cdx", "osv")
+    }
     for source in results:
         file = Path(source["source"]["path"]).name
-        control = file == planted.name
+        role = roles.get(file, "")
+        control = role == "planted"
         for package in source["packages"]:
             info = package["package"]
             where = (info["ecosystem"], info["name"].lower())
@@ -2234,9 +2328,9 @@ def _vulnerabilities(
                 if any(not item.waits for item in items):
                     proven.add(f"fixed {name}")
                 continue
-            if file != "packages.cdx.json":
+            if role != "packages":
                 had |= {(*where, name) for item in items for name in item.ids}
-            if file != "gone.cdx.json":
+            if role != "gone":
                 pending += [(where, item) for item in items]
     found = [
         replace(item, old=any((*where, name) in had for name in item.ids))

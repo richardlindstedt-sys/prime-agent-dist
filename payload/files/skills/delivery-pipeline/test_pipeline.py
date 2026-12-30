@@ -34,6 +34,7 @@ SIGNS = {
         "format": "canary=1",
         "swallowed errors": "catch {}",
         "unawaited promises": "Promise.resolve(1);",
+        "unawaited library promises": 'readFile("canary.txt")',
         "swallowed promise errors": ".catch(() => {})",
         "commands built from input": "execSync(`ls",
         "tests": "throw new Error()",
@@ -263,6 +264,7 @@ class ProveTest(PipelineTest):
             (JS, "linter"): "--deny-warnings",
             (JS, "swallowed errors"): "noEmptyBlockStatements",
             (JS, "unawaited promises"): "--type-aware",
+            (JS, "unawaited library promises"): "misses library promises",
             (JS, "swallowed promise errors"): "no-empty-function",
             (JS, "commands built from input"): "scripts/no-shell.grit",
             (JS, "skipped tests"): "noSkippedTests",
@@ -293,7 +295,7 @@ class ProveTest(PipelineTest):
         self.write({"scripts/check": "#!/bin/sh\n# eslint, tsc, vitest\necho ok\n"})
         code, text = self.prove()
         self.assertEqual(code, 1)
-        self.assertEqual(text.count("NOT STOPPED"), 12)
+        self.assertEqual(text.count("NOT STOPPED"), 13)
         self.assertIn("Nothing is checked: ", text)
         self.assertIn("a comment is no check", text)
 
@@ -1251,7 +1253,10 @@ class SetupTest(PipelineTest):
         table = self.table()
         self.assertEqual(table["types"], ("tsc --noEmit", "fast"))
         self.assertEqual(
-            table["format and linter"], ("biome ci --error-on-warnings .", "fast")
+            table["format and strict rules"], ("biome ci --error-on-warnings .", "fast")
+        )
+        self.assertEqual(
+            table["linter"], ("oxlint --type-aware --deny-warnings", "fast")
         )
         self.assertEqual(table["tests"], ('vitest run --exclude "e2e/**"', "fast"))
         self.assertEqual(table["lock file"], ("npm ci --dry-run", "fast"))
@@ -1268,12 +1273,28 @@ class SetupTest(PipelineTest):
         for name in ("strict", "noUncheckedIndexedAccess", "noUnusedLocals", "noEmit"):
             self.assertIs(options[name], True)
         self.assertEqual(options["jsx"], "react-jsx")
+        oxlint = json.loads(self.read(".oxlintrc.json"))
+        self.assertEqual(oxlint["plugins"], ["typescript", "vitest"])
+        rules = oxlint["rules"]
+        for rule in (
+            "no-empty",
+            "no-empty-function",
+            "typescript/no-floating-promises",
+            "typescript/no-misused-promises",
+            "typescript/no-explicit-any",
+            "vitest/no-disabled-tests",
+            "vitest/no-focused-tests",
+            "no-restricted-imports",
+        ):
+            self.assertIn(rule, rules)
         biome = json.loads(self.read("biome.json"))
         rules = biome["linter"]["rules"]
-        self.assertEqual(rules["preset"], "recommended")
-        self.assertEqual(rules["nursery"]["noMisusedPromises"], "error")
-        self.assertEqual(rules["suspicious"]["noEmptyBlockStatements"], "error")
-        self.assertEqual(rules["suspicious"]["useExpect"], "error")
+        self.assertEqual(rules["preset"], "none")
+        self.assertEqual(
+            rules["suspicious"],
+            {"noFocusedTests": "error", "noSkippedTests": "error"},
+        )
+        self.assertEqual(biome["assist"], {"enabled": False})
         self.assertEqual(biome["plugins"], ["./scripts/no-shell.grit"])
         self.assertIn("`$_.execSync($...)`", self.read("scripts/no-shell.grit"))
         self.assertIn("!**/*.svg", biome["files"]["includes"])
@@ -1285,7 +1306,8 @@ class SetupTest(PipelineTest):
         steps = [
             "1. git init",
             "supply_chain.py setup --hook --no-next",
-            "npm install -D --ignore-scripts knip @biomejs/biome @types/node vitest",
+            "npm install -D --ignore-scripts knip @biomejs/biome oxlint oxlint-tsgolint "
+            "@types/node vitest @playwright/test @axe-core/playwright",
             "src/<name>.test.ts",
             "main way through, beside e2e/start.spec.ts",
             "write ENVIRONMENT.md as ~/.prime/agent/ENGINEERING.md says, with the line "
@@ -1447,11 +1469,14 @@ class SetupTest(PipelineTest):
         data = {"devDependencies": {"oxlint": "1"}}
         self.write({"package.json": json.dumps(data), "package-lock.json": "{}"})
         self.write({"a.ts": "export const a = 1;\n"})
-        for _ in range(2):  # the second time, biome.json is there
+        for _ in range(2):  # the second time, biome.json and .oxlintrc.json are there
             text = self.setup_text()
             self.assertIn("oxlint-tsgolint", text)
-            self.assertIn('add to .oxlintrc.json: "no-empty": "error"', text)
+            self.assertNotIn("add to .oxlintrc.json", text)
             self.assertNotIn("add to biome.json", text)
+        self.assertIn(
+            '"typescript/no-floating-promises": "error"', self.read(".oxlintrc.json")
+        )
         # Biome adds only what Oxlint lacks: the shell commands in each form of import.
         biome = json.loads(self.read("biome.json"))
         self.assertEqual(
@@ -1569,7 +1594,8 @@ class SetupTest(PipelineTest):
         self.assertFalse((self.root / "scripts/check").exists())
         self.assertEqual(self.read("scripts/check.sh"), check)
         self.assertIn("add to scripts/check.sh what it does not run yet:", text)
-        self.assertIn("- format and linter: `biome ci", text)
+        self.assertIn("- format and strict rules: `biome ci", text)
+        self.assertIn("- linter: `oxlint --type-aware --deny-warnings`", text)
         self.assertIn("- unused files and packages: `knip", text)  # only installed
         self.assertNotIn("- tests: ", text)
         self.assertNotIn("- types: ", text)
@@ -2013,7 +2039,7 @@ class SetupTest(PipelineTest):
         self.assertIn(" @types/node@", self.setup_text())
 
     def test_javascript_without_types_and_names_from_nowhere(self) -> None:
-        package = {"devDependencies": {"jest": "30"}}
+        package = {"devDependencies": {"jest": "30", "@biomejs/biome": "2"}}
         self.write({"package.json": json.dumps(package), "package-lock.json": "{}"})
         self.write({"src/a.js": "export const a = 1;\n"})
         self.setup_text()

@@ -34,6 +34,7 @@ import posixpath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -75,6 +76,8 @@ MAX_DOWNLOAD = 100 * 1024 * 1024
 OURS = ".prime-agent"  # marks the versions that this script installed
 
 BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+WEB_BROWSERS = ".local/share/prime-agent-web/browsers"
+OFFLINE_ENV = "PRIME_AGENT_OFFLINE_BUNDLE"
 CHROME_DEB = "https://dl.google.com/linux/direct/google-chrome-stable_current_{}.deb"
 APT_COMMANDS = f"""\
   curl -fsSLo /tmp/google-chrome.deb {CHROME_DEB} &&
@@ -337,7 +340,23 @@ def find_browser() -> str | None:
     if chosen:
         return chosen
     found = filter(None, map(_which, BROWSERS))
-    return next((program for program in found if not _is_snap(program)), None)
+    system = next((program for program in found if not _is_snap(program)), None)
+    return system or _bundled_browser()
+
+
+def _bundled_browser() -> str | None:
+    """The Chromium that setup installed for web search, if it is there."""
+    browsers = Path.home() / WEB_BROWSERS
+    found = [
+        path
+        for folder in browsers.glob("chromium-*")
+        for pattern in ("chrome-linux*/chrome", "chrome")
+        for path in folder.glob(pattern)
+        if path.is_file() and os.access(path, os.X_OK)
+    ]
+    if not found:
+        return None
+    return str(max(found, key=lambda path: (path.stat().st_mtime, str(path))))
 
 
 def _browser_help() -> str:
@@ -358,7 +377,103 @@ def _browser_help() -> str:
     return f"There is no Chrome or Chromium on this computer. {how}"
 
 
+def _offline_file(base: Path, relative: str) -> Path:
+    """A regular file of the bundle, without a path or link that leads out."""
+    if "\\" in relative or "\x00" in relative or relative.startswith("/"):
+        raise CheckError(f"unsafe path in the offline manifest: {relative!r}")
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CheckError(f"unsafe path in the offline manifest: {relative!r}")
+    current, root = base, base.resolve()
+    for part in parts:
+        current /= part
+        if current.is_symlink():
+            raise CheckError(f"the offline bundle entry is a link: {relative}")
+    resolved = current.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise CheckError(f"the offline manifest path leaves the bundle: {relative}")
+    return resolved
+
+
+def _offline_download(url: str, algorithm: str, expected: str) -> bytes:
+    """Read a pinned file from the offline bundle; never fall back to the network."""
+    directory = Path(os.environ[OFFLINE_ENV])
+    manifest = directory / "manifest.json"
+    try:
+        if manifest.is_symlink():
+            raise OSError("manifest must not be a link")
+        info = manifest.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+            raise OSError("not a bounded regular file")
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CheckError(
+            f"cannot read the offline manifest {manifest}: {exc}"
+        ) from None
+    if (
+        not isinstance(document, dict)
+        or type(document.get("version")) is not int
+        or document["version"] != 1
+    ):
+        raise CheckError(f"{manifest} is not an offline bundle manifest (version 1)")
+    machine = document.get("machine")
+    if machine is not None and machine != platform.machine():
+        raise CheckError(
+            f"the offline bundle is for {machine}, not {platform.machine()}"
+        )
+    files = document.get("files")
+    if not isinstance(files, list):
+        raise CheckError(f"{manifest} has no list of files")
+    entries: dict[str, dict[str, Any]] = {}
+    for entry in files:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("url"), str)
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("size"), int)
+            or isinstance(entry.get("size"), bool)
+            or entry["size"] < 0
+            or not isinstance(entry.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        ):
+            raise CheckError(f"{manifest} has an invalid file entry")
+        if entry["url"] in entries:
+            raise CheckError(f"{manifest} lists {entry['url']} twice")
+        entries[entry["url"]] = entry
+    entry = entries.get(url)
+    if entry is None:
+        raise CheckError(f"{url} is not in the offline bundle {directory}")
+    path = _offline_file(directory, entry["path"])
+    if not path.is_file():
+        raise CheckError(f"the offline bundle entry is not a file: {entry['path']}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CheckError(f"cannot read {url} from the offline bundle: {exc}") from None
+    if len(data) != entry["size"]:
+        raise CheckError(
+            f"{url} in the offline bundle has {len(data)} bytes, expected "
+            f"{entry['size']}; nothing was installed"
+        )
+    found = hashlib.sha256(data).hexdigest()
+    if found != entry["sha256"]:
+        raise CheckError(
+            f"{url} in the offline bundle has sha256 {found}, expected "
+            f"{entry['sha256']}; nothing was installed"
+        )
+    return data
+
+
 def _download(url: str, algorithm: str, expected: str) -> bytes:
+    if os.environ.get(OFFLINE_ENV):
+        data = _offline_download(url, algorithm, expected)
+        found = hashlib.new(algorithm, data).hexdigest()
+        if found != expected:
+            raise CheckError(
+                f"{url} has {algorithm} {found}, expected {expected}; "
+                "nothing was installed"
+            )
+        return data
     print(f"Downloading {url}", flush=True)
     try:
         with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310
@@ -377,11 +492,27 @@ def _unpack_texts(data: bytes, folder: Path) -> None:
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for member in archive:
             wanted = TEXTS.fullmatch(member.name)
-            content = archive.extractfile(member) if wanted else None
-            if wanted and content:
-                target = folder / (wanted[2] or wanted[1])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content.read())
+            if not wanted:
+                continue
+            if not member.isreg():
+                raise CheckError(
+                    f"unsafe member in the agent-browser texts: {member.name!r}"
+                )
+            content = archive.extractfile(member)
+            if content is None:
+                raise CheckError(
+                    f"cannot read the agent-browser texts member: {member.name!r}"
+                )
+            name = wanted[2] or wanted[1]
+            if any(part in ("", ".", "..") for part in name.split("/")):
+                raise CheckError(f"unsafe path in the agent-browser texts: {name!r}")
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or not target.resolve().is_relative_to(
+                folder.resolve()
+            ):
+                raise CheckError(f"unsafe path in the agent-browser texts: {name!r}")
+            target.write_bytes(content.read())
 
 
 def _install_tool() -> None:

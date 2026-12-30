@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -943,6 +944,165 @@ class Install(Base):
     def test_the_user_can_name_the_browser(self):
         os.environ["AGENT_BROWSER_EXECUTABLE_PATH"] = "/opt/chrome"
         self.assertEqual(browser.find_browser(), "/opt/chrome")
+
+    def test_the_browser_comes_from_the_web_install_when_the_system_has_none(self):
+        (self.bin / "google-chrome").unlink()
+        bundled = (
+            self.home
+            / ".local/share/prime-agent-web/browsers/chromium-1260/chrome-linux64/chrome"
+        )
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+        bundled.chmod(0o755)
+        self.assertEqual(browser.find_browser(), str(bundled))
+        code, out, _ = self.cli("install")
+        self.assertEqual(code, 0)
+        self.assertIn(f"Browser: {bundled}\n", out)
+        # The other layout of the Chromium archive.
+        bundled.unlink()
+        bundled.parent.rmdir()
+        direct = self.home / ".local/share/prime-agent-web/browsers/chromium-999/chrome"
+        direct.parent.mkdir(parents=True)
+        direct.write_text("#!/bin/sh\n", encoding="utf-8")
+        direct.chmod(0o755)
+        self.assertEqual(browser.find_browser(), str(direct))
+
+    def test_install_reads_its_files_from_an_offline_bundle(self):
+        bundle = self.home / "bundle"
+        files = bundle / "files"
+        files.mkdir(parents=True)
+        urls = (
+            (f"{browser.RELEASE}/v{browser.VERSION}/linux-x64", self.binary),
+            (f"{browser.PACKAGE}/agent-browser-{browser.VERSION}.tgz", self.archive),
+        )
+        entries = []
+        for number, (url, data) in enumerate(urls):
+            name = f"files/{number}"
+            (bundle / name).write_bytes(data)
+            entries.append(
+                {
+                    "url": url,
+                    "path": name,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "machine": platform.machine(),
+                    "files": entries,
+                }
+            )
+        )
+        os.environ[browser.OFFLINE_ENV] = str(bundle)
+        self.patch(
+            mock.patch.object(
+                browser.urllib.request,
+                "urlopen",
+                side_effect=AssertionError("the network was used"),
+            )
+        )
+        code, out, err = self.cli("install")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Installed agent-browser", out)
+        self.assertEqual(self.asked, [])
+        self.assertTrue((self.share / browser.VERSION / "bin/agent-browser").is_file())
+
+
+class OfflineDownloads(Base):
+    def setUp(self):
+        super().setUp()
+        self.bundle = self.home / "bundle"
+        (self.bundle / "files").mkdir(parents=True)
+        self.data = b"#!/bin/sh\necho tool 1.0\n"
+        self.url = "https://downloads.invalid/tool"
+        self.entry = {
+            "url": self.url,
+            "path": "files/tool",
+            "size": len(self.data),
+            "sha256": hashlib.sha256(self.data).hexdigest(),
+        }
+        (self.bundle / "files/tool").write_bytes(self.data)
+        self.write_manifest([self.entry])
+        os.environ[browser.OFFLINE_ENV] = str(self.bundle)
+        self.patch(
+            mock.patch.object(
+                browser.urllib.request,
+                "urlopen",
+                side_effect=AssertionError("the network was used"),
+            )
+        )
+
+    def write_manifest(self, entries, **extra):
+        manifest = {
+            "version": 1,
+            "machine": platform.machine(),
+            "files": entries,
+            **extra,
+        }
+        (self.bundle / "manifest.json").write_text(json.dumps(manifest))
+
+    def test_reads_sha256_and_sha512_pins_without_network(self):
+        self.assertEqual(
+            browser._download(
+                self.url, "sha256", hashlib.sha256(self.data).hexdigest()
+            ),
+            self.data,
+        )
+        self.assertEqual(
+            browser._download(
+                self.url, "sha512", hashlib.sha512(self.data).hexdigest()
+            ),
+            self.data,
+        )
+        with self.assertRaisesRegex(browser.CheckError, "expected"):
+            browser._download(self.url, "sha512", "0" * 128)
+
+    def test_a_bad_offline_bundle_fails_closed(self):
+        cases = []
+        missing = json.loads((self.bundle / "manifest.json").read_text())
+        missing["files"] = []
+        cases.append(("url missing", missing))
+        wrong_size = json.loads((self.bundle / "manifest.json").read_text())
+        wrong_size["files"][0]["size"] += 1
+        cases.append(("wrong size", wrong_size))
+        wrong_hash = json.loads((self.bundle / "manifest.json").read_text())
+        wrong_hash["files"][0]["sha256"] = "0" * 64
+        cases.append(("wrong sha256", wrong_hash))
+        escape = json.loads((self.bundle / "manifest.json").read_text())
+        escape["files"][0]["path"] = "../outside"
+        cases.append(("path leaves bundle", escape))
+        absolute = json.loads((self.bundle / "manifest.json").read_text())
+        absolute["files"][0]["path"] = "/etc/passwd"
+        cases.append(("absolute path", absolute))
+        wrong_machine = json.loads((self.bundle / "manifest.json").read_text())
+        wrong_machine["machine"] = "other"
+        cases.append(("wrong machine", wrong_machine))
+        for name, manifest in cases:
+            with self.subTest(name):
+                (self.bundle / "manifest.json").write_text(json.dumps(manifest))
+                with self.assertRaises(browser.CheckError):
+                    browser._download(self.url, "sha256", self.entry["sha256"])
+        # A link that leads out of the bundle is refused too.
+        outside = self.tmp / "outside"
+        outside.write_bytes(self.data)
+        link = self.bundle / "files/link"
+        link.symlink_to(outside)
+        linked = dict(self.entry, path="files/link")
+        self.write_manifest([linked])
+        with self.assertRaisesRegex(browser.CheckError, "link"):
+            browser._download(self.url, "sha256", self.entry["sha256"])
+        # No manifest at all.
+        (self.bundle / "manifest.json").unlink()
+        with self.assertRaisesRegex(browser.CheckError, "offline manifest"):
+            browser._download(self.url, "sha256", self.entry["sha256"])
+
+    def test_a_bad_manifest_never_falls_back_to_the_network(self):
+        (self.bundle / "manifest.json").write_text("not json")
+        with self.assertRaisesRegex(browser.CheckError, "offline manifest"):
+            browser._download(self.url, "sha256", self.entry["sha256"])
 
 
 STYLE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>T</title>

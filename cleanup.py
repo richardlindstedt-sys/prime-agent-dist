@@ -190,6 +190,16 @@ TOOLS = (
         b"prime-security-source-build-v1\n",
     ),
 )
+CI_TOOL = re.compile(r"(?:node|powershell)-.+")
+CI_RECORD = ".prime-agent-ci-tools.json"
+SUPPLY_TOOL = re.compile(r"([a-z][a-z0-9_-]*)-(\d+(?:\.\d+)+)")
+OLD_INSTALL = re.compile(r"prime-agent\.old\.\d+")
+GENERATIONS = ".prime-agent-install-generations"
+STAGE_DIR = re.compile(r"\.prime-setup-stage-[0-9a-f]{32}")
+STAGE_FILE = re.compile(r"\.prime-setup-[0-9a-f]{32}\.tmp")
+DOCKER_LABEL = "com.docker.compose.project"
+DOCKER_PREFIX = "prime-pipeline-"
+DOCKER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 # The record goes last: without it, the others could not be recognized.
 SHELL_FILES = ("rc", "out", "json")
 SERENA_FILES = {"project.yml", "project.local.yml", "left-out.json", "trusted", "own"}
@@ -1540,6 +1550,511 @@ def clean_tools(root_path, result, delete):
         )
 
 
+def find_docker():
+    """Return the Docker program on PATH, or None."""
+    return shutil.which("docker")
+
+
+def docker_run(program, *arguments, timeout=30):
+    """Run one Docker command; return its output, or None when it did not work."""
+    try:
+        result = subprocess.run(  # noqa: S603 - docker found on PATH
+            [program, *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def docker_pairs(output):
+    """Return (project, ID) pairs of compose objects of this setup's proofs."""
+    pairs = []
+    for line in output.splitlines():
+        ident, sep, project = line.partition("|")
+        ident, project = ident.strip(), project.strip()
+        if sep and project.startswith(DOCKER_PREFIX) and DOCKER_ID.fullmatch(ident):
+            pairs.append((project, ident))
+    return pairs
+
+
+def clean_docker(result, delete):
+    """Remove objects of stopped prime-pipeline-* compose projects."""
+    program = find_docker()
+    if program is None:
+        return
+    if docker_run(program, "info", "--format", "{{.ServerVersion}}") is None:
+        return
+    fmt = '{{.ID}}|{{.Label "com.docker.compose.project"}}'
+    volume_fmt = '{{.Name}}|{{.Label "com.docker.compose.project"}}'
+    lists = (
+        (
+            "containers",
+            (
+                "container",
+                "ls",
+                "--all",
+                "--filter",
+                f"label={DOCKER_LABEL}",
+                "--format",
+                fmt,
+            ),
+        ),
+        (
+            "networks",
+            (
+                "network",
+                "ls",
+                "--filter",
+                f"label={DOCKER_LABEL}",
+                "--format",
+                fmt,
+            ),
+        ),
+        (
+            "volumes",
+            (
+                "volume",
+                "ls",
+                "--filter",
+                f"label={DOCKER_LABEL}",
+                "--format",
+                volume_fmt,
+            ),
+        ),
+    )
+    groups = {}
+    for kind, arguments in lists:
+        output = docker_run(program, *arguments)
+        if output is None:
+            return
+        for project, ident in docker_pairs(output):
+            group = groups.setdefault(
+                project,
+                {
+                    "containers": set(),
+                    "networks": set(),
+                    "volumes": set(),
+                    "images": set(),
+                },
+            )
+            group[kind].add(ident)
+    running = docker_run(
+        program,
+        "container",
+        "ls",
+        "--filter",
+        f"label={DOCKER_LABEL}",
+        "--format",
+        fmt,
+    )
+    if running is None:
+        return
+    running_projects = {project for project, _ in docker_pairs(running)}
+    images = docker_run(
+        program,
+        "image",
+        "ls",
+        "--filter",
+        f"label={DOCKER_LABEL}",
+        "--quiet",
+    )
+    if images is None:
+        return
+    image_ids = sorted({line.strip() for line in images.splitlines() if line.strip()})
+    if image_ids:
+        inspected = docker_run(
+            program,
+            "image",
+            "inspect",
+            "--format",
+            '{{.Id}}|{{index .Config.Labels "com.docker.compose.project"}}',
+            *image_ids,
+        )
+        if inspected is None:
+            return
+        for project, ident in docker_pairs(inspected):
+            group = groups.setdefault(
+                project,
+                {
+                    "containers": set(),
+                    "networks": set(),
+                    "volumes": set(),
+                    "images": set(),
+                },
+            )
+            group["images"].add(ident)
+    label = "Docker compose leftovers"
+    removals = (
+        ("containers", ("container", "rm", "--force", "--volumes")),
+        ("networks", ("network", "rm")),
+        ("volumes", ("volume", "rm")),
+        ("images", ("image", "rm")),
+    )
+    for project in sorted(groups):
+        if project in running_projects:
+            key = (label, "a container is still running")
+            result["kept"][key] = result["kept"].get(key, 0) + 1
+            continue
+        group = groups[project]
+        for kind, command in removals:
+            for ident in sorted(group[kind]):
+                if delete and docker_run(program, *command, ident) is None:
+                    continue
+                note(result, label, 0)
+
+
+def ci_current_folders(base):
+    """Return the CI tool folders that links in its bin folder point to."""
+    bin_path = base + "/prime-agent-setup-ci/home/.local/bin"
+    opt_path = base + "/prime-agent-setup-ci/home/.local/opt"
+    current = set()
+    try:
+        with opened(bin_path) as top:
+            for name in os.listdir(top):
+                info = os.stat(name, dir_fd=top, follow_symlinks=False)
+                if not stat.S_ISLNK(info.st_mode):
+                    continue
+                target = os.readlink(name, dir_fd=top)
+                if not target.startswith("/"):
+                    target = bin_path + "/" + target
+                target = os.path.normpath(target)
+                if inside(target, opt_path):
+                    folder = target[len(opt_path) :].lstrip("/").split("/", 1)[0]
+                    if folder:
+                        current.add(folder)
+    except (FileNotFoundError, Unsafe, OSError):
+        pass
+    return current
+
+
+def clean_dangling_links(base, opt_path, removed):
+    """Remove owned bin links that point into a tool folder just removed."""
+    bin_path = base + "/prime-agent-setup-ci/home/.local/bin"
+    try:
+        with opened(bin_path) as top:
+            for name in os.listdir(top):
+                try:
+                    info = os.stat(name, dir_fd=top, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid():
+                    continue
+                target = os.readlink(name, dir_fd=top)
+                if not target.startswith("/"):
+                    target = bin_path + "/" + target
+                target = os.path.normpath(target)
+                if not inside(target, opt_path):
+                    continue
+                folder = target[len(opt_path) :].lstrip("/").split("/", 1)[0]
+                if folder in removed and not os.path.lexists(opt_path + "/" + folder):
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=top)
+    except (FileNotFoundError, Unsafe, OSError):
+        pass
+
+
+def clean_ci_tools(base, result, delete):
+    """Delete old pinned CI tool folders a week after the newest one."""
+    top_path = base + "/prime-agent-setup-ci/home/.local/opt"
+    with opened(top_path) as top:
+        top_mount = mount_id(top)
+        current = ci_current_folders(base)
+        groups = {}
+        for name in os.listdir(top):
+            if not CI_TOOL.fullmatch(name):
+                continue
+            try:
+                folder = owned_dir(top, name)
+            except INPUT_ERRORS:
+                continue
+            if folder is None:
+                continue
+            try:
+                if mount_id(folder) != top_mount:
+                    continue
+                data, info = owned_file(folder, CI_RECORD, MAX_SHELL_STATE)
+            except INPUT_ERRORS:
+                continue
+            finally:
+                os.close(folder)
+            try:
+                record = json_object(data.decode("utf-8"))
+            except (UnicodeError, ValueError, RecursionError):
+                continue
+            if not all(
+                isinstance(record.get(key), str) and record[key]
+                for key in ("url", "sha256", "tree")
+            ):
+                continue
+            kind = name.split("-", 1)[0]
+            groups.setdefault(kind, []).append((info.st_mtime, name))
+        wanted = set()
+        cutoff = time.time() - 7 * DAY
+        for found in groups.values():
+            newest = max(mtime for mtime, _ in found)
+            if newest >= cutoff:
+                continue
+            for mtime, name in found:
+                if mtime < newest and name not in current:
+                    wanted.add(name)
+        if wanted:
+            sweep(
+                top,
+                "old CI tool versions",
+                wanted.__contains__,
+                lambda _: None,
+                result,
+                delete,
+            )
+            if delete:
+                clean_dangling_links(base, top_path, wanted)
+
+
+def clean_supply_chain(base, result, delete):
+    """Delete old cached supply-chain tool versions after the newest is a week old."""
+    top_path = base + "/supply-chain"
+    with opened(top_path) as top:
+        top_mount = mount_id(top)
+        groups = {}
+        for name in os.listdir(top):
+            match = SUPPLY_TOOL.fullmatch(name)
+            if match is None:
+                continue
+            tool, version = match[1], match[2]
+            try:
+                parts = tuple(int(part) for part in version.split("."))
+            except ValueError:
+                continue
+            try:
+                folder = owned_dir(top, name)
+            except INPUT_ERRORS:
+                continue
+            if folder is None:
+                continue
+            try:
+                if mount_id(folder) != top_mount:
+                    continue
+                info = os.stat(tool, dir_fd=folder, follow_symlinks=False)
+                if not plain_file(info):
+                    continue
+            except INPUT_ERRORS:
+                continue
+            finally:
+                os.close(folder)
+            groups.setdefault(tool, []).append((parts, info.st_mtime, name))
+        wanted = set()
+        cutoff = time.time() - 7 * DAY
+        for found in groups.values():
+            newest = max(found, key=lambda item: (item[0], item[1]))
+            if newest[1] >= cutoff:
+                continue
+            for parts, _, name in found:
+                if parts < newest[0]:
+                    wanted.add(name)
+        if wanted:
+            sweep(
+                top,
+                "old supply-chain tool versions",
+                wanted.__contains__,
+                lambda _: None,
+                result,
+                delete,
+            )
+
+
+def clean_install_copies(home, result, delete):
+    """Remove old install copies and their record once the current install exists.
+
+    The generations file lists superseded paths, one per line. It is removed
+    only when every path it names is an old copy directly in the share folder
+    that this run removes or that is already gone. A path outside the share or
+    another path keeps the file for a later version.
+    """
+    share_path = home + "/.local/share"
+    try:
+        share = open_absolute(share_path)
+    except (FileNotFoundError, Unsafe):
+        return
+    try:
+        try:
+            current = owned_dir(share, "prime-agent")
+        except INPUT_ERRORS:
+            return
+        if current is None:
+            return
+        try:
+            if mount_id(current) != mount_id(share):
+                return
+        finally:
+            os.close(current)
+        old = {name for name in os.listdir(share) if OLD_INSTALL.fullmatch(name)}
+        eligible = set()
+        for name in old:
+            try:
+                folder = owned_dir(share, name)
+            except INPUT_ERRORS:
+                continue
+            if folder is None:
+                continue
+            try:
+                if mount_id(folder) == mount_id(share):
+                    eligible.add(name)
+            except INPUT_ERRORS:
+                pass
+            finally:
+                os.close(folder)
+        if eligible:
+            sweep(
+                share,
+                "old install copies",
+                eligible.__contains__,
+                lambda _: None,
+                result,
+                delete,
+            )
+        try:
+            data, info = owned_file(share, GENERATIONS, MAX_SHELL_STATE)
+        except (FileNotFoundError, *INPUT_ERRORS):
+            return
+        keep = False
+        try:
+            lines = data.decode("utf-8").splitlines()
+        except UnicodeError:
+            lines = None
+            keep = True
+        if lines is not None:
+            for line in lines:
+                listed = line.strip()
+                if not listed:
+                    continue
+                if "\x00" in listed or not canonical(listed):
+                    keep = True
+                    break
+                path = os.path.normpath(listed)
+                name = os.path.basename(path)
+                if os.path.dirname(path) != share_path or not OLD_INSTALL.fullmatch(
+                    name
+                ):
+                    keep = True
+                    break
+                if delete:
+                    try:
+                        os.stat(name, dir_fd=share, follow_symlinks=False)
+                        keep = True
+                        break
+                    except FileNotFoundError:
+                        pass
+                elif name in old and name not in eligible:
+                    keep = True
+                    break
+        if keep:
+            return
+        if delete:
+            try:
+                now = os.stat(GENERATIONS, dir_fd=share, follow_symlinks=False)
+                if not plain_file(now) or identity(now) != identity(info):
+                    return
+                os.unlink(GENERATIONS, dir_fd=share)
+            except OSError:
+                result["errors"] += 1
+                return
+        note(result, "old install generations", info.st_size)
+    finally:
+        os.close(share)
+
+
+def clean_staging_files(top, result, delete, label, depth=0):
+    """Remove owned setup temp files below one opened directory."""
+    if depth > 32:
+        return
+    try:
+        top_mount = mount_id(top)
+        names = sorted(os.listdir(top))
+    except INPUT_ERRORS:
+        return
+    cutoff = time.time() - DAY
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=top, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child = owned_dir(top, name)
+            except INPUT_ERRORS:
+                continue
+            if child is None:
+                continue
+            try:
+                if mount_id(child) == top_mount:
+                    clean_staging_files(child, result, delete, label, depth + 1)
+            except INPUT_ERRORS:
+                pass
+            finally:
+                os.close(child)
+            continue
+        if not STAGE_FILE.fullmatch(name) or not plain_file(info):
+            continue
+        if info.st_mtime >= cutoff:
+            continue
+        try:
+            item = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=top)
+        except OSError:
+            continue
+        try:
+            opened_info = os.fstat(item)
+            if identity(opened_info) != identity(info):
+                continue
+            if mount_id(item) != top_mount:
+                continue
+            if delete:
+                try:
+                    now = os.stat(name, dir_fd=top, follow_symlinks=False)
+                    if identity(now) != identity(info):
+                        continue
+                    os.unlink(name, dir_fd=top)
+                except OSError:
+                    result["errors"] += 1
+                    continue
+            note(result, label, info.st_size)
+        except INPUT_ERRORS:
+            continue
+        finally:
+            os.close(item)
+
+
+def clean_staging(root_path, home, result, delete):
+    """Remove owned setup staging folders and temp files older than a day."""
+    label = "setup staging leftovers"
+    for path in (home + "/.local/bin", home + "/.local/share"):
+        try:
+            with opened(path) as top:
+                sweep(
+                    top,
+                    label,
+                    lambda name, top=top: (
+                        STAGE_DIR.fullmatch(name) and older(top, name, 1)
+                    ),
+                    lambda _: None,
+                    result,
+                    delete,
+                )
+        except (FileNotFoundError, Unsafe):
+            pass
+    for path in (root_path, home + "/.local/bin", home + "/.local/share"):
+        try:
+            with opened(path) as top:
+                clean_staging_files(top, result, delete, label)
+        except (FileNotFoundError, Unsafe):
+            pass
+
+
 def clean_serena(root, home, result, delete):
     """Delete what Serena stored for deleted projects, except its notes."""
     shared_mount = mount_id(root) if is_shared(root) else None
@@ -1671,6 +2186,15 @@ def clean_leftovers(root_path, home, tmp, *, delete=False, stopped=True):
         "documentation copies": lambda: clean_docs(root, base, result, delete),
         "Serena data folders": lambda: clean_serena(root, home, result, delete),
         "old tool versions": lambda: clean_tools(root_path, result, delete),
+        "old CI tool versions": lambda: clean_ci_tools(base, result, delete),
+        "old supply-chain tool versions": lambda: clean_supply_chain(
+            base, result, delete
+        ),
+        "old install copies": lambda: clean_install_copies(home, result, delete),
+        "setup staging leftovers": lambda: clean_staging(
+            root_path, home, result, delete
+        ),
+        "Docker compose leftovers": lambda: clean_docker(result, delete),
         "removed scripts": lambda: clean_removed(root_path, result, delete),
         "temporary folders": lambda: clean_temporary(tmp, result, delete),
         "unfinished tool folders": lambda: clean_temporary(

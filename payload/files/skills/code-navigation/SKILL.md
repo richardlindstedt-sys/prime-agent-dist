@@ -54,7 +54,7 @@ Paths are relative to the repository. A name path is `Class/method` or `function
 
 ## Languages
 
-The languages are chosen when the server starts: those that the project uses and whose tools are installed. The servers for Rust, Java, C#, Ruby, Vue, Svelte and Astro run code of the project while they load it. They start once the project was built or its dependencies were installed here, so that a repository runs nothing just because it was opened. PowerShell waits for `--trust yes` when the project has a `PSScriptAnalyzerSettings.psd1` in its top folder, because its analyzer loads the rule modules that this file names.
+The languages are chosen when the server starts: those that the project uses and whose tools are installed. The servers for Rust, Java, C#, Ruby, Vue, Svelte and Astro run code of the project while they load it. They start once the project was built or its dependencies were installed here, so that a repository runs nothing just because it was opened. PowerShell waits for `--trust yes` when the project has a `PSScriptAnalyzerSettings.psd1` in its top folder. Its analyzer runs in an empty private folder unless the project is trusted and that settings file existed at start; then it runs in the project so relative rule paths resolve. A settings file that appears later in the session is never loaded.
 
 ```sh
 python3 ~/.prime/agent/skills/code-navigation/start_serena.py --status              # which are served, which are not and why

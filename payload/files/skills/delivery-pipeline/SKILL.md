@@ -49,7 +49,8 @@ work, so do not write these files by hand:
    For another language add its formatter, linter and tests to the table yourself.
 2. `python3 ~/.prime/agent/skills/delivery-pipeline/pipeline.py prove`. It plants typical
    mistakes in a copy of the project, one at a time: a wrong type, a swallowed error, a
-   forgotten promise, a failing test, an empty catch block, an unused Bicep variable,
+   forgotten promise (also one returned by a library, which Biome's rule misses), a
+   failing test, an empty catch block, an unused Bicep variable,
    `MAINTAINER` in a Dockerfile, an unquoted `[ -n $VAR ]`, trailing whitespace, a broken
    link, and a token where the check itself scans for secrets. The check has to fail for
    each. A product bug that a test of the product catches, and what prove does not know,
@@ -173,7 +174,10 @@ work, so do not write these files by hand:
      the `.env` files; `docker:NAME` checks only its packages. Has the release of its Linux
      distribution fixes that the image lacks? Build on the newest image of that release,
      or update its packages in the Dockerfile, such as `apk upgrade --no-cache` or
-     `apt-get update && apt-get upgrade -y`.
+     `apt-get update && apt-get upgrade -y`. For rpm images, AlmaLinux and Rocky Linux
+     packages are checked in their major release's OSV ecosystem (such as `AlmaLinux:9`);
+     Fedora has no OSV database and Red Hat advisories need repository-qualified
+     ecosystems that a syft purl does not carry, so those rpm packages are skipped.
 
    It scans the commit and its history for secrets, writes a CycloneDX SBOM and fails on
    known vulnerabilities from severity 7 (`--fail-on`). A vulnerability in a package of a

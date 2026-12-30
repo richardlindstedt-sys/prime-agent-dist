@@ -259,32 +259,32 @@
       "derived": true,
       "path": "files/skills/delivery-pipeline/SKILL.md",
       "role": "source",
-      "sha256": "68aea90a3a6924e365de9cbe181f1a1cacad2cc6b727754ddbef0b448b378f31",
+      "sha256": "92db30e6623e505ed6f24b2018a748f726913db2515437e46ea78c87e66af305",
       "source": "project-authored delivery workflow",
       "source_sha256": "9b4cce5a6798cf076970880b04cf12a80fec8bf7880a79d716fda2086d0249f4"
     },
     {
       "path": "files/skills/delivery-pipeline/supply_chain.py",
       "role": "source",
-      "sha256": "24b9f38117dc0251eab50db573637808a1894a835bc8ece9f9ba4e1655094e56",
+      "sha256": "bbf14fb4f7d1e9c54e2f6a1211846fbfa638b219627f1a7eec24ff909eeb1f8a",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/test_supply_chain.py",
       "role": "source",
-      "sha256": "7f4cbf1282b5679103701e713f6091b61221f9cb421f1f56b78adc668fd7e370",
+      "sha256": "74f317da703ee141778cab1b5f73b81cb25f35c9cba6a8e8a89ce25653e33920",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/pipeline.py",
       "role": "source",
-      "sha256": "314aebe6f9ba56f532599120d28b4abf35d56c2228fdd55e0b6aa100ea1db596",
+      "sha256": "d2b8695b8db62bfb4aba61dc5b093e302ae08c7938ae0cff615c53efa5a28285",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/test_pipeline.py",
       "role": "source",
-      "sha256": "910d9c721eb2e8de517e0b39d51bce2fec243ec63579d6f80209d92cc393b254",
+      "sha256": "e5dff6fb086c3f41572da0310132d586b815a9a13960f4a692176d4ff34d60ad",
       "source": "project-authored"
     },
     {
@@ -299,19 +299,19 @@
     {
       "path": "files/skills/code-navigation/SKILL.md",
       "role": "source",
-      "sha256": "30a226bbeced88ea2af6acf992f0e656ce1b9e0f4e68367be380b35c1bd12f84",
+      "sha256": "9176083a97a0b47ea714fec279ae41e6691162e483df41f8b0ae5e1c6496c7ad",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/start_serena.py",
       "role": "source",
-      "sha256": "8ec6854da951bbeb8d496c5deb62c898975cc2259d3693d72bab88246a2e6931",
+      "sha256": "9d828232c3108145e4d1234bd94943654300213abceefdbaf0592c2e4134d3ea",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/test_start_serena.py",
       "role": "source",
-      "sha256": "e89d58eb20f8616bb7369b14d6a4310270566f27e9f770e49718f72056751e02",
+      "sha256": "0f1ee215a6081ef58604adf019798f77d357093eb5550187b312ddbe2f4b2fbf",
       "source": "project-authored"
     },
     {
@@ -365,13 +365,13 @@
     {
       "path": "files/skills/ui-testing/browser.py",
       "role": "source",
-      "sha256": "fa4d27545235e74efd3b82ed565c345e5d1c85e5e8fa246722385b7260c6c7e2",
+      "sha256": "3d82028637b702fcf6eaec633735092b9f92cca8ccc8b74db7ff41dd01c1720b",
       "source": "project-authored"
     },
     {
       "path": "files/skills/ui-testing/test_browser.py",
       "role": "source",
-      "sha256": "615189c4faf150fee670449f9e1feaff2a71624732635a391606f739379c685b",
+      "sha256": "b9ddf1b8d1a81a8fdbeb55d96a4eae541a62f1719a815dd9dc80e4bc000f85ef",
       "source": "project-authored"
     },
     {

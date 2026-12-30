@@ -29,7 +29,7 @@ from urllib.request import (
 )
 from uuid import uuid4
 
-from . import core, version
+from . import core, offline, version
 
 
 class Artifact(NamedTuple):
@@ -149,6 +149,12 @@ class _Redirects(HTTPRedirectHandler):
 def _download(artifact):
     if not _url_ok(artifact.url):
         raise core.SetupError("artifact URL is outside the permitted HTTPS hosts")
+    bundle = offline.bundle()
+    if bundle is not None:
+        try:
+            return bundle.read(artifact.url, size=artifact.size, sha256=artifact.sha256)
+        finally:
+            bundle.close()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     defaults = ssl.get_default_verify_paths()
     cafile = (

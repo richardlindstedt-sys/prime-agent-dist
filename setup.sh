@@ -199,7 +199,28 @@ external_command() {
     printf '%s\n' "$path"
 }
 
-[[ $# -eq 0 ]] || fail 'no arguments are supported'
+offline=
+offline_bundle=
+if [[ $# -gt 0 ]]; then
+    case $1 in
+        --offline)
+            offline=1
+            shift
+            if [[ $# -gt 0 ]]; then
+                offline_bundle=$1
+                shift
+            fi
+            ;;
+        --offline=*)
+            offline=1
+            offline_bundle=${1#--offline=}
+            shift
+            ;;
+        *) fail 'no arguments are supported except --offline [BUNDLE]' ;;
+    esac
+fi
+[[ $# -eq 0 ]] || fail 'no arguments are supported except --offline [BUNDLE]'
+[[ ! ${PRIME_AGENT_OFFLINE_BUNDLE+x} ]] || fail 'unset PRIME_AGENT_OFFLINE_BUNDLE; use setup.sh --offline [BUNDLE]'
 [[ -z ${PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_SOCKET:-} && -z ${PRIME_AGENT_INTERNAL_DAEMON_WORKER:-} ]] ||
     fail 'run setup from an independent terminal, not from a Prime Agent session'
 [[ -t 0 && -t 2 ]] || fail 'run from an independent terminal with terminal stdin and stderr'
@@ -244,6 +265,20 @@ esac
 [[ -n $root ]] || root=/
 root=$(CDPATH='' cd -P -- "$root" && pwd -P) || fail 'cannot locate the installer'
 [[ -f $root/installer.py && -r $root/installer.py && -f $root/cleanup.py && -r $root/cleanup.py && -d $root/setup_lib && -d $root/serena && -d $root/web && -d $root/payload/files && -d $root/payload/harness && -r $root/payload/manifest.json ]] || fail 'installer files are missing'
+if [[ -z $offline && -e $root/offline/manifest.json ]]; then
+    offline=1
+    offline_bundle=$root/offline
+fi
+if [[ -n $offline ]]; then
+    [[ -n $offline_bundle ]] || offline_bundle=$root/offline
+    [[ -d $offline_bundle ]] || fail "offline bundle directory is missing: $offline_bundle"
+    offline_bundle=$(CDPATH='' cd -P -- "$offline_bundle" && pwd -P) || fail "cannot resolve offline bundle: $offline_bundle"
+    [[ $offline_bundle != *$'\n'* ]] || fail 'offline bundle path must not contain a newline'
+    [[ -f $offline_bundle/manifest.json && -r $offline_bundle/manifest.json ]] ||
+        fail "offline bundle manifest is missing: $offline_bundle/manifest.json"
+    export PRIME_AGENT_OFFLINE_BUNDLE=$offline_bundle
+    printf 'Offline bundle: %s\n' "$offline_bundle" >&2
+fi
 "$python" -I -B -c 'import json, sys; sys.exit(0 if sys.implementation.name == "cpython" and sys.version_info >= (3, 11) and sys.platform.startswith("linux") else 1)' || fail 'Linux and CPython 3.11 or later are required'
 
 trap cleanup EXIT
@@ -266,10 +301,16 @@ if ! type -P -- docker >/dev/null; then
     missing+=(docker)
 elif ! docker_access && getent group docker >/dev/null 2>&1; then
     docker_hint="To let prime-agent use Docker later, run: sudo usermod -aG docker $user"
-    printf 'Docker is installed, but your account cannot use it. Setup can add you to the docker group.\n%s\n' "$docker_risk" >&2
-    if agreed 'Let prime-agent use Docker?'; then docker=access; else hints+=("$docker_hint"); fi
+    if [[ -n $offline ]]; then
+        hints+=("$docker_hint")
+    else
+        printf 'Docker is installed, but your account cannot use it. Setup can add you to the docker group.\n%s\n' "$docker_risk" >&2
+        if agreed 'Let prime-agent use Docker?'; then docker=access; else hints+=("$docker_hint"); fi
+    fi
 fi
-if package_manager=$(external_command apt-get); then
+if [[ -n $offline ]]; then
+    manager=
+elif package_manager=$(external_command apt-get); then
     manager=apt
 elif package_manager=$(external_command pacman); then
     manager=pacman
@@ -296,7 +337,7 @@ if ! type -P -- uv >/dev/null; then
         pacman) uv=uv ;;
     esac
 fi
-if ! has_browser; then
+if [[ -z $offline ]] && ! has_browser; then
     browser_hint='To let prime-agent test web pages in a browser later, '
     case $manager in
         apt)
@@ -320,14 +361,14 @@ if ! has_browser; then
     fi
 fi
 # Before sudo: when the download fails, the browser is no reason to ask for a password.
-if [[ -n $browser && $manager == apt ]] && type -P -- sudo >/dev/null &&
+if [[ -z $offline && -n $browser && $manager == apt ]] && type -P -- sudo >/dev/null &&
     ! spin 'Downloading Google Chrome' download_browser; then
     warn 'Google Chrome was not downloaded; Prime Agent works without it'
     step_output
     browser=
     hints+=("$browser_hint")
 fi
-if [[ -n $docker || -n $browser || -n $uv || ${#packages[@]} != 0 ]]; then
+if [[ -z $offline ]] && [[ -n $docker || -n $browser || -n $uv || ${#packages[@]} != 0 ]]; then
     if ! sudo=$(external_command sudo); then
         problem='sudo is not available'
     else
@@ -489,6 +530,15 @@ print(own_rules or "")
 ok "Checked changes${summary:+: $summary}"
 spin 'Installing' "$python" -I -B "$root/installer.py" install --home "$HOME" ||
     step_failed $? 'Installation failed; files may be partly changed'
+if [[ -n $offline ]]; then
+    if spin 'Preparing Prime Agent kernel (offline)' "$python" -I -B "$root/installer.py" kernel --home "$HOME"; then
+        ok 'Prime Agent kernel ready (offline)'
+    else
+        step_output
+        warn 'Prime Agent kernel was not prepared; the first session needs network to install it. Check the offline bundle, then run setup again to retry'
+        hints+=("Without network, the Prime Agent kernel needs the bundled Python and wheels; check the bundle and run setup again.")
+    fi
+fi
 ok "Installed${summary:+: $summary}"
 [[ -z $own_rules ]] || ok "Moved your own AGENTS.md to $own_rules; Prime Agent reads it there too"
 [[ -z $removed ]] || ok "Removed $removed unchanged leftovers of older versions"
@@ -511,7 +561,8 @@ else
     step_output
 fi
 # Without a browser there is nothing to do yet: Prime Agent offers it when it needs one.
-if has_browser; then
+# Offline, the web step may have installed the bundled Chromium that browser.py finds.
+if has_browser || [[ -n $offline ]]; then
     if spin 'Installing agent-browser (web page tests)' "$python" -I -B "$HOME/.prime/agent/skills/ui-testing/browser.py" install; then
         ok 'agent-browser ready (web page tests)'
     else
