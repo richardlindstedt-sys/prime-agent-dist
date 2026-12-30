@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "a61096312fe58eb25544b3b99a5980bd46eaf63477a48d788e8740213ed0807c",
+      "sha256": "d523340668e0fd3c1d95252a8439b841bc2ece996be7368d8101b67d35fe533d",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -105,7 +105,7 @@
       "derived": true,
       "path": "files/ENGINEERING.md",
       "role": "source",
-      "sha256": "68e77e8dea1150e7632df5f2ca138c6cff92a204b7ab66c5c722c7788da7cf17",
+      "sha256": "3e39ffa2d8f06af7f8d3fcdd543ab53af46fd4049442161d050dc777f44797f4",
       "source": "project-authored consolidation of packaged AGENTS.md, engineering memory and prompt snapshots"
     },
     {
@@ -284,7 +284,7 @@
     {
       "path": "files/skills/delivery-pipeline/test_pipeline.py",
       "role": "source",
-      "sha256": "667d2b0136046355a1d000858a70f44c37d33f9960c1e911f62736851688e6a2",
+      "sha256": "ba74f85c2197d235f21502c2992ae1c4aadd1d2cb04ef25f60c7b6fcb082120e",
       "source": "project-authored"
     },
     {
@@ -347,7 +347,7 @@
     {
       "path": "files/skills/ui-testing/SKILL.md",
       "role": "source",
-      "sha256": "5c368e9facb0147f66f11f943c3fb26bfc1e2eccc289a94afaf6d0ffea5b0175",
+      "sha256": "3440005e940f4ffd6a4d2aed504c2d883159051a4abc89e30839b680e58ff658",
       "source": "project-authored"
     },
     {

@@ -2751,7 +2751,13 @@ class SetupTest(PipelineTest):
         )
         self.assertIn("install Pester, which the checks need", text)
         self.assertNotIn("ICU", text)
-        with mock.patch.dict(os.environ, {"PATH": f"/usr/bin{os.pathsep}/bin"}):
+        bare = self.temp / "bare"
+        bare.mkdir()
+        for name in ("git", "sh", "bash"):
+            if found := shutil.which(name):
+                (bare / name).symlink_to(found)
+        (bare / "python3").symlink_to(sys.executable)
+        with mock.patch.dict(os.environ, {"PATH": str(bare)}):
             text = self.setup_text()
         for tool in tools:
             self.assertIn(f"install {tool}, which the checks need: ", text)

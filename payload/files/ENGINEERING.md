@@ -69,7 +69,7 @@ Open work that outlasts a task stands in one `TASKS.md` at the root of the repos
 - Apply least privilege and deny-by-default authorization on the trusted side. Validate untrusted inputs at boundaries; use parameterized queries, contextual output encoding and established security libraries. Protect sensitive data and secrets in transit, storage, errors and logs.
 - Add tools and dependencies only when justified, and verify their identity, publisher, source, maintenance and known vulnerabilities. Take the name of a package from the documentation of the library, not from memory, and look it up before its first install, because an installed package can run code at once: `python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py look npm:<name>` (also `pypi:`, `cargo:`, `composer:`). Ask the user about one that it marks. Add npm packages with `--ignore-scripts` (`delivery-pipeline` skill, step 2). Check licenses and attribution of any third-party material before use or distribution. Within authorized scope, pin new ones where the ecosystem and project support it, in the existing native lockfile or version source, not a competing one. Prefer reproducible, updatable environments; respect offline, network, security and permission constraints.
 - When performance or resource use matters, set targets and measure representative workloads without sacrificing correctness.
-- When appropriate and authorized, add behavior-focused tests before changing untested code. Verify changes and affected callers with proportionate, deterministic tests, including meaningful failures and integration boundaries.
+- Verify changes and affected callers with proportionate, deterministic tests, including meaningful failures and integration boundaries. Where a change alters the behavior of code, follow the test-first loop below.
 - Prefer reliable diff- and impact-based test selection, and run broader tests when safe impact mapping is unavailable or uncertain. After fixing an environment-caused failure, rerun the affected failed or blocked checks and any checks whose passing evidence the fix invalidated; rerun a whole required gate when its rules require it.
 - Use isolated scratch inputs and fixtures; avoid real secrets, production state and unintended external side effects. Get authorization before accessing external systems.
 - Keep `ENVIRONMENT.md`, documentation and examples accurate when behavior, setup, security or architecture changes; follow project conventions and document prerequisites and limitations.
@@ -81,6 +81,33 @@ Open work that outlasts a task stands in one `TASKS.md` at the root of the repos
 - Consult and cite authoritative sources when needed. Separate evidence from assumptions and state consequential uncertainty and tradeoffs. Make routine, reversible decisions without delay.
 - A language or tool that may be newer than what you know, such as Blood: read its own guide before you write code (`blood guide`, `blood guide traps`, `blood guide testing`), and follow it over what you remember.
 - For code exploration and change-impact analysis, use the `code-navigation` skill: before you change, rename or remove something that other files use, look up its uses there. Another authorized codebase index or memory service (MCP or local) can add to it; check its freshness and coverage. Verify findings against current source and tests. Never index without authorization or bypass repository security rules.
+
+## Test-first loop
+
+When a change alters the behavior of code and the project has a test runner, write the test before the code:
+
+1. Red: write one test that names the behavior through a public interface and run it; see it fail for the reason you expect, not from a setup error.
+2. Green: make the smallest change that makes it pass.
+3. Refactor: clean up while the tests stay green.
+4. Repeat with the next behavior: one test and its code at a time (a vertical slice), not all tests first.
+
+A bug fix starts with a test that reproduces it. Tests assert behavior and observable results, not private calls, internal structure or that a mock was called, so a refactor leaves them unchanged; a test that passes before the change proves nothing. Use the project's test runner, fixtures and naming, and keep tests deterministic and offline. This loop is for behavior changes, not for documentation, configuration, formatting or mechanical edits. Where a test cannot come first, such as a spike or generated code, say so and add the test before the task is done; untested old code gets a test for the behavior you change, not a whole suite.
+
+## Debugging
+
+When a test, check or program fails, find the cause before you edit code:
+
+- Reproduce the failure with the smallest command or a failing test, and read the actual output, error and exit code.
+- Form one hypothesis about the cause and confirm it with a probe, such as a smaller input, a log or a debugger, before changing code. Change one thing at a time and rerun the failing check.
+- Fix the root cause, not the symptom: do not add retries, sleeps, weaker assertions or skipped checks to make a failure pass. When the test itself is wrong, say why and fix the test.
+- After the fix, keep the regression test and run the checks that the change affects. After two failed attempts, re-examine the assumptions or change the approach, and say what you tried.
+
+## Decisions, terms and refactoring
+
+- Use the project's words. When it keeps a glossary, domain model or `CONTEXT.md`, read it and use its terms in code, tests, plans and the contract; when a term is missing or changes, update that file instead of inventing a second name.
+- Record a decision that later work must not re-litigate where the project keeps its decisions, such as `docs/adr/` or its architecture docs, in the project's format: context, decision, alternatives and consequences, in a few lines. If it has no such place and the decision is consequential or hard to undo, add one short record under `docs/adr/` and link it from `ENVIRONMENT.md`. Skip routine, reversible choices.
+- Keep a refactor behavior-preserving and separate from behavior changes: run the tests before and after each small step, and add a missing test first when the behavior is untested. Limit it to the code the change touches; no opportunistic cleanup.
+- Prefer deepening a module over adding a layer: a small interface over a larger implementation is easier to test and change. Move a seam to where tests can reach it and merge shallow wrappers. When the structure or an interface changes in a consequential way, record the decision.
 
 ## Commands and probes
 
