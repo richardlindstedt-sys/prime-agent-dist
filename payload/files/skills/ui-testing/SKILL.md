@@ -9,7 +9,7 @@ You do this yourself, in the background; the user has no part in it. A test prov
 
 1. **Start the program** as the project says (`ENVIRONMENT.md`, Commands), with test data and on this computer: `server = bash("npm run dev")` runs in the background, `server.tail()` shows its output, `server.kill()` ends it.
 2. **Use it** as a person would: the main way through the change, one wrong input, and the empty or error state when the change has one.
-3. **Look at it.** Take a picture and open it with `attach_image`. Look for what is cut off, overlaps, is hard to read, is in the wrong place or missing. One to three pictures of a screen or an element are enough; a long page is shrunk until nobody can read it.
+3. **Look at it.** Take a picture and open it with `attach_image`. Look for what is cut off, overlaps, is hard to read, is in the wrong place or missing. One to three pictures of a screen or an element are enough; a long page is shrunk until nobody can read it. Attach only a few pictures in a session: a provider can reject a request with `Too many images in request` once images accumulate, so prefer the text and automated checks where they show the result, and compact or start a fresh session when that happens.
 4. **Keep a test** of the main way in the project when it has none ([Tests that stay](#tests-that-stay-in-the-project)).
 5. **Store both:** `contract.py run <slug> cN -- <test or check>`, and for the look `contract.py set <slug> cM passed --seen <picture or screen text> --evidence "<what you saw>"`. The picture must be newer than the changed files, and `report` asks for a new one when they change again. `--seen none` is for a change that nobody can see, with the reason.
 6. **Stop what you started:** the browser session, the terminal, the server.
