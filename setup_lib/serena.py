@@ -15,7 +15,9 @@ Serena runs Pyright with uvx, which would get it from PyPI, and the PyPI package
 downloads Pyright from npm; start_serena.py runs the pinned one in its place.
 Pyright always gets a pinned Node.js of its own (NODE), which installs and runs it
 by its full path: Python works without node, and with any node of the user, which
-it never replaces or shadows.
+it never replaces or shadows. The npm of that Node.js installs every other npm
+server too, so the npm of the user never runs; node and npm still have to be on
+PATH, because Serena checks for both.
 
 uv gets a temporary cache: setup writes only below ~/.prime and ~/.local.
 """
@@ -215,7 +217,7 @@ def environment(home, *, name, folder, pins, sync, works, env=None, finish=None)
 
 
 def _programs(pin):
-    """What Serena needs for this server, and setup to install it."""
+    """What Serena needs to run this server: node and npm, or pwsh."""
     return ("node", "npm") if "lock" in pin else ("pwsh",)
 
 
@@ -288,13 +290,19 @@ def language_servers(home, env=None):
     """Install Pyright and the pinned language servers whose programs are on PATH.
 
     Return whether one changed, and a warning for each one that failed: Serena
-    works without it, and the next run tries again.
+    works without it, and the next run tries again. Every npm server comes with
+    the npm of Pyright's Node.js; the npm on PATH only has to be there, as Serena
+    checks it.
     """
     home = Path(home)
     pins = json.loads(SERVERS.read_text(encoding="utf-8"))["servers"]
     changed, warnings = False, []
-    for name, pin in pins.items():
-        npm = None
+    npm = None
+    # Pyright first: the npm of its Node.js installs every other npm server. Without
+    # that Node.js, the npm on PATH installs them, as it did before.
+    order = sorted(pins, key=lambda name: pins[name]["language"] != "python")
+    for name in order:
+        pin = pins[name]
         try:
             if pin["language"] == "python":
                 node = NODE.get(platform.machine())

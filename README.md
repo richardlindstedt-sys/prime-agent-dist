@@ -85,8 +85,10 @@ Setup shows one line per step and prints the output of a step that fails.
    its size and SHA-256, about 230 MB unpacked), whatever `node` you have; it is
    never on your `PATH`. With `node` and `npm`, setup also installs the language
    servers for shell scripts, TypeScript, Vue, Svelte, Astro and PHP (about 390 MB).
-   All of them come with `npm ci`, which checks each package against a SHA-512 in this archive;
-   with `pwsh`, PSScriptAnalyzer 1.25.0 for PowerShell (a 15 MB download checked
+   Setup runs `npm ci` with the npm of that Node.js, so your own npm never runs; your
+   `node` runs them, and Serena checks for `node` and `npm` on your `PATH`. `npm ci`
+   checks each package against a SHA-512 in this archive; with `pwsh`,
+   PSScriptAnalyzer 1.25.0 for PowerShell (a 15 MB download checked
    against its size and SHA-256, about 290 MB unpacked, also if you never open
    PowerShell files). A language server that fails is a warning of its own, and its
    language stays off until setup runs again; so does a language whose program you
