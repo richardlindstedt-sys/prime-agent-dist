@@ -1007,9 +1007,7 @@ class SearchTests(Case):
     def test_code_is_searched_by_name(self) -> None:
         folder = self.local("Kit", {"form.tsx": "export {}"}, use="components")
         out = self.run_main("form", code=0)
-        self.assertIn(
-            "[Kit] (it has no pages, look for names in its code; 0 files", out
-        )
+        self.assertIn("[Kit] (it has no pages, only code; 0 files", out)
         self.assertIn(f"  by name: grep -rn NAME '{folder}'", out)
         self.assertNotIn("NOT SEARCHED", out)
 

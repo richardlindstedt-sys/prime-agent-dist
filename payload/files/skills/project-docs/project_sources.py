@@ -4,8 +4,10 @@
     project_sources.py look LOCATION [--ref REF] [--paths PATH,...]
     project_sources.py add LOCATION [--ref REF] --use USE[=PATH,...] --description TEXT
     project_sources.py add LOCATION --skill NAME [--apply DIGEST]
+    project_sources.py look LOCATION --find WORDS
+    project_sources.py add LOCATION --component ITEM [--copy FROM=TO] [--apply DIGEST]
     project_sources.py list
-    project_sources.py remove NAME [--skill NAME] [--apply DIGEST]
+    project_sources.py remove NAME [--skill NAME] [--component ITEM] [--apply DIGEST]
 
 A source is a Git repository, a website or a local folder with anything in it. `look`
 says what is in it and where it may contradict the project, and changes nothing there.
@@ -37,7 +39,7 @@ import time
 import tomllib
 import unicodedata
 from collections import Counter
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator, Sized
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -46,8 +48,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+import components
 import docs_search
 import docs_sources
+import registry
 import source_items
 from docs_search import say
 from source_items import LICENSE_RE, Problem, quoted
@@ -150,6 +154,10 @@ DESIGN_RE = re.compile(
 # Articles about good practices are no rules of anybody.
 ARTICLES = {"blog", "blogs", "posts", "articles", "news", "showcase"}
 VERSION_RE = re.compile(r"(?:version[-_]?)?v?\d+(?:\.(?:\d+|x)){0,2}", re.I)
+SETTINGS = (
+    *("components.json", "tsconfig.json", "jsconfig.json"),
+    *components.HOME_FILES,
+)
 MANIFESTS = ("package.json", "pyproject.toml", "Cargo.toml", "composer.json")
 MANIFESTS += ("go.mod", "requirements.txt", "Gemfile")
 # What two texts can contradict each other about, and a word that shows it.
@@ -172,7 +180,7 @@ MAX_INNER = 50  # folders or rule files of a repository with several packages
 JSON_SETTINGS = ("biome.json", "biome.jsonc", ".prettierrc", ".prettierrc.json")
 TOML_SETTINGS = ("pyproject.toml", "ruff.toml", ".ruff.toml", "rustfmt.toml")
 UI_KIT_RE = re.compile(
-    r"@mui/.+|antd|@chakra-ui/.+|@mantine/.+|@headlessui/.+|@radix-ui/.+|bootstrap"
+    r"@mui/.+|antd|@chakra-ui/.+|@mantine/.+|@headlessui/.+|bootstrap"
     r"|react-bootstrap|vuetify|primevue|primereact|element-plus|@fluentui/.+|daisyui"
     r"|@angular/material|quasar|naive-ui|flowbite.*|@nextui-org/.+|@heroui/.+"
 )
@@ -410,6 +418,10 @@ def _order(name: str, paths: list[str]) -> tuple[int, int, str] | None:
     return rank, depth, name
 
 
+def _is_catalog(name: str) -> bool:
+    return PurePosixPath(name).name == registry.FILE
+
+
 def _is_skill(name: str) -> bool:
     return PurePosixPath(name).name == "SKILL.md"
 
@@ -470,11 +482,23 @@ def read_repository(place: Place, store: Path, project: Path) -> Content:
             wanted = dict.fromkeys(blobs[name] for name in chosen)
             _git(store, *quick, *fetch, "--filter=blob:none", "source", *wanted, **ssh)
     sizes = source_items.sizes_of(store, [blobs[name] for name in chosen])
-    small = {n: blobs[n] for n in chosen if sizes.get(blobs[n], MAX_TEXT) < MAX_TEXT}
+    left = registry.MAX_ALL
+    small = {}
+    for name in chosen:
+        size = sizes.get(blobs[name], MAX_TEXT)
+        if not _is_catalog(name):
+            small |= {name: blobs[name]} if size < MAX_TEXT else {}
+        elif size <= min(left, registry.MAX_REGISTRY):  # half of one says nothing
+            small[name], left = blobs[name], left - size
     data = source_items.contents_of(store, small, sizes)
     for name in chosen:
         if name in data:  # as Python reads a text file
             text = re.sub("\r\n?", "\n", data[name].decode("utf-8", "replace"))
+        elif _is_catalog(name):
+            content.notes.append(
+                f"{quoted(name)} is too large, so its items are unknown"
+            )
+            continue
         elif int(_git(store, "cat-file", "-s", blobs[name], **ssh)) > 5 * MAX_TEXT:
             continue
         else:
@@ -529,6 +553,13 @@ def read_folder(folder: Path, paths: list[str]) -> Content:
                 _, parts, _ = docs_search.read_document(content.where / name)
                 if text := "\n".join(part.text for part in parts):
                     content.texts[name] = text[:MAX_TEXT]
+            elif _is_catalog(name):
+                if (content.where / name).stat().st_size > registry.MAX_REGISTRY:
+                    said = f"{quoted(name)} is too large, so its items are unknown"
+                    content.notes.append(said)
+                    continue
+                text = (content.where / name).read_text("utf-8", errors="replace")
+                content.texts[name] = text
             elif (content.where / name).stat().st_size <= 5 * MAX_TEXT:
                 text = (content.where / name).read_text("utf-8", errors="replace")
                 content.texts[name] = text[:MAX_TEXT]
@@ -645,20 +676,33 @@ def skills_in(content: Content) -> tuple[list[Skill], int]:
     return offered, own
 
 
-def components_in(content: Content) -> dict[str, str]:
-    """The items of the component registries: name and type."""
-    items: dict[str, str] = {}
-    for file, text in content.texts.items():
-        if PurePosixPath(file).name != "registry.json":
-            continue
-        with suppress(ValueError, RecursionError):
-            data = json.loads(text)
-            found = data.get("items") if isinstance(data, dict) else None
-            for item in found if isinstance(found, list) else []:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    kind = str(item.get("type", "")).removeprefix("registry:")
-                    items.setdefault(item["name"], kind)
-    return items
+def catalogs_in(content: Content, place: Place) -> list[registry.Catalog]:
+    """The catalogs of components, the one that is meant first."""
+    found, notes = registry.catalogs(
+        content.texts, content.names, _repository_of(place)
+    )
+    content.notes += [f"{quoted(note, 300)[1:-1]}" for note in notes]
+    return _asked_first(found, place.entry.get("paths", []))
+
+
+def _asked_first(
+    found: list[registry.Catalog], paths: list[str]
+) -> list[registry.Catalog]:
+    """A source can have several, and the paths of its entry say which one is meant."""
+    return sorted(
+        found, key=lambda catalog: not (paths and _in_paths(catalog.file, paths))
+    )
+
+
+def _repository_of(place: Place) -> str:
+    """owner/name of a source, by which its own addresses in a catalog are known."""
+    location = place.entry["location"]
+    if place.folder:
+        location = ""
+        with suppress(Problem):
+            folder = place.folder if place.folder.is_dir() else place.folder.parent
+            location = _git(folder, "config", "--get", "remote.origin.url").strip()
+    return registry.repository_of(location)
 
 
 def license_of(content: Content) -> str:
@@ -901,7 +945,8 @@ def read_project(start: Path, but: Place) -> Project:
     skills, complete = _session_skills(start)
     theirs, installed = set(), {}
     for key, about in _record_of(root).items.items():
-        name = source_items.skill_of(key)
+        if not (name := source_items.skill_of(key)):
+            continue
         place = f"{source_items.SKILL_FOLDER}/{name}/SKILL.md"
         if _item_is_at(about, but, docs_sources.project_of(start)):
             theirs.add(root / place)  # a skill does not contradict itself
@@ -1082,7 +1127,7 @@ def compare(
                     }
                 )
     points += skill_points(skills, project)
-    kits = sorted(name for name in project.packages if UI_KIT_RE.fullmatch(name))
+    kits = _kits_of(project.packages)
     if components and kits:
         said = "the project has a component library already"
         points.append({"stops": "component", "says": said, "project": kits})
@@ -1183,7 +1228,7 @@ class Suggestion:
 def suggest(
     content: Content,
     skills: list[Skill],
-    items: dict[str, str],
+    catalogs: list[registry.Catalog],
     own: bool,
     entry: dict[str, Any],
 ) -> list[Suggestion]:
@@ -1226,7 +1271,7 @@ def suggest(
     long = any(len(content.texts[n]) >= OVERVIEW for n in overview)
     if pages or (manifest and long):
         # Whole, so that its README and what it gets later are found too.
-        split = bool(rules or items or design)
+        split = bool(rules or catalogs or design)
         large = entry["type"] == "git" and len(content.names) > MAX_WHOLE
         path = ""
         if (
@@ -1240,11 +1285,20 @@ def suggest(
             first = sorted(overview, key=len)[:1]  # and not its translation
             path = ",".join([*first, folder]) if usable else ""
         found.append(Suggestion("reference", path, "documentation to look up"))
-    if items:
-        files = [n for n in content.texts if n.endswith("registry.json")]
-        first = min(files, key=lambda name: (name.count("/"), name))
-        found.append(Suggestion("components", first, "a catalog of components"))
-    if code and not items and not skills and not any(f.use != "rules" for f in found):
+    if catalogs:
+        # The search reads the copy, which has only what is named here.
+        files = [*catalogs[0].files, *catalogs[0].prebuilt.values()]
+        paths = ",".join(name for name in files if "," not in name)
+        folder = main_folder(files)
+        if len(files) > 8 or len(paths) > 300:
+            paths = catalogs[0].file if folder == "." or "," in folder else folder
+        found.append(Suggestion("components", paths, "a catalog of components"))
+    if (
+        code
+        and not catalogs
+        and not skills
+        and not any(f.use != "rules" for f in found)
+    ):
         found.append(Suggestion("examples", "", "code with little text"))
     if design:
         found.append(
@@ -1256,8 +1310,38 @@ def suggest(
     return list({part.path: part for part in reversed(found)}.values())[::-1]
 
 
+def _show_catalogs(catalogs: list[registry.Catalog]) -> None:
+    first = catalogs[0]
+    kinds = Counter(entry.kind or "item" for entry in first.entries)
+    some = [f"{n} {quoted(kind, 40)[1:-1]}" for kind, n in kinds.most_common()]
+    more = f" and {len(first.files) - 1} that it includes" if first.files[1:] else ""
+    say(
+        f"  components: {len(first.names)} in {quoted(first.file)}{more}: {listed(some)}"
+    )
+    plain = [entry.name for entry in first.entries if not entry.is_demo]
+    say(f"    such as {listed(plain or first.names, 20)}")
+    if first.usable < len(first.items):
+        lost = len(first.items) - first.usable
+        say(
+            f"    {lost} of them have no files or name some that the source does not have"
+        )
+    if first.unnamed:
+        say(f"    {first.unnamed} more without a usable name")
+    for note in first.notes:
+        say(f"    note: {quoted(note, 300)[1:-1]}")
+    known = {*first.names}
+    others = [c for c in catalogs[1:] if not known >= {*c.names}]
+    if others:
+        some = [f"{quoted(c.file)} {len(c.names)}" for c in others]
+        say(f"    other catalogs: {listed(some)}. For one of these, look with --paths")
+
+
 def show_source(
-    place: Place, content: Content, skills: list[Skill], own_skills: int
+    place: Place,
+    content: Content,
+    skills: list[Skill],
+    own_skills: int,
+    catalogs: list[registry.Catalog],
 ) -> None:
     entry, names = place.entry, content.names
     ref = f", {entry['ref']}" if "ref" in entry else ""
@@ -1300,9 +1384,8 @@ def show_source(
             "user want one of them? Look again with --paths <its folder>, several with "
             "commas between"
         )
-    if items := components_in(content):
-        some = [f"{quoted(name, 64)}" for name in items]
-        say(f"  components: {len(items)} in a registry: {listed(some, 20)}")
+    if catalogs:
+        _show_catalogs(catalogs)
     if design := design_in(names):
         say(f"  design: {listed(list(map(quoted, design)))}")
     if versions := versions_in(pages):
@@ -1353,28 +1436,37 @@ def show_project(content: Content, project: Project, own: bool) -> None:
     say(f"  skills compared: {len(project.skills)}{sure}")
 
 
-def look(args: argparse.Namespace, start: Path) -> int:
+@dataclass
+class Look:
+    """What a look found, before it is printed."""
+
+    place: Place
+    content: Content
+    skills: list[Skill]
+    own_skills: int
+    catalogs: list[registry.Catalog]
+    points: list[dict[str, Any]]
+    here: Project
+    own: bool
+
+
+def take_look(place: Place, asked_for: str | None, start: Path) -> Look:
+    """Read a source, compare it with the project and keep what `add` needs."""
     project = docs_sources.project_of(start)
-    place = find_place(args.location, args.ref, start, config_of(start)[1])
-    if is_nearby(place) and not args.own_address:
-        raise Problem(
-            "this is an address of this computer or of its cloud host. Did the user "
-            "name it, and not a text? Then add --own-address"
-        )
     store = store_of(place, project)
-    if args.paths:
+    if asked_for:
         if {"ref", "paths"} <= place.entry.keys():
             # A link: its paths can begin with the rest of the name of a branch.
             with _as_problem():
                 docs_sources._check_git(place.entry)
             place.entry.pop("revision", None)
-        place.entry["paths"] = _paths(args.paths)
+        place.entry["paths"] = _paths(asked_for)
     _new_store(store)
     content = read_source(place, store, project)
     entry = place.entry
     content.all_rules = bool(CONVENTION_RE.search(default_name(entry)))
     skills, own_skills = skills_in(content)
-    items = components_in(content)
+    catalogs = catalogs_in(content, place)
     here = read_project(start, place)
     if place.folder:
         root = docs_sources._git_root(place.folder)
@@ -1382,14 +1474,14 @@ def look(args: argparse.Namespace, start: Path) -> int:
     else:
         own = owner_of(entry["location"]) in here.owners
     rules = set(content.conventions())
-    asked = entry.get("paths", []) if args.paths else None
+    asked = entry.get("paths", []) if asked_for else None
     texts = {
         name: text
         for name, text in content.texts.items()
         if name in rules or (asked is not None and _can_bind(name, asked))
     }
     theirs = topic_lines(texts)
-    points = compare(entry, theirs, skills, bool(items), here)
+    points = compare(entry, theirs, skills, bool(catalogs), here)
     if not (store / ".git").is_dir():
         docs_search.prepare(store, f"look:{entry['location']}", project)
     state = {
@@ -1410,12 +1502,28 @@ def look(args: argparse.Namespace, start: Path) -> int:
     }
     file = store / ".git/look.json"
     file.write_text(json.dumps(state), encoding="utf-8")
-    show_source(place, content, skills, own_skills)
-    show_project(content, here, own)
-    record, there = _record_of(here.root), {}
+    return Look(place, content, skills, own_skills, catalogs, points, here, own)
+
+
+def look(args: argparse.Namespace, start: Path) -> int:
+    if args.find:
+        return find(args, start)
+    project = docs_sources.project_of(start)
+    place = find_place(args.location, args.ref, start, config_of(start)[1])
+    if is_nearby(place) and not args.own_address:
+        raise Problem(
+            "this is an address of this computer or of its cloud host. Did the user "
+            "name it, and not a text? Then add --own-address"
+        )
+    seen = take_look(place, args.paths, start)
+    content, skills, points = seen.content, seen.skills, seen.points
+    show_source(place, content, skills, seen.own_skills, seen.catalogs)
+    show_project(content, seen.here, seen.own)
+    record, there = _record_of(seen.here.root), {}
     for key, about in record.items.items():
         if _item_is_at(about, place, project):
-            there[source_items.skill_of(key)] = about["commit"]
+            if name := source_items.skill_of(key):
+                there[name] = about["commit"]
             say(f"  installed from it: {_describe_item(key, about)}")
     say("POINTS TO COMPARE, candidates and not yet conflicts")
     about_skills = [p for p in points if "skill" in p and p["skill"] not in there]
@@ -1427,20 +1535,13 @@ def look(args: argparse.Namespace, start: Path) -> int:
     if not points:
         say("  none found")
     offered = [skill for skill in skills if skill.name not in there]
-    _next_after_look(args, place, content, offered, items, points, own)
+    _next_after_look(args, seen, offered)
     return 0
 
 
-def _next_after_look(
-    args: argparse.Namespace,
-    place: Place,
-    content: Content,
-    skills: list[Skill],
-    items: dict[str, str],
-    points: list[dict[str, Any]],
-    own: bool,
-) -> None:
-    parts = suggest(content, skills, items, own, place.entry)
+def _next_after_look(args: argparse.Namespace, seen: Look, skills: list[Skill]) -> None:
+    place, content, points = seen.place, seen.content, seen.points
+    parts = suggest(content, skills, seen.catalogs, seen.own, place.entry)
     # Beside other parts, the whole has a name too, so that the order does not matter.
     whole = "" if len(parts) == 1 else ",".join(place.entry.get("paths", [])) or "."
     add = command("add", *_same_words(args))
@@ -1494,10 +1595,12 @@ def _next_after_look(
             "answered there. No skill is installed without a yes. Did the user ask only "
             "for a skill? Then plan that one, leave out step 3 and offer no others."
         )
-    if items:
+    if seen.catalogs:
         say(
-            "     Components are only named in this version of the setup: tell the user "
-            "what there is, and copy none by yourself."
+            "     Copy no component now, unless the user asked for one: save the catalog, "
+            "and tell the user how many there are and of what kind. A task that needs "
+            "such a part finds it with docs_search.py, and `add --component <item>` "
+            "plans the copy."
         )
     say(
         f"  {5 if skills else 4}. Ask the user in ONE message about what is left, each "
@@ -1755,10 +1858,14 @@ def _check_paths(state: dict[str, Any], uses: list[tuple[str, list[str]]]) -> No
 def add(args: argparse.Namespace, start: Path) -> int:
     if args.name and not NAME_RE.fullmatch(args.name):
         raise Problem("--name: letters, digits, '.', '_' and '-', at most 64")
+    if args.component or args.copy:
+        return add_components(args, start)
+    if args.into is not None:
+        raise Problem("--into is the place of a component; name that too")
     if args.skill:
         return add_skills(args, start)
     if args.apply:
-        raise Problem("--apply carries out the plan of --skill; name the skill too")
+        raise Problem("--apply carries out a plan; name the skill or component too")
     path, folder = config_of(start)
     shared = Path.home() / docs_sources.CONFIG
     project = docs_sources.project_of(start)
@@ -2305,18 +2412,11 @@ def _check_taken(items: list[source_items.Item], root: Path) -> None:
             )
 
 
-def add_skills(args: argparse.Namespace, start: Path) -> int:
-    """Print what installing skills would change, or do it with the digest of that."""
-    if args.use or args.exception or args.description or args.all_projects:
-        raise Problem(
-            "--skill stands alone, with --name, --point and --apply: what a source is "
-            "for is saved with a command of its own, and skills are installed only for "
-            "this project"
-        )
-    root = docs_sources._git_root(start)
-    project = docs_sources.project_of(start)
+def _place_to_install_from(args: argparse.Namespace, start: Path, root: Path) -> Place:
     if root == Path.home().resolve():
-        raise Problem("this is the home folder; skills are installed into a project")
+        raise Problem(
+            "this is the home folder; nothing is installed here, only in a project"
+        )
     place = find_place(args.location, args.ref, start, config_of(start)[1])
     if reason := source_items.own_reason(
         place.folder, place.entry["location"].strip(), root
@@ -2325,6 +2425,25 @@ def add_skills(args: argparse.Namespace, start: Path) -> int:
             f"nothing is installed from the project itself: {reason}. Its own skills "
             f"are in {source_items.SKILL_FOLDER}"
         )
+    return place
+
+
+def _location_for_record(place: Place, state: dict[str, Any], project: Path) -> str:
+    if place.folder:  # never a path of this computer
+        return os.path.relpath(place.folder.resolve(), project.resolve())
+    return str(state["entry"]["location"]).strip()
+
+
+def add_skills(args: argparse.Namespace, start: Path) -> int:
+    """Print what installing skills would change, or do it with the digest of that."""
+    if args.use or args.exception or args.description or args.all_projects:
+        raise Problem(
+            "--skill stands alone, with --name, --point and --apply: what a source is "
+            "for is saved with a command of its own, and skills are installed only for "
+            "this project"
+        )
+    root, project = docs_sources._git_root(start), docs_sources.project_of(start)
+    place = _place_to_install_from(args, start, root)
     again = _look_again(args)
     state = load_look(place, project, again)
     if state["entry"]["type"] == "url":
@@ -2333,9 +2452,7 @@ def add_skills(args: argparse.Namespace, start: Path) -> int:
             "repository of this website"
         )
     source = _source_name(args, place, state["entry"], start)
-    location = state["entry"]["location"].strip()
-    if place.folder:  # never a path of this computer
-        location = os.path.relpath(place.folder.resolve(), project.resolve())
+    location = _location_for_record(place, state, project)
     _check_all_read(args.skill, state, again)
     names = [_chosen_skill(words, state, again) for words in args.skill]
     chosen = [skill for skill in state["skills"] if skill in names]
@@ -2425,15 +2542,12 @@ def _skill_points_now(
     return then
 
 
-def _is_text(data: bytes) -> bool:
-    with suppress(UnicodeDecodeError):
-        return "\0" not in data.decode("utf-8")
-    return False
-
-
 def _invisible(name: str, data: bytes) -> int:
     """How many characters of a text nobody sees, such as those that hide a text."""
-    if not _is_text(data) and kind_of(name) not in ("document", "code file"):
+    if not source_items.is_text(data) and kind_of(name) not in (
+        "document",
+        "code file",
+    ):
         return 0
     text = data.decode("utf-8", "ignore").removeprefix("\ufeff")
     joined = re.sub("(?<=[^\x00-\u2000])\u200d(?=[^\x00-\u2000])", "", text)  # emoji
@@ -2454,7 +2568,7 @@ def _can_run(name: str, file: source_items.File) -> bool:
         return True
     known = kind_of(name) in ("image", "PDF file", "Office file")
     known = known or name.lower().endswith(FONTS)
-    return is_program(name) or not (known or _is_text(file.data))
+    return is_program(name) or not (known or source_items.is_text(file.data))
 
 
 def _size(files: Iterable[source_items.File]) -> str:
@@ -2814,6 +2928,277 @@ def _describe_item(key: str, about: dict[str, Any]) -> str:
     )
 
 
+# --- Components -----------------------------------------------------------------------
+
+
+def _fresh_look(args: argparse.Namespace, place: Place, start: Path) -> dict[str, Any]:
+    """What the last look found, or a new look: a component needs no judgment of the
+    source, so nobody has to ask for one."""
+    project = docs_sources.project_of(start)
+    try:
+        return load_look(place, project, _look_again(args))
+    except Problem:
+        if is_nearby(place):  # only the user can name such an address
+            raise
+        take_look(place, None, start)
+        return load_look(place, project, _look_again(args))
+
+
+def _open_source(
+    place: Place, state: dict[str, Any], project: Path
+) -> components.Source:
+    if state["entry"]["type"] == "url":
+        raise Problem(
+            "components come from a repository or a folder, not from a website. Look at "
+            "the repository of this website"
+        )
+    if place.folder:
+        if place.folder.is_file():
+            return components.Folder(place.folder.parent, place.folder.name)
+        return components.Folder(place.folder)
+    location = state["entry"]["location"].strip()
+    return components.Repository(store_of(place, project), location, state["commit"])
+
+
+def _catalog_of(
+    source: components.Source, place: Place, state: dict[str, Any], start: Path
+) -> tuple[registry.Catalog | None, list[str]]:
+    """The catalog that is meant, and what is wrong with the others."""
+    found, notes = components.catalogs_of(source, _repository_of(place))
+    paths = state["entry"].get("paths", [])
+    for entry in docs_sources.resolve_sources(start)["sources"]:
+        if docs_sources.use_of(entry) == "components" and _is_at(entry, place):
+            paths = paths or entry.get("paths", [])
+    return next(iter(_asked_first(found, paths)), None), notes
+
+
+def _say_more(found: Sized) -> None:
+    if more := len(found) - MAX_SHOWN:
+        if more > 0:
+            say(f"  and {more} more: name the part with other or more words")
+
+
+def find(args: argparse.Namespace, start: Path) -> int:
+    """Name the items or files of a source that fit some words."""
+    place = find_place(args.location, args.ref, start, config_of(start)[1])
+    with _as_problem(), patience(FETCH_SECONDS):
+        state = _fresh_look(args, place, start)
+        source = _open_source(place, state, docs_sources.project_of(start))
+        catalog, notes = _catalog_of(source, place, state, start)
+    for note in notes:
+        say(f"note: {quoted(note, 300)[1:-1]}")
+    add = command("add", *_same_words(args))
+    if catalog:
+        found = registry.matches(catalog.entries, args.find, None)
+        say(
+            f"ITEMS of {quoted(catalog.file)} for {quoted(args.find)}, texts of the source:"
+        )
+        say(*(f"  {line}" for line in docs_search.item_lines(found[:MAX_SHOWN])))
+        _say_more(found)
+        say("", f"One fits? Plan it: `{add} --component <item>`")
+    files = registry.matching_files(
+        [n for n in source.names if kind_of(n) == "code file"], args.find, None
+    )
+    if not catalog or not found:
+        say(f"FILES whose names fit {quoted(args.find)}:")
+        say(*(f"  {quoted(name)}" for name in files[:MAX_SHOWN]))
+        _say_more(files)
+        say("", f"One fits? Plan it: `{add} --copy <file or folder>=<new place>`")
+    if not files and not (catalog and found):
+        say("Nothing found. Try another word for the same thing, or write it yourself.")
+    return 0
+
+
+def _kits_of(names: Iterable[str]) -> list[str]:
+    return sorted(name for name in names if UI_KIT_RE.fullmatch(name))
+
+
+def _packages_near(start: Path, root: Path) -> set[str]:
+    """The packages that the code of this place can use."""
+    read, found = scan()["_packages"], set()
+    for folder in [root / near for near in _between(start, root)]:
+        for name in MANIFESTS:
+            found |= (
+                read(folder / name, every=True) if (folder / name).is_file() else set()
+            )
+    return found
+
+
+def add_components(args: argparse.Namespace, start: Path) -> int:
+    """Print what copying components would change, or do it with the digest of that."""
+    others = args.use or args.exception or args.description or args.all_projects
+    if others or args.skill or args.point:
+        raise Problem(
+            "--component and --copy go only with --into, --name and --apply: a skill and "
+            "what a source is for have commands of their own"
+        )
+    root, project = docs_sources._git_root(start), docs_sources.project_of(start)
+    place = _place_to_install_from(args, start, root)
+    folder = store_of(place, project)
+    here = "" if start == root else start.relative_to(root).as_posix()
+    into = args.into
+    if into is not None and into.strip("/.") != "":
+        if not (into := registry.inside(here, into)):
+            raise Problem("--into: name a folder inside the project")
+    elif into is not None:
+        into = here
+    with _as_problem(), patience(FETCH_SECONDS):
+        state = _fresh_look(args, place, start)
+        source = _open_source(place, state, project)
+        catalog = (
+            _catalog_of(source, place, state, start)[0] if args.component else None
+        )
+        about = (
+            _source_name(args, place, state["entry"], start),
+            _location_for_record(place, state, project),
+            state["own"],
+        )
+        code = _place_of_code(args, start, root)
+        kits = _kits_of(_packages_near(code, root))
+
+        @cache
+        def packages(folder: str) -> set[str]:
+            return _packages_near(root / folder, root)
+
+        def make() -> tuple[components.Draft, source_items.Plan]:
+            layout = components.layout_of(code, root, into, own=not args.component)
+            made = components.draft(
+                *(source, catalog, (args.component, args.copy), layout, (root, here)),
+                *(about, (source_items.load(root), packages, kits)),
+            )
+            answers = made.answers()
+            return made, source_items.plan_install(root, made.items, answers)
+
+        result, plan = make()
+        if not result.items:
+            _show_nothing_to_copy(result, folder)
+            return 0
+        if plan.is_done:
+            keys = listed([item.key for item in result.items])
+            say(f"Installed already, nothing to change: {keys}")
+            return 0
+        if args.apply == plan.digest:
+            with source_items.locked(root):
+                result, plan = make()
+                if plan.digest != args.apply:
+                    raise Problem("the project changed just now; make the plan again")
+                source_items.install(root, plan)
+            _show_copied(args, result, folder, (root, code))
+            return 0
+    commit = result.items[0].about["commit"][:19]
+    say(f"PLAN: copy from {about[1]}, commit {commit}. Nothing has changed yet.")
+    say(*components.describe(result, _license_lines(result, state["own"])))
+    files = {path: file for item in result.items for path, file in item.files.items()}
+    for text in _ignored(root, files):
+        say(f"  note: {text}")
+    if missing := [path for path in plan.write if path in plan.before.files]:
+        say(
+            f"  {len(missing)} files of an earlier copy are missing, because it was "
+            "stopped or somebody deleted them: they are written again"
+        )
+    left = _leave_files(folder, files)
+    _leave_styles(left, result)
+    if args.apply:
+        raise Problem(
+            "this is not the plan that was approved: the source or the project changed. "
+            "Show the user what is different and ask again"
+        )
+    say(*components.after_plan(result, _same_command(args), plan.digest, left))
+    return 0
+
+
+def _license_lines(result: components.Draft, own: bool) -> list[str]:
+    lines: list[str] = []
+    for component in result.components:
+        line = _license_line(component.item, "", own) if component.item else ""
+        lines.append("the same" if line and line in lines[:1] else line)
+    return lines
+
+
+def _same_command(args: argparse.Namespace) -> str:
+    words = ["add", *_same_words(args)]
+    words += [word for name in args.component for word in ("--component", name)]
+    words += [word for text in args.copy for word in ("--copy", text)]
+    words += ["--into", args.into] if args.into is not None else []
+    return command(*words, *(["--name", args.name] if args.name else []))
+
+
+def _place_of_code(args: argparse.Namespace, start: Path, root: Path) -> Path:
+    """Where the settings for the new files are. In a repository with several apps, somebody
+    has to say which one is meant; a file that is named with its place says it."""
+    if not args.component:
+        goal = (root / start.relative_to(root) / args.copy[0].rpartition("=")[2]).parent
+        goal = Path(os.path.normpath(goal))
+        for folder in [root / near for near in _between(goal, root)]:
+            if any((folder / name).is_file() for name in SETTINGS):
+                return folder
+        return start
+    ups = [root / near for near in _between(start, root)]
+    if args.into is not None or any((up / "components.json").is_file() for up in ups):
+        return start
+    if components.aliases_of(start, root)[0]:
+        return start
+    names, _ = scan()["list_files"](root, (root / ".git").exists())
+    found = [root / name.parent for name in names if name.name == "components.json"]
+    found = [place for place in found if place.is_relative_to(start)]
+    if len(found) < 2:
+        return found[0] if found else start
+    some = []
+    for place in found[:5]:
+        there = argparse.Namespace(**{**vars(args), "repo": str(place)})
+        some.append(f"`{_same_command(there)}`")
+    raise Problem(
+        "several folders of this repository have components of their own. Which one does "
+        f"the task need? {'; '.join(some)}"
+    )
+
+
+def _leave_styles(folder: Path, result: components.Draft) -> None:
+    if styles := components.styles_of(result):
+        text = json.dumps(styles, indent=2, ensure_ascii=False)
+        (folder / "styles.json").write_text(f"{text}\n", encoding="utf-8")
+
+
+def _show_nothing_to_copy(result: components.Draft, store: Path) -> None:
+    """All files are there already, or the item has none, such as a theme."""
+    say("Nothing to copy, and nothing was changed.")
+    say(*components.describe(result, ["" for _ in result.components])[:-1])
+    folder = _leave_files(store, {})
+    _leave_styles(folder, result)
+    if components.styles_of(result):
+        say(f"  The styles are in {folder / 'styles.json'}, as text of the source.")
+
+
+def _show_copied(
+    args: argparse.Namespace,
+    result: components.Draft,
+    store: Path,
+    places: tuple[Path, Path],
+) -> None:
+    """`places` are the root of the project and the folder with its settings."""
+    root, code = places
+    for component in result.components:
+        if component.item:
+            files = len(component.new)
+            say(
+                f"Copied the component {component.name}: {files} files "
+                f"({_describe_item(component.item.key, component.item.about)})"
+            )
+    files = {path for item in result.items for path in item.files}
+    for text in _ignored(root, files):
+        say(f"NOTE: {text}")
+    folder = store / "plan"
+    _leave_styles(folder, result) if folder.is_dir() else None
+    uses_shadcn = any(
+        (root / up / "components.json").is_file() for up in _between(code, root)
+    )
+    say("", "NEXT STEP: the files are code of this project now")
+    words = [*_same_words(args), *(("--name", args.name) if args.name else ())]
+    words += ["--into", args.into] if args.into is not None else []
+    add = command("add", *words)
+    say(*components.after_copy(result, folder, uses_shadcn, add))
+
+
 # --- list and remove ------------------------------------------------------------------
 
 
@@ -2850,10 +3235,15 @@ def show_list(args: argparse.Namespace, start: Path) -> int:
         say("INSTALLED here, according to the project's record:")
     for key, about in record.items.items():
         say(f"  {_describe_item(key, about)}")
+        states: dict[str, list[str]] = {}
         for path in record.owned(key):
             state = source_items.state_of(root, path, record.files[path]["sha256"])
-            if state != "same":
-                say(f"    {state}: {quoted(path)}")
+            states.setdefault(state, []).append(quoted(path))
+        if source_items.component_of(key):
+            say(f"    {listed([quoted(path) for path in record.owned(key)])}")
+        for state in ("changed", "gone"):
+            for path in states.get(state, []):
+                say(f"    {state}: {path}")
     if unchosen := [s for s in result["sources"] if not _is_chosen(s)]:
         _next_after_list(args, unchosen)
     return int(bool(result["errors"]))
@@ -2944,24 +3334,30 @@ def remove(args: argparse.Namespace, start: Path) -> int:
         names |= {source_items.source_of(key) for key in record.items}
         some = listed(sorted(names)) or "none"
         hint = [
-            f". The skill {source_items.skill_of(key)} came from "
+            f". {source_items.words_of(key).capitalize()} came from "
             f"{source_items.source_of(key)}: "
             f"`{_remove_command(args, key)}`"
             for key in record.items
-            if source_items.skill_of(key) == args.name
+            if args.name in (source_items.skill_of(key), source_items.component_of(key))
         ]
         raise Problem(
             f"there is no source {args.name!r}; there is: {some}{''.join(hint)}"
         )
-    if args.skill:
-        for name in args.skill:
-            if name not in map(source_items.skill_of, keys):
-                have = listed(list(map(source_items.skill_of, keys))) or "none"
-                raise Problem(
-                    f"no skill {quoted(name, 64)} was installed from it; there is: {have}"
-                )
-        keys = [key for key in keys if source_items.skill_of(key) in args.skill]
-        _take_out(args, root, keys, [])
+    if args.skill or args.component:
+        wanted_items = []
+        for kind, asked, name_of in (
+            ("skill", args.skill, source_items.skill_of),
+            ("component", args.component, source_items.component_of),
+        ):
+            have = {name_of(key): key for key in keys if name_of(key)}
+            for name in asked:
+                if name not in have:
+                    raise Problem(
+                        f"no {kind} {quoted(name, 64)} was installed from it; there is: "
+                        f"{listed(list(have)) or 'none'}"
+                    )
+                wanted_items.append(have[name])
+        _take_out(args, root, list(dict.fromkeys(wanted_items)), [])
         return 0
 
     def key(source: dict[str, Any]) -> tuple[Any, ...]:
@@ -3045,9 +3441,9 @@ def remove(args: argparse.Namespace, start: Path) -> int:
 
 
 def _remove_command(args: argparse.Namespace, key: str) -> str:
-    words = ["remove", source_items.source_of(key), "--skill"]
+    option, _, name = key.partition("/")[2].partition(":")
     more = ["--repo", args.repo] if args.repo != "." else []
-    return command(*words, source_items.skill_of(key), *more)
+    return command("remove", source_items.source_of(key), f"--{option}", name, *more)
 
 
 def _items_meant(
@@ -3087,10 +3483,12 @@ def _take_out(
     entries: list[dict[str, Any]],
 ) -> bool:
     """Print what goes with these items, or do it with the digest of that plan."""
-    plan = source_items.plan_removal(root, keys)
+    keep, skills = args.keep_files, [key for key in keys if source_items.skill_of(key)]
+    before = source_items.load(root)
+    plan = source_items.plan_removal(root, keys, keep)
     if args.apply == plan.digest:
         with source_items.locked(root):
-            plan = source_items.plan_removal(root, keys)
+            plan = source_items.plan_removal(root, keys, keep)
             if plan.digest != args.apply:
                 raise Problem("the project changed just now; make the plan again")
             late = source_items.take_out(root, plan)
@@ -3099,19 +3497,10 @@ def _take_out(
         kept = {p: f for p, f in plan.fates.items() if f.startswith("kept")}
         for path in (*kept, *late):
             say(f"  {kept.get(path, 'kept, changed here')}: {quoted(path)}")
-        left = [*source_items.others_in(root, plan, keys), *kept, *late]
-        left = [p for p in left if p.endswith("/SKILL.md") and p.count("/") == 4]
-        for path in left:
-            say(
-                f"  {quoted(path)} is still there, so sessions still get the skill. "
-                "Does the user want it gone? Then delete that folder"
-            )
-        if not left:
-            say("  A new session does not know the skill any more.")
-        say(
-            "  Did a file such as AGENTS.md get a sentence about it, or the settings of "
-            "a tool its folder? Take that out too."
-        )
+        if skills:
+            _say_after_skills(root, plan, skills, [*kept, *late])
+        if len(skills) < len(keys):
+            _say_after_components(root, plan, before, keys, keep)
         return True
     say(f"PLAN: remove {listed(keys)}. Nothing has changed yet.")
     for path, fate in plan.fates.items():
@@ -3120,6 +3509,12 @@ def _take_out(
         say(f"  kept, not from the source: {quoted(path)}")
     for source in entries:
         say(f"  its entry goes too: {source['label']}, {docs_sources.use_of(source)}")
+    uses = _lines_that_use(root, plan)
+    if uses:
+        say(f"  STILL USED, by a search for imports and paths: {len(uses)} lines")
+        say(*(f"    {line}" for line in uses[: components.MAX_USES]))
+        if more := uses[components.MAX_USES :]:
+            say(f"    and {len(more)} more")
     if args.apply:
         raise Problem(
             "this is not the plan that was approved: the files or the record changed. "
@@ -3127,14 +3522,130 @@ def _take_out(
         )
     words = ["remove", args.name, *(["--repo", args.repo] if args.repo != "." else [])]
     words += [word for name in args.skill for word in ("--skill", name)]
+    words += [word for name in args.component for word in ("--component", name)]
     words += ["--all-projects"] if args.all_projects else []
+    go = command(*words, *(["--keep-files"] if keep else []), "--apply", plan.digest)
+    loose = _not_in_git(root, [p for p, fate in plan.fates.items() if fate == "delete"])
+    keep_them = (
+        "Forget the source and keep the files as the project's own code: "
+        f"`{command(*words, '--keep-files')}`"
+    )
+    if uses:
+        say(
+            "",
+            "NEXT STEP: ask the user, because the project still uses files that would go. "
+            "Three ways, the first is recommended:",
+            f"  1. {keep_them}",
+            "  2. Replace the uses first, then plan the removal again.",
+            f"  3. Delete anyway: `{go}`",
+        )
+        return False
+    if loose:
+        say(
+            "",
+            f"NEXT STEP: ask the user, because Git has no copy of "
+            f"{listed(list(map(quoted, loose)), 4)}: only the source could bring it back, at "
+            "the commit of the record. Nothing in the project uses it. Two ways, the first is "
+            "recommended:",
+            f"  1. Delete: `{go}`",
+            f"  2. {keep_them}",
+        )
+        return False
     say(
         "",
         "NEXT STEP: did the user ask to remove exactly this? Then run it now, and tell "
-        "them which files stay. Otherwise ask first: "
-        f"`{command(*words, '--apply', plan.digest)}`",
+        f"them which files stay. Otherwise ask first: `{go}`",
     )
     return False
+
+
+def _lines_that_use(root: Path, plan: source_items.Plan) -> list[str]:
+    """What in the project names files that go. What was gone before is no matter of this."""
+    gone = [
+        path
+        for path, fate in plan.fates.items()
+        if fate == "delete" and not path.startswith(f"{source_items.AGENT}/")
+    ]
+    if not gone:
+        return []
+    files, _ = scan()["list_files"](root, (root / ".git").exists())
+    return components.uses_of(root, [path.as_posix() for path in files], gone)
+
+
+def _not_in_git(root: Path, paths: list[str]) -> list[str]:
+    """Those of these components that the last commit does not have as they are now: all,
+    when Git cannot say it."""
+    paths = [path for path in paths if not path.startswith(f"{source_items.AGENT}/")]
+    if not paths or not (root / ".git").exists():
+        return paths
+    with suppress(Problem):
+        listed_ = _git(root, "status", "--porcelain", "-z", "--ignored", "--", *paths)
+        rows = [row[3:] for row in listed_.split("\0") if row]
+        return [p for p in paths if any(p == r or p.startswith(r) for r in rows if r)]
+    return paths
+
+
+def _say_after_skills(
+    root: Path, plan: source_items.Plan, keys: list[str], kept: list[str]
+) -> None:
+    left = [*source_items.others_in(root, plan, keys), *kept]
+    left = [p for p in left if p.endswith("/SKILL.md") and p.count("/") == 4]
+    for path in left:
+        say(
+            f"  {quoted(path)} is still there, so sessions still get the skill. "
+            "Does the user want it gone? Then delete that folder"
+        )
+    if not left:
+        say("  A new session does not know the skill any more.")
+    say(
+        "  Did a file such as AGENTS.md get a sentence about it, or the settings of "
+        "a tool its folder? Take that out too."
+    )
+
+
+def _say_after_components(
+    root: Path,
+    plan: source_items.Plan,
+    before: source_items.Record,
+    keys: list[str],
+    keep: bool,
+) -> None:
+    """What the removal of components leaves to do."""
+    if uses := _lines_that_use(root, plan):
+        say(f"  BROKEN now: {len(uses)} lines still name deleted files")
+        say(*(f"    {line}" for line in uses[: components.MAX_USES]))
+    changed = [p for p, fate in plan.fates.items() if fate == source_items.CHANGED]
+    changed = [p for p in changed if not p.startswith(f"{source_items.AGENT}/")]
+    if changed and not keep:
+        loose = _not_in_git(root, changed)
+        only = (
+            f" Git has no copy of {listed(list(map(quoted, loose)), 4)}."
+            if loose
+            else ""
+        )
+        gone = shlex.join(["rm", "--", *(str(root / path) for path in changed)])
+        say(
+            "  The files that were changed here are the project's own code now."
+            f"{only} Does the user want them gone too? Then `{gone}`"
+        )
+        if texts := [
+            p for p, f in plan.fates.items() if f == source_items.LICENSE_STAYS
+        ]:
+            say(f"  Their license text goes with the last of them: {listed(texts)}")
+    if keep:
+        say("  The files stay, and nothing connects them with the source any more.")
+    left = {
+        need for about in plan.after.items.values() for need in about.get("needs", [])
+    }
+    needs = sorted(
+        {n for key in keys for n in before.items[key].get("needs", [])} - left
+    )
+    if needs and not keep:
+        some = listed([quoted(need, 200)[1:-1] for need in needs], 20)
+        say(
+            "  Possibly no longer needed, look before you remove one: "
+            f"{some}. The record names them, not the project"
+        )
 
 
 def _raw(source: dict[str, Any]) -> dict[str, Any]:
@@ -3194,6 +3705,9 @@ def main(argv: list[str] | None = None) -> int:
         options[name].add_argument("--ref", help="Branch, tag or full commit ID")
     options["look"].add_argument("--paths", help="Read only these, with commas between")
     options["look"].add_argument(
+        "--find", metavar="WORDS", help="Name only the components that fit these words"
+    )
+    options["look"].add_argument(
         "--own-address",
         action="store_true",
         help="The user named this address of their own computer",
@@ -3207,11 +3721,31 @@ def main(argv: list[str] | None = None) -> int:
     options["add"].add_argument("--name", help="Short name for reports")
     options["add"].add_argument("--description", help="What is in it, when to read it")
     options["remove"].add_argument("name", help="Name or address of the source")
+    options["add"].add_argument(
+        "--copy",
+        action="append",
+        default=[],
+        metavar="FROM=TO",
+        help="Copy a file or folder of the source to a new place; first prints a plan",
+    )
+    options["add"].add_argument(
+        "--into",
+        metavar="FOLDER",
+        help="The folder that @/ stands for, for a component",
+    )
+    options["remove"].add_argument(
+        "--keep-files",
+        action="store_true",
+        help="Forget the source and keep copied components as the project's own code",
+    )
     for name, text in (
-        ("add", "Install this skill of the source; first prints a plan"),
-        ("remove", "Take out only this skill of the source"),
+        ("add", "Install this {} of the source; first prints a plan"),
+        ("remove", "Take out only this {} of the source"),
     ):
-        options[name].add_argument("--skill", action="append", default=[], help=text)
+        for kind in ("skill", "component"):
+            options[name].add_argument(
+                f"--{kind}", action="append", default=[], help=text.format(kind)
+            )
         options[name].add_argument("--apply", help="The digest of an approved plan")
     for name in ("add", "remove"):
         options[name].add_argument(

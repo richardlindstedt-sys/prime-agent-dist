@@ -518,10 +518,12 @@ def _look_first(sources: list[dict[str, Any]]) -> list[str]:
     ]
     if not named:
         return []
+    parts = any(source.get("use") == "components" for source in sources)
+    find = f" `{DOCS_CMD} <what the part is called>` finds a part." if parts else ""
     return [
         "Does this change what people see, or need a part such as a form, a table or a "
         f"dialog? Look there first, before you design or write it: {', '.join(named)} "
-        "(project-docs skill, section 3)."
+        f"(project-docs skill, section 3).{find}"
     ]
 
 

@@ -173,11 +173,11 @@ class LookTests(Case):
             "skill 'kit': 2 files, 1 with code",
             "it says: 'Builds forms'",
             "1 skills are in folders that begin with a dot, such as '.claude/",
-            "components: 1 in a registry: 'form'",
+            "components: 1 in 'registry.json': 1 ui\n    such as form\n",
             "uses it already: '@other/kit'",
             "--use reference=README.md,docs: documentation to look up",
             "--use components=registry.json",
-            "Components are only named",
+            "Copy no component now, unless the user asked for one",
             "Make ONE plan with all skills",
         ):
             self.assertIn(text, output)
@@ -230,7 +230,7 @@ class LookTests(Case):
         names = ["README.md", "docs/STYLE.md", "docs/a.md", "docs/b.md", "x/c.md"]
         content = project_sources.Content(names)
         for own in (True, False):
-            found = project_sources.suggest(content, [], {}, own, place.entry)
+            found = project_sources.suggest(content, [], [], own, place.entry)
             shown = [(part.use, part.option("docs")) for part in found]
             rules = ("rules", "--use rules=docs/STYLE.md")
             self.assertEqual(shown, [rules, ("reference", "--use reference=docs")])

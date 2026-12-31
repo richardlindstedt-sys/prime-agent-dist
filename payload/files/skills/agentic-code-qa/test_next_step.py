@@ -570,7 +570,9 @@ class StepTests(StepBase):
             self.write(f"{source['location']}/a.md", "a\n")
         self.write(".prime/agent/docs-source.json", json.dumps({"sources": sources}))
         look = '"My design" (design), "My components" (components)'
-        self.assertIn(look, "\n".join(self.step()["do"]))
+        start = "\n".join(self.step()["do"])
+        self.assertIn(look, start)
+        self.assertIn("docs_search.py <what the part is called>` finds a part", start)
         self.new("docs")
         first = "\n".join(self.step("--contract", "docs")["do"])
         self.assertIn('Follow the rules in "My rules".', first)

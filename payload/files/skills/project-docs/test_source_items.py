@@ -886,7 +886,9 @@ class InstallTests(Items):
         ):
             output = self.stops("add", KIT, "--skill", "forms", *more)
             self.assertIn("--skill stands alone", output)
-        self.assertIn("name the skill too", self.stops("add", KIT, "--apply", "x"))
+        self.assertIn(
+            "name the skill or component too", self.stops("add", KIT, "--apply", "x")
+        )
         self.assertIn(
             "found no skill 'x'; there is: 'forms', 'other'",
             self.stops("add", KIT, "--skill", "x"),
@@ -1206,10 +1208,18 @@ class RecordTests(Items):
         for record in (
             "{",
             [],
-            {"version": 2, "items": {}, "files": {}},
+            {"version": 0, "items": {}, "files": {}},
+            {"version": True, "items": {}, "files": {}},
             {"version": 1, "items": []},
             {"version": 1, "items": {"kit/skill:../x": about}, "files": {}},
-            {"version": 1, "items": {"kit/component:form": about}, "files": {}},
+            {"version": 2, "items": {"kit/component:../x": about}, "files": {}},
+            {"version": 2, "items": {"kit/thing:form": about}, "files": {}},
+            {"version": 2, "items": {key: {**about, "needs": [1]}}, "files": {}},
+            {
+                "version": 2,
+                "items": {key: {**about, "needs": ["x"] * 101}},
+                "files": {},
+            },
             {"version": 1, "items": {key: {}}, "files": {}},
             {"version": 1, "items": {}, "files": file},
             {"version": 1, "items": {key: about}, "files": {next(iter(file)): {}}},
@@ -1294,7 +1304,7 @@ class RemoveTests(Items):
         self.assertNotIn("A new session does not know the skill", done)
         names = [n for n, content in self.tree().items() if content != "folder"]
         self.assertRegex(names.pop(0), "/licenses/kit-")  # the changed text needs it
-        self.assertIn("kept, the license of the changed files: ", output)
+        self.assertIn("kept, the license of the files that stay: ", output)
         self.assertEqual(names, [text, f"{FOLDER}/forms/my.md", "app.py"])
         self.assertIn("there is no source 'kit'", self.refused("remove", "kit"))
 
@@ -1419,7 +1429,7 @@ class RemoveTests(Items):
         [text] = (self.project / source_items.LICENSE_FOLDER).iterdir()
         file = self.write(self.project, {f"{FOLDER}/forms/SKILL.md": "mine\n"})
         output = self.do("remove", "kit", "--skill", "forms")
-        self.assertIn("kept, the license of the changed files", output)
+        self.assertIn("kept, the license of the files that stay", output)
         # The other one still owns it, and nothing about that skill has changed.
         self.ok("look", KIT)
         self.assertIn("Installed already", self.ok("add", KIT, "--skill", "other"))

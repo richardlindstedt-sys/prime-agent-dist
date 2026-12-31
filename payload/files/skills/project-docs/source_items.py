@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Put files of a project source into the project, and take them out again.
 
+An item is a skill, which gets a folder of its own, or a component, whose files become
+code of the project. components.py says which files that are.
+
 project_sources.py uses this. A plan says what would change and has a digest; without
 that digest nothing changes. The record, .prime/agent/project-sources.json, says which
 file came from which source, with its hash, so that a removal deletes only what is as it
@@ -43,8 +46,12 @@ MAX_FILES = 200
 MAX_TOTAL = 10 << 20
 MAX_RECORD = 5 << 20
 MAX_ROWS = 20_000_000  # bytes of the list of a folder
+MAX_NEEDS = 100
 SKILL_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-ITEM_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})/skill:([a-z0-9-]{1,64})")
+ITEM_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(?:skill:([a-z0-9-]{1,64})"
+    r"|component:([A-Za-z0-9][A-Za-z0-9._-]{0,63}))"
+)
 LICENSE_PATH_RE = re.compile(
     re.escape(LICENSE_FOLDER) + r"/[A-Za-z0-9][\w.-]*-[0-9a-f]{12}\.txt"
 )
@@ -63,6 +70,50 @@ LICENSES = (
     ("Creative Commons", r"Creative Commons"),
 )
 MADE = {"__pycache__", "node_modules"}  # what tools make, not part of a skill
+# What a component can bring, by the end of its name: code, styles, texts, images, fonts.
+COPIED = {
+    *(".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"),
+    *(".astro", ".py", ".pyi", ".rb", ".go", ".rs", ".java", ".kt", ".swift", ".php"),
+    *(".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".dart", ".scala", ".ex", ".exs"),
+    *(".erl", ".clj", ".lua", ".r", ".jl", ".css", ".scss", ".sass", ".less", ".pcss"),
+    *(".html", ".md", ".mdx", ".txt", ".json", ".csv", ".graphql", ".gql", ".proto"),
+    *(".glsl", ".vert", ".frag", ".wgsl", ".svg", ".png", ".jpg", ".jpeg", ".gif"),
+    *(".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf"),
+}
+# The signs of names that every system, shell and tool reads in the same way; frameworks
+# use the brackets.
+PART_RE = re.compile(r"[A-Za-z0-9_@(\[$+][A-Za-z0-9._@()\[\]$+-]*")
+RUNS_RE = re.compile(r"\$[(\[]")  # a program or a sum, between double quotes in a shell
+DEVICE_RE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?")
+FOR_AGENTS_RE = re.compile(
+    r"(?:agents?|claude|gemini|qwen)(?:\.\w+)?\.(?:md|mdx|txt)"
+    r"|copilot-instructions\.md|skill\.md|mcp\.json"
+)
+FOR_TOOLS_RE = re.compile(
+    r"package(?:-lock)?\.json|npm-shrinkwrap\.json|composer\.json|deno\.json"
+    r"|(?:ts|js)config.*\.json|components\.json|(?:vercel|turbo|nx|lerna|biome|knip)\.json"
+    r"|.+\.(?:config|setup|workspace|rc)\.\w+|conftest\.py|setup\.py|noxfile\.py"
+    r"|(?:site|user)customize\.py|build\.rs|package\.swift|gulpfile\..+|gruntfile\..+"
+    r"|requirements.*\.txt|constraints.*\.txt|cmakelists\.txt"
+)
+PACKAGE_FILES = (
+    *("package.json", "pyproject.toml", "Cargo.toml", "go.mod", "composer.json"),
+    *("Gemfile", "pubspec.yaml", "Package.swift", "mix.exs", "setup.py"),
+)
+TEST_FOLDERS = {
+    *("test", "tests", "spec", "specs", "__tests__", "__mocks__", "__snapshots__"),
+    *("e2e", "cypress", "testdata"),
+}
+TEST_RE = re.compile(  # with a dot in scripts: spec-sheet.tsx is no test
+    r".+\.(?:test|spec|cy|e2e|bench|stories|story)(?:\.\w+)*\.\w+"
+    r"|(?:tests?|spec)\.\w+|(?:test|spec)_.+|.+_(?:test|spec)\.\w+"
+    r"|.+Tests?\.(?:java|kt|cs|php|swift)"
+)
+STARTS_RE = re.compile(  # beside the code of an app
+    r"(?:middleware|proxy|instrumentation(?:-client)?|hooks(?:\.\w+)?|service-worker|sw"
+    r"|main|index|app)\.\w+",
+    re.I,
+)
 # The same servers under the name that they have for SSH through port 443.
 OTHER_HOSTS = {
     "ssh.github.com": "github.com",
@@ -179,9 +230,43 @@ class Selection:
     notes: list[str] = field(default_factory=list)
 
 
+def is_text(data: bytes) -> bool:
+    with suppress(UnicodeDecodeError):
+        return "\0" not in data.decode("utf-8")
+    return False
+
+
 def hash_of(data: bytes) -> str:
     """The hash in the record. Git can write the line ends of Windows in a checkout."""
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def never_copied(target: str) -> str:
+    """Why no component may bring a file with this path, or nothing. Only by its name,
+    without case, because a record can name it long after it was copied."""
+    parts = target.split("/")
+    if any(part.startswith(".") for part in parts):
+        return "its name begins with a dot"
+    if {part.casefold() for part in parts} & MADE:
+        return "it is in a folder that tools fill"
+    if any(
+        not PART_RE.fullmatch(part)
+        or part.endswith(".")
+        or DEVICE_RE.fullmatch(part.casefold())
+        or RUNS_RE.search(part)
+        for part in parts
+    ):
+        return "its name is unusual"
+    base = parts[-1].casefold()
+    if FOR_AGENTS_RE.fullmatch(base):
+        return "agents load it by themselves"
+    if FOR_TOOLS_RE.fullmatch(base):
+        return "tools load it by themselves"
+    if len(parts) == 1:
+        return "it would be directly in the project's root folder"
+    if posixpath.splitext(base)[1] not in COPIED:
+        return "it is not a kind of file that is copied"
+    return ""
 
 
 def _is_left_out(name: str) -> bool:
@@ -403,8 +488,35 @@ def _read_file(path: Path, name: str) -> File:
         return File(stream.read(MAX_FILE + 1), bool(info.st_mode & 0o100))
 
 
-def _names_in(folder: Path, top: Path | None) -> list[str]:
-    """The files of a local folder; in a repository, without those that Git ignores."""
+def is_test(path: str) -> bool:
+    folder, base = posixpath.split(path)
+    return not TEST_FOLDERS.isdisjoint(folder.casefold().split("/")) or bool(
+        TEST_RE.fullmatch(base)
+    )
+
+
+def refused(root: Path, target: str) -> str:
+    """Why no component may have a file in this place of a project, or nothing."""
+    if why := never_copied(target):
+        return why
+    if is_test(target):
+        return "it is a test"
+
+    def is_package(folder: str) -> bool:
+        return any((root / folder / name).is_file() for name in PACKAGE_FILES)
+
+    folder, base = posixpath.split(target)
+    if is_package(folder):
+        return "it would be directly in the folder of a package"
+    above, name = posixpath.split(folder)
+    if name == "src" and STARTS_RE.fullmatch(base) and (not above or is_package(above)):
+        return "tools load it by themselves"
+    return ""
+
+
+def _names_in(folder: Path, top: Path | None, of_skill: bool = True) -> list[str]:
+    """The files of a local folder; in a repository, without those that Git ignores. A
+    folder that Git ignores as a whole was named by the user: then all of them."""
     if top:
         options = ("--cached", "--others", "--exclude-standard")
         listed = git(folder, "ls-files", "-z", *options, "--", ".", **OFFLINE)
@@ -415,7 +527,7 @@ def _names_in(folder: Path, top: Path | None) -> list[str]:
             for name in names
             if "\ufffd" in name or os.path.lexists(folder / name.rstrip("/"))
         ]
-        if "SKILL.md" in names:
+        if "SKILL.md" in names or (names and not of_skill):
             return names
     names = []
     for place, folders, files in os.walk(folder):
@@ -486,18 +598,24 @@ def from_folder(base: Path, inner: str) -> Selection:
         else:
             notes.append("these files are not committed like this in the source")
     # Not above the source, unless that is a part of a repository.
-    licenses, end = {}, top or base
+    licenses = licenses_above(folder, base, top or base)
+    return Selection(commit, files, left_out, licenses, notes)
+
+
+def licenses_above(folder: Path, base: Path, end: Path) -> dict[str, bytes]:
+    """The nearest license files of a folder on this computer, by their path from `base`."""
     for place in (folder, *folder.parents):
         here = [n.name for n in place.iterdir() if n.is_file() and not n.is_symlink()]
         if near := licenses_near(here, "."):
+            found = {}
             for name in near:
                 with suppress(Problem):
                     path = Path(os.path.relpath(place / name, base)).as_posix()
-                    licenses[path] = _read_file(place / name, name).data
-            break
+                    found[path] = _read_file(place / name, name).data
+            return found
         if place == end:
             break
-    return Selection(commit, files, left_out, licenses, notes)
+    return {}
 
 
 # --- The project itself is no source --------------------------------------------------
@@ -625,7 +743,9 @@ class Record:
         return Record(*data)
 
     def data(self) -> dict[str, Any]:
-        return {"version": 1, "items": self.items, "files": self.files}
+        # A setup from before components says of version 2 that it does not know it.
+        version = 1 + any(component_of(key) for key in self.items)
+        return {"version": version, "items": self.items, "files": self.files}
 
     def text(self) -> str:
         return json.dumps(self.data(), indent=2, ensure_ascii=False, sort_keys=True)
@@ -635,8 +755,21 @@ class Record:
 
 
 def skill_of(key: str) -> str:
+    """The name of a skill, or nothing for another item."""
     found = ITEM_RE.fullmatch(key)
-    return found[2] if found else ""
+    return found[2] or "" if found else ""
+
+
+def component_of(key: str) -> str:
+    """The name of a component, or nothing for another item."""
+    found = ITEM_RE.fullmatch(key)
+    return found[3] or "" if found else ""
+
+
+def words_of(key: str) -> str:
+    """An item as a person calls it."""
+    kind, _, name = key.partition("/")[2].partition(":")
+    return f"the {kind} {name}"
 
 
 def source_of(key: str) -> str:
@@ -647,26 +780,36 @@ def _may_own(key: str, path: str) -> bool:
     """Whether an item can have brought this file. The record can say anything."""
     if not is_plain(path):
         return False
+    if LICENSE_PATH_RE.fullmatch(path):
+        return True
+    if not skill_of(key):  # code of the project, never what steers agents or tools
+        return "/" in path and not _is_left_out(path)
     inner = path.removeprefix(f"{SKILL_FOLDER}/{skill_of(key)}/")
-    if inner != path:
-        return not _is_left_out(inner)
-    return LICENSE_PATH_RE.fullmatch(path) is not None
+    return inner != path and not _is_left_out(inner)
 
 
 def _damage(data: Any) -> str:
     """What is wrong with the content of a record, or nothing."""
     if not isinstance(data, dict):
         return "it is no JSON object"
-    if data.get("version") != 1:
-        return "another version of this setup wrote it"
+    if data.get("version") not in (1, 2) or isinstance(data["version"], bool):
+        return "it has an unknown version"
     items, files = data.get("items"), data.get("files")
     if not isinstance(items, dict) or not isinstance(files, dict):
         return "it has no items and files"
     for key, about in items.items():
-        fits = SKILL_NAME_RE.fullmatch(skill_of(key)) and isinstance(about, dict)
+        fits = SKILL_NAME_RE.fullmatch(skill_of(key)) or component_of(key)
+        fits = fits and isinstance(about, dict)
         texts = ("location", "commit", "license")
         if not fits or not all(isinstance(about.get(name), str) for name in texts):
             return f"it has the unknown item {quoted(key, 80)}"
+        needs = about.get("needs", [])
+        if (
+            not isinstance(needs, list)
+            or len(needs) > MAX_NEEDS
+            or not all(isinstance(need, str) for need in needs)
+        ):
+            return f"it does not say what {quoted(key, 80)} needs"
     for path, about in files.items():
         owners = about.get("owners") if isinstance(about, dict) else None
         if not isinstance(owners, list) or not owners:
@@ -694,6 +837,12 @@ def load(root: Path) -> Record:
         if not path.is_file() or path.stat().st_size > MAX_RECORD:
             raise ValueError
         data = json.loads(path.read_text(encoding="utf-8"))
+        version = data.get("version") if isinstance(data, dict) else None
+        if isinstance(version, int) and version > 2:
+            raise Problem(
+                f"a newer version of this setup wrote {RECORD}, so nothing was changed. "
+                "Tell the user to update the setup here"
+            )
         damage = _damage(data)
     except (OSError, ValueError, RecursionError):
         damage = "it cannot be read"
@@ -807,6 +956,8 @@ def license_path(source: str, text: bytes) -> str:
 
 def _check_free(root: Path, key: str, record: Record) -> None:
     """A skill gets a folder of its own, never one that is there already."""
+    if not skill_of(key):  # its files stand beside others
+        return
     for other in record.items:
         if skill_of(other) == skill_of(key):
             raise Problem(
@@ -830,21 +981,47 @@ def _check_free(root: Path, key: str, record: Record) -> None:
             )
 
 
+def installed_already(key: str, about: dict[str, Any]) -> str:
+    option, _, name = key.partition("/")[2].partition(":")
+    return (
+        f"{words_of(key)} is installed already, from commit "
+        f"{quoted(about['commit'][:19])[1:-1]}. To replace it, take it out first: remove "
+        f"{source_of(key)} --{option} {name}"
+    )
+
+
 def _check_installed(root: Path, before: Record, item: Item) -> None:
     """Whether the same item is there, complete or because a run was killed."""
-    old, name = before.items[item.key], skill_of(item.key)
+    old, what = before.items[item.key], words_of(item.key)
     files = {path: before.files[path]["sha256"] for path in before.owned(item.key)}
-    if old != item.about or files != {p: f.sha256 for p, f in item.files.items()}:
-        raise Problem(
-            f"the skill {name} is installed already, from commit {old['commit'][:19]}. "
-            f"To replace it, take it out first: remove {source_of(item.key)} --skill "
-            f"{name}"
-        )
-    for path, sha256 in files.items():
-        if state_of(root, path, sha256) == "changed":
+    new = {path: file.sha256 for path, file in item.files.items()}
+    same = files == new
+    if old != item.about or not same:
+        place = ("location", "commit")
+        if not same and [old[k] for k in place] == [item.about[k] for k in place]:
+            code = [path for path in files if not _is_license(path)]
+            if component_of(item.key) and files.keys() != new.keys() and code:
+                raise Problem(
+                    f"{what} is in this project already, from this commit, with "
+                    f"{quoted(code[0])}. A second place for it is not possible, and it "
+                    "gets no more files: files of the source that are missing go with "
+                    "--copy alone, without --component"
+                )
             raise Problem(
-                f"the skill {name} is installed already and {quoted(path)} was changed "
-                "here; it stays as it is"
+                f"{what} is in the record from this commit, but the source has other "
+                "content there: somebody changed the record or the files. Compare "
+                f"them with the source before you use {what}"
+            )
+        raise Problem(installed_already(item.key, old))
+    states = {path: state_of(root, path, sha256) for path, sha256 in files.items()}
+    if component_of(item.key) and "gone" in states.values():
+        return  # a run that was killed goes on, whatever somebody adapted since
+    for path, state in states.items():
+        others = {*before.files[path]["owners"]} - {item.key}
+        if state == "changed" and not (others and component_of(item.key)):
+            raise Problem(
+                f"{what} is installed already and {quoted(path)} was changed here; it "
+                "stays as it is"
             )
 
 
@@ -866,13 +1043,21 @@ def plan_install(root: Path, items: list[Item], answers: list[Any]) -> Plan:
             check_way(root, path)
             entry = after.files.get(path)
             if entry and entry["sha256"] != file.sha256:
-                raise Problem(f"another source brought {path} with other content")
+                raise Problem(f"another item brought {path} with other content")
             there = state_of(root, path, file.sha256)
-            if there == "changed":
+            # A component can share a file that somebody changed here since.
+            shared = entry is not None and not skill_of(item.key)
+            if there == "changed" and not shared:
                 raise Problem(f"{path} exists already and is not overwritten")
+            own = not path.startswith(f"{AGENT}/") and path not in before.files
+            if there == "same" and own:  # a removal would delete the project's file
+                raise Problem(f"{path} exists already and stays the project's own")
             if there == "gone":
                 write[path] = file
-            entry = entry or {"sha256": file.sha256, "owners": []}
+            fresh: dict[str, Any] = {"sha256": file.sha256, "owners": []}
+            if there == "same" and path.startswith(f"{LICENSE_FOLDER}/"):
+                fresh["stays"] = True  # for files that stayed when their component went
+            entry = entry or fresh
             owners = sorted({*entry["owners"], item.key})
             after.files[path] = {**entry, "owners": owners}
     if damage := _damage(after.data()):  # nobody could take it out again
@@ -900,7 +1085,9 @@ def install(root: Path, plan: Plan) -> None:
 
 GOES = ("delete", "already gone")
 CHANGED = "kept, changed here"
-LICENSE_STAYS = "kept, the license of the changed files"
+OWN = "kept, the project's own now"
+NOT_COPIED = "kept, no component brings such a file"
+LICENSE_STAYS = "kept, the license of the files that stay"
 
 
 def _is_license(path: str) -> bool:
@@ -909,8 +1096,9 @@ def _is_license(path: str) -> bool:
     return bool(named) or path.startswith(f"{LICENSE_FOLDER}/")
 
 
-def plan_removal(root: Path, keys: list[str]) -> Plan:
-    """What taking these items out would change. It changes nothing."""
+def plan_removal(root: Path, keys: list[str], keep: bool = False) -> Plan:
+    """What taking these items out would change. It changes nothing. With `keep`, the
+    files of components stay and only the record forgets them."""
     before = load(root)
     after, fates = before.copy(), {}
     for path in sorted({path for key in keys for path in before.owned(key)}):
@@ -926,12 +1114,17 @@ def plan_removal(root: Path, keys: list[str]) -> Plan:
         fates[path] = words.get(state, CHANGED)
         if before.files[path].get("stays") is True and state == "same":
             fates[path] = LICENSE_STAYS
+        if fates[path] == "delete" and not path.startswith(f"{AGENT}/"):
+            if refused(root, path):  # the record can name any file of the project
+                fates[path] = NOT_COPIED
+            elif keep:
+                fates[path] = OWN
     for key in keys:
         del after.items[key]
         mine = before.owned(key)
-        if any(fates[p] == CHANGED and not _is_license(p) for p in mine):
+        if any(fates[p] in (CHANGED, OWN) and not _is_license(p) for p in mine):
             for path in filter(_is_license, mine):
-                if fates[path] not in (CHANGED, "already gone"):
+                if fates[path] not in (CHANGED, OWN, "already gone"):
                     fates[path] = LICENSE_STAYS
                     if path in after.files:  # for the removal of its other owners
                         after.files[path]["stays"] = True
@@ -944,7 +1137,7 @@ def plan_removal(root: Path, keys: list[str]) -> Plan:
 def others_in(root: Path, plan: Plan, keys: list[str]) -> list[str]:
     """Files in the folders of these skills that did not come from the source."""
     found = []
-    for key in keys:
+    for key in filter(skill_of, keys):
         folder = root / SKILL_FOLDER / skill_of(key)
         if link_on(root, folder.relative_to(root).as_posix()):
             continue  # what is behind it is no part of the project
@@ -988,7 +1181,8 @@ def take_out(root: Path, plan: Plan) -> list[str]:
         (root / path).unlink(missing_ok=True)
     folders = {up for path in plan.fates for up in PurePosixPath(path).parents}
     for folder in sorted(folders, key=lambda up: -len(up.parts)):
-        if len(folder.parts) > 2:  # .prime and .prime/agent go after the record
+        # .prime and .prime/agent go after the record.
+        if folder.as_posix() not in (".", AGENT, posixpath.dirname(AGENT)):
             with suppress(OSError):
                 (root / folder).rmdir()
     with _stage(root) as stage:

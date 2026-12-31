@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "71cf8d43374974ff09c2d22e75907b38811fb67f8e27d26282ee38cb2160b688",
+      "sha256": "86af50b914ebd38fc1edb0aeffdcdc82bc0000700e3b7276ddbd439dd1da77ab",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -113,7 +113,7 @@
       "derived": true,
       "path": "files/skills/project-docs/SKILL.md",
       "role": "source",
-      "sha256": "23d20637172b3bc90bbc32369e5ac2deeac1c98795576246567f0eda74a29aa8",
+      "sha256": "34243656ee622bd90525e230733766e6d3ff9259085250a5e5afcd382e7a13b8",
       "source": "~/.prime/agent/skills/project-docs/SKILL.md",
       "source_sha256": "6622da56b5ae28e5d74cd609f1e2a278cf619d2cc6e90e8692441346f6527565"
     },
@@ -138,37 +138,61 @@
     {
       "path": "files/skills/project-docs/docs_search.py",
       "role": "source",
-      "sha256": "31a603aa275b9a1abc023ee9c38a5c70b42a61cacc45b2186fa7834bf849e563",
+      "sha256": "157730eafd612e19c6e6c2079d4388c67e27d3c1a7a79f7bd044740860a82bd3",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/test_docs_search.py",
       "role": "source",
-      "sha256": "0c595a7db16f770d3e959b04346e29c52d7e1a64698cd56c8add6f508bb2bf83",
+      "sha256": "1bee8653a04bff32e044f79e47b6e9c33658f1106d4b36231c5076046ae5f431",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/project_sources.py",
       "role": "source",
-      "sha256": "22515e0499dc6f31fd859fc3d50d1a0c5477535f321e96dd7bb7d94e82a6e025",
+      "sha256": "c06f664c5a85fac2677a5691cf349c023f2dcf4f8357d771e21738f42f1c751c",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/test_project_sources.py",
       "role": "source",
-      "sha256": "c93535ab7178bb4ff22c2ad0617bedb7eabec01ef3055dd3ef4e88d22a0a2587",
+      "sha256": "0f878e69c73af35d0b8477142652f0eff8471b202770cd7561cf96ba655e8b67",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/source_items.py",
       "role": "source",
-      "sha256": "9a75c8b7a2205bb584811d4146b61c032f7b5922c2a6473967863752cb6f8413",
+      "sha256": "b06a8752ae8034a27ac27a8148eeb4c72d663957dd7f93a86a61f506b147a9ac",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/test_source_items.py",
       "role": "source",
-      "sha256": "6f3f255749feafed731645d8b9dc92d7cfc2a1bef207b694c8ec183e111c09cd",
+      "sha256": "c48d1d1573897fbd6d4f76fe0a93f8aeaf9423db9e6e3663e0e8912ad4aff317",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/registry.py",
+      "role": "source",
+      "sha256": "6123d958626072a95995bc3377d087df36203d301bcea1e4a80d2912cbc57787",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_registry.py",
+      "role": "source",
+      "sha256": "9ed092cf93638b2ac4beda6d976de626f3a24f8730c76e8e13a60e56b9e881ce",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/components.py",
+      "role": "source",
+      "sha256": "9d2d3469e1a9901266e633bf73cf0139abe366ab951dbe35a12bf02ce98c7166",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_components.py",
+      "role": "source",
+      "sha256": "f348616a1be8a7da19031741dfaa63ea87dfe2d5c0e01e29527a4b13ea980db2",
       "source": "project-authored"
     },
     {
@@ -195,13 +219,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "93626febe6bdf41ce92c0219b11aba19227e9cf8151b13e887d4c8e22c221538",
+      "sha256": "0bfa5be7ac9e6ad514cc93e1ffb949d22692a6322e81415e4997e8deafaca5f2",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "afae6537b5f171d638c2cf71357d697998fd681e74587bcaf016c3858f4ce8a4",
+      "sha256": "b267694f687c352619d41df601e9d78d26c5f98e78afa183b80a78b103a1f266",
       "source": "project-authored"
     },
     {
@@ -213,7 +237,7 @@
     {
       "path": "files/skills/agentic-code-qa/test_repo_scan.py",
       "role": "source",
-      "sha256": "c78e4f7715cb732803496dd605f885aaecfb88c6c0432a625ab1ccc4778ec99c",
+      "sha256": "de6b8307db9da97f8b0dc423d94c46047e2ac9034187c6ee91a49b9606402cd2",
       "source": "project-authored"
     },
     {
@@ -347,7 +371,7 @@
     {
       "path": "files/prompts/sources.md",
       "role": "source",
-      "sha256": "032cfd1f3fcfa9cea9a786a4295ce8282edf39832a70b724052278cc2c15584f",
+      "sha256": "047c43656637b7542c7475eaaefe04dd2d4af2301db0c2ef464f0dfdf97d6ae3",
       "source": "project-authored"
     },
     {

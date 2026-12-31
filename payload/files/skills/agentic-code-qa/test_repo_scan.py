@@ -251,6 +251,17 @@ class InstalledTests(Base):
         languages = repo_scan._languages(files)
         self.assertNotIn("Go", json.dumps(languages))
 
+    def test_a_component_is_code_of_the_project(self):
+        name, data = "src/form.go", b"package form\n"
+        write(self.repo / name, data.decode())
+        record = json.loads((self.repo / repo_scan.RECORD).read_text())
+        entry = {"sha256": hashlib.sha256(data).hexdigest()}
+        record |= {"version": 2, "files": {**record["files"], name: entry}}
+        write(self.repo / repo_scan.RECORD, json.dumps(record))
+        self.assertEqual(self.names(), {"app.py", repo_scan.RECORD, name})
+        files, _ = repo_scan.list_files(self.repo, True)
+        self.assertIn("Go", json.dumps(repo_scan._languages(files)))
+
     def test_a_changed_or_a_new_file_is_the_projects_own(self):
         skill, code, _ = self.files
         write(self.repo / code, "package mine\n")
