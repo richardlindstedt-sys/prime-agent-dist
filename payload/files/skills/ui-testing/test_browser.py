@@ -1104,6 +1104,36 @@ class OfflineDownloads(Base):
         with self.assertRaisesRegex(browser.CheckError, "offline manifest"):
             browser._download(self.url, "sha256", self.entry["sha256"])
 
+    def test_a_symlinked_manifest_is_refused(self):
+        outside = self.tmp / "manifest.json"
+        outside.write_text((self.bundle / "manifest.json").read_text())
+        (self.bundle / "manifest.json").unlink()
+        (self.bundle / "manifest.json").symlink_to(outside)
+        with self.assertRaisesRegex(browser.CheckError, "offline manifest"):
+            browser._download(self.url, "sha256", self.entry["sha256"])
+
+
+class UnpackTexts(Base):
+    def archive(self, member: tarfile.TarInfo) -> bytes:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            tar.addfile(member)
+        return buffer.getvalue()
+
+    def test_refuses_symlink_and_non_regular_members(self):
+        folder = self.tmp / "texts"
+        folder.mkdir()
+        symlink = tarfile.TarInfo("package/skill-data/core/SKILL.md")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "/etc/passwd"
+        directory = tarfile.TarInfo("package/skill-data/core/SKILL.md")
+        directory.type = tarfile.DIRTYPE
+        for name, member in (("symlink", symlink), ("directory", directory)):
+            with self.subTest(name):
+                with self.assertRaisesRegex(browser.CheckError, "unsafe member"):
+                    browser._unpack_texts(self.archive(member), folder)
+        self.assertEqual(list(folder.iterdir()), [])
+
 
 STYLE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>T</title>
 <link rel="icon" href="data:,"><style>body{color:#222;margin:16px}

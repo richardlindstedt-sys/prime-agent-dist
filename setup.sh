@@ -265,7 +265,7 @@ esac
 [[ -n $root ]] || root=/
 root=$(CDPATH='' cd -P -- "$root" && pwd -P) || fail 'cannot locate the installer'
 [[ -f $root/installer.py && -r $root/installer.py && -f $root/cleanup.py && -r $root/cleanup.py && -d $root/setup_lib && -d $root/serena && -d $root/web && -d $root/payload/files && -d $root/payload/harness && -r $root/payload/manifest.json ]] || fail 'installer files are missing'
-if [[ -z $offline && -e $root/offline/manifest.json ]]; then
+if [[ -z $offline && -d $root/offline ]]; then
     offline=1
     offline_bundle=$root/offline
 fi

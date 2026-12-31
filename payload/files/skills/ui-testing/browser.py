@@ -73,6 +73,7 @@ TEXTS_SHA512 = (
 )
 TEXTS = re.compile(r"package/((?:skill-data/|LICENSE).*|cli/.*/(LICENSE-[^/]*))")
 MAX_DOWNLOAD = 100 * 1024 * 1024
+MAX_MANIFEST = 16 * 1024 * 1024
 OURS = ".prime-agent"  # marks the versions that this script installed
 
 BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
@@ -395,18 +396,38 @@ def _offline_file(base: Path, relative: str) -> Path:
     return resolved
 
 
+def _read_bounded(path: Path, limit: int) -> bytes:
+    """Read a regular file of at most limit bytes, without following a link."""
+    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular file")
+        if info.st_size > limit:
+            raise OSError(f"larger than {limit} bytes")
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = os.read(fd, min(1024 * 1024, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise OSError(f"larger than {limit} bytes")
+    if len(data) != info.st_size:
+        raise OSError("changed while reading")
+    return bytes(data)
+
+
 def _offline_download(url: str, algorithm: str, expected: str) -> bytes:
     """Read a pinned file from the offline bundle; never fall back to the network."""
     directory = Path(os.environ[OFFLINE_ENV])
     manifest = directory / "manifest.json"
     try:
-        if manifest.is_symlink():
-            raise OSError("manifest must not be a link")
-        info = manifest.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
-            raise OSError("not a bounded regular file")
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        document = json.loads(_read_bounded(manifest, MAX_MANIFEST).decode("utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
         raise CheckError(
             f"cannot read the offline manifest {manifest}: {exc}"
         ) from None
@@ -444,10 +465,8 @@ def _offline_download(url: str, algorithm: str, expected: str) -> bytes:
     if entry is None:
         raise CheckError(f"{url} is not in the offline bundle {directory}")
     path = _offline_file(directory, entry["path"])
-    if not path.is_file():
-        raise CheckError(f"the offline bundle entry is not a file: {entry['path']}")
     try:
-        data = path.read_bytes()
+        data = _read_bounded(path, entry["size"])
     except OSError as exc:
         raise CheckError(f"cannot read {url} from the offline bundle: {exc}") from None
     if len(data) != entry["size"]:

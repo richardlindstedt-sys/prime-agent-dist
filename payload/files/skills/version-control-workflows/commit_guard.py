@@ -22,6 +22,7 @@ import argparse
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -33,7 +34,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Generator, Iterable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ COMMIT_HOOKS = ("pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-
 CONTRACT_SCRIPT = (
     Path(__file__).resolve().parent.parent / "agentic-code-qa" / "contract.py"
 )
+REAL_CONTRACT = CONTRACT_SCRIPT
 SCAN_SCRIPT = CONTRACT_SCRIPT.with_name("repo_scan.py")
 PUSH_SCAN = (
     "python3 ~/.prime/agent/skills/delivery-pipeline/supply_chain.py "
@@ -115,6 +117,30 @@ BREACH = (
     "committed tree differs from recorded snapshot: pre-commit-review breach; stop push"
 )
 
+# What the Git state says stays the same while one command reads it.
+_CACHE: dict[Any, Any] | None = None
+
+
+@contextmanager
+def _stable_reads() -> Generator[None, None, None]:
+    global _CACHE
+    if _CACHE is not None:
+        yield
+        return
+    _CACHE = {}
+    try:
+        yield
+    finally:
+        _CACHE = None
+
+
+def _remember(key: Any, compute: Any) -> Any:
+    if _CACHE is None:
+        return compute()
+    if key not in _CACHE:
+        _CACHE[key] = compute()
+    return _CACHE[key]
+
 
 class GuardError(Exception):
     pass
@@ -178,8 +204,11 @@ def repo_root(start: str | Path | None = None) -> Path:
 
 
 def _git_path(root: Path, name: str) -> Path:
-    path = Path(_out(root, "rev-parse", "--git-path", name))
-    return path if path.is_absolute() else root / path
+    def find() -> Path:
+        path = Path(_out(root, "rev-parse", "--git-path", name))
+        return path if path.is_absolute() else root / path
+
+    return _remember(("git_path", str(root), name), find)
 
 
 def validate_label(label: str) -> str:
@@ -366,8 +395,11 @@ def _uncovered(root: Path, temp: Staged) -> list[str]:
 
 
 def head_commit(root: Path) -> str | None:
-    proc = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    def find() -> str | None:
+        proc = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    return _remember(("head", str(root)), find)
 
 
 def first_parent(root: Path, commit: str) -> str | None:
@@ -376,25 +408,32 @@ def first_parent(root: Path, commit: str) -> str | None:
 
 
 def _empty_tree(root: Path) -> str:
-    return _out(root, "hash-object", "-t", "tree", os.devnull)
+    return _remember(
+        ("empty_tree", str(root)),
+        lambda: _out(root, "hash-object", "-t", "tree", os.devnull),
+    )
 
 
 def staged_changes(root: Path, base: str | None) -> list[tuple[str, str]]:
     """(status, path) of what the next commit changes relative to its parent."""
-    output = _out(
-        root,
-        "diff",
-        "--cached",
-        base or _empty_tree(root),
-        "--name-status",
-        "-z",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=none",
-    )
-    fields = output.split("\0")
-    return list(zip(fields[::2], fields[1::2]))
+
+    def find() -> list[tuple[str, str]]:
+        output = _out(
+            root,
+            "diff",
+            "--cached",
+            base or _empty_tree(root),
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        )
+        fields = output.split("\0")
+        return list(zip(fields[::2], fields[1::2]))
+
+    return _remember(("staged", str(root), base or ""), find)
 
 
 def merged_code(root: Path) -> list[str]:
@@ -449,32 +488,40 @@ def _in_skill(path: Path) -> bool:
 
 def _config_hooks(root: Path, event: str) -> list[str]:
     """Enabled hooks that `git hook list` reports; [] if none or unsupported."""
-    proc = _git(root, "hook", "list", "-z", event)
-    if proc.returncode == 0:
-        return [
-            entry
-            for entry in proc.stdout.split("\0")
-            if entry and not entry.startswith(("disabled\t", "event-disabled\t"))
-        ]
-    unsupported = proc.returncode == 129 or "is not a git command" in proc.stderr
-    if unsupported or "no hooks found" in proc.stderr:
-        return []
-    raise GuardError(f"cannot list {event} hooks: {proc.stderr.strip()}")
+
+    def find() -> list[str]:
+        proc = _git(root, "hook", "list", "-z", event)
+        if proc.returncode == 0:
+            return [
+                entry
+                for entry in proc.stdout.split("\0")
+                if entry and not entry.startswith(("disabled\t", "event-disabled\t"))
+            ]
+        unsupported = proc.returncode == 129 or "is not a git command" in proc.stderr
+        if unsupported or "no hooks found" in proc.stderr:
+            return []
+        raise GuardError(f"cannot list {event} hooks: {proc.stderr.strip()}")
+
+    return _remember(("config_hooks", str(root), event), find)
 
 
 def enabled_commit_hooks(root: Path) -> list[str]:
     """Commit-time hooks Git would run: hook-directory files and config hooks."""
-    hooks_dir = _git_path(root, "hooks")
-    found = []
-    for event in COMMIT_HOOKS:
-        path = hooks_dir / event
-        in_dir = path.is_file() and os.access(path, os.X_OK)
-        if in_dir:
-            found.append(str(path))
-        for name in _config_hooks(root, event):
-            if not (in_dir and name == "hook from hookdir"):
-                found.append(f"{event} hook {name!r} from Git config")
-    return found
+
+    def find() -> list[str]:
+        hooks_dir = _git_path(root, "hooks")
+        found = []
+        for event in COMMIT_HOOKS:
+            path = hooks_dir / event
+            in_dir = path.is_file() and os.access(path, os.X_OK)
+            if in_dir:
+                found.append(str(path))
+            for name in _config_hooks(root, event):
+                if not (in_dir and name == "hook from hookdir"):
+                    found.append(f"{event} hook {name!r} from Git config")
+        return found
+
+    return _remember(("enabled_hooks", str(root)), find)
 
 
 def _record_path(root: Path, label: str) -> Path:
@@ -738,8 +785,11 @@ def _commits_in(root: Path, file: str) -> dict[str, str]:
 
 
 def _shared_file(root: Path, name: str) -> Path:
-    path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-    return Path(_out(root, *path)) / name
+    def find() -> Path:
+        path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        return Path(_out(root, *path)) / name
+
+    return _remember(("shared_file", str(root), name), find)
 
 
 def skipped_commits(root: Path) -> dict[str, str]:
@@ -1421,36 +1471,48 @@ def _check_review(
     return lines, errors, warnings
 
 
+_CONTRACTS: dict[str, dict[str, Any]] = {}
+
+
 def _contract_report(root: Path, slug: str, staged: bool = True) -> dict[str, Any]:
     """`contract.py report --json`; an "error" key means no report."""
     if not CONTRACT_SCRIPT.is_file():
         return {"ok": False, "error": f"contract checker not found: {CONTRACT_SCRIPT}"}
-    proc = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            str(CONTRACT_SCRIPT),
-            "--repo",
-            str(root),
-            "report",
-            slug,
-            *(["--staged"] if staged else []),
-            "--json",
-        ],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    out, err = io.StringIO(), io.StringIO()
     try:
-        data = json.loads(proc.stdout)
+        with redirect_stdout(out), redirect_stderr(err):
+            if CONTRACT_SCRIPT == REAL_CONTRACT:
+                module = _CONTRACTS.get(str(CONTRACT_SCRIPT))
+                if module is None:
+                    module = _CONTRACTS[str(CONTRACT_SCRIPT)] = runpy.run_path(
+                        str(CONTRACT_SCRIPT)
+                    )
+                code = module["main"](
+                    [
+                        "--repo",
+                        str(root),
+                        "report",
+                        slug,
+                        *(["--staged"] if staged else []),
+                        "--json",
+                    ]
+                )
+            else:
+                try:
+                    runpy.run_path(str(CONTRACT_SCRIPT), run_name="__main__")
+                    code = 0
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+    except (Exception, SystemExit) as exc:
+        return {"ok": False, "error": f"contract checker failed: {exc}"}
+    try:
+        data = json.loads(out.getvalue())
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict) or ("error" not in data and "markdown" not in data):
-        detail = proc.stderr.strip() or f"exit {proc.returncode}"
+        detail = err.getvalue().strip() or f"exit {code}"
         return {"ok": False, "error": f"contract checker failed: {detail}"}
-    data["ok"] = proc.returncode == 0 and data.get("ok") is True
+    data["ok"] = code == 0 and data.get("ok") is True
     return data
 
 
@@ -2054,30 +2116,32 @@ def run(args: argparse.Namespace) -> Result:
     return cmd_check_commit(root, args.labels, args.rev)
 
 
+_NEXT_MODULE: dict[str, Any] | None = None
+
+
 def next_step(root: Path) -> str:
     """What next_step.py says about the task that it led last, else how to ask it."""
+    global _NEXT_MODULE
     if not _git_path(root, LAST_TASK).is_file():
         return NEXT_STEP
-    options = ("-I", "-B", str(NEXT_SCRIPT), "--repo", str(root), "--continue")
     try:
-        done = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
-            [sys.executable, *options],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError:
+        if _NEXT_MODULE is None:
+            _NEXT_MODULE = runpy.run_path(str(NEXT_SCRIPT))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = _NEXT_MODULE["main"](["--repo", str(root), "--continue"])
+    except (Exception, SystemExit):
         return NEXT_STEP
-    said = done.stdout.strip()
-    return f"\n{said}" if said and done.returncode == 0 else NEXT_STEP
+    said = out.getvalue().strip()
+    return f"\n{said}" if said and code == 0 else NEXT_STEP
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     json_output = getattr(args, "json_output", False)
     try:
-        result = run(args)
+        with _stable_reads():
+            result = run(args)
     except (GuardError, OSError) as exc:
         if json_output:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from unittest import mock
 from pathlib import Path
 
@@ -134,10 +135,13 @@ class Base(unittest.TestCase):
         return out.getvalue()
 
     def new(self, slug: str = "task", *criteria: str) -> None:
-        texts = criteria or ("X is 2",)
-        options = " ".join(f"--criterion {shlex.quote(text)}" for text in texts)
-        new = f"{SKILLS}/agentic-code-qa/contract.py new {slug} --json --title T"
-        self.sh(f"{new} {options}")
+        args = ["--repo", str(self.repo), "new", slug, "--json", "--title", "T"]
+        for text in criteria or ("X is 2",):
+            args += ["--criterion", text]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = next_step.CONTRACT["main"](args)
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
 
     def commands(self, step: dict) -> list[str]:
         """The first command of each point of a step."""
@@ -953,12 +957,13 @@ class StepTests(StepBase):
         self.sh("git add NEW.md")
         self.follow(*shlex.split(again), files="NEW.md")
         # With no remote the finished contract is pruned in the next commit.
+        today = datetime.now().strftime("%Y-%m-%d")
         self.assertEqual(
             self.sh("git show --format= --name-only"),
-            ".prime/agent/contracts/2026-12-30-task.json\nNEW.md\n",
+            f".prime/agent/contracts/{today}-task.json\nNEW.md\n",
         )
         self.assertFalse(
-            (self.repo / ".prime/agent/contracts/2026-12-30-task.json").exists()
+            (self.repo / f".prime/agent/contracts/{today}-task.json").exists()
         )
 
     def test_code_that_was_left_out_opens_the_contract_again(self) -> None:

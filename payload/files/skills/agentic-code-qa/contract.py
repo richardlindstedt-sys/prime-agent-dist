@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -47,7 +48,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
@@ -317,6 +318,38 @@ GENERATED_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
 GIT += ("-c", "log.showSignature=false")
 
+# What the Git state says stays the same while one command reads it, except that
+# a check of `run` may change the project files: it forgets the cache when it ends.
+_CACHE: dict[Any, Any] | None = None
+# The tree of a commit never changes, so it is kept for the life of the process.
+_COMMIT_TREES: dict[tuple[str, str, str], dict[str, str]] = {}
+
+
+@contextmanager
+def _stable_reads() -> Generator[None, None, None]:
+    global _CACHE
+    if _CACHE is not None:
+        yield
+        return
+    _CACHE = {}
+    try:
+        yield
+    finally:
+        _CACHE = None
+
+
+def _forget_reads() -> None:
+    if _CACHE is not None:
+        _CACHE.clear()
+
+
+def _remember(key: Any, compute: Callable[[], Any]) -> Any:
+    if _CACHE is None:
+        return compute()
+    if key not in _CACHE:
+        _CACHE[key] = compute()
+    return _CACHE[key]
+
 
 class ContractError(Exception):
     pass
@@ -395,13 +428,17 @@ def find_repo(start: str | Path | None = None) -> Repo:
     base = Path.cwd() if start is None else Path(start)
     if not base.is_dir():
         raise ContractError(f"not a directory: {base}")
-    try:
-        proc = _git(base, "rev-parse", "--show-toplevel")
-    except ContractError:
-        return Repo(base.resolve(), False)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return Repo(base.resolve(), False)
-    return Repo(Path(proc.stdout.rstrip("\n")).resolve(), True)
+
+    def find() -> Repo:
+        try:
+            proc = _git(base, "rev-parse", "--show-toplevel")
+        except ContractError:
+            return Repo(base.resolve(), False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return Repo(base.resolve(), False)
+        return Repo(Path(proc.stdout.rstrip("\n")).resolve(), True)
+
+    return _remember(("find_repo", str(base)), find)
 
 
 def names_home_folder(text: str) -> bool:
@@ -2244,6 +2281,40 @@ def _output_file(keep: Path | None) -> Any:
     return os.fdopen(os.open(keep, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "w+b")
 
 
+@contextmanager
+def _output_lock(path: Path | None) -> Generator[None, None, None]:
+    """Hold a shared lock on the output folder while a check writes to it, so that
+    `prune` does not remove the folder under it."""
+    if path is None:
+        yield
+        return
+    folder = path.parent
+    while True:
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            continue  # removed between mkdir and open: make it again
+        try:
+            with suppress(OSError):  # some network file systems cannot lock a folder
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            try:
+                same = os.path.samestat(os.fstat(fd), os.stat(folder))
+            except FileNotFoundError:
+                same = False
+            if not same:  # removed while we waited for the lock
+                os.close(fd)
+                continue
+        except BaseException:
+            os.close(fd)
+            raise
+        break
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def _output_path(repo: Repo, name: str, ids: list[str]) -> Path | None:
     """Where the whole output of a run for these criteria stays, in the Git directory."""
     if not repo.is_git:
@@ -2267,6 +2338,11 @@ def _is_contract(path: str) -> bool:
 
 
 def read_changes(repo: Repo) -> Changes:
+    key = ("changes", str(repo.root), str(repo.at_commit))
+    return _remember(key, lambda: _read_changes(repo))
+
+
+def _read_changes(repo: Repo) -> Changes:
     if repo.at_commit:  # nothing differs from HEAD there
         head = _git(repo.root, "rev-parse", "-q", "--verify", "HEAD^{commit}").stdout
         return Changes(head.strip() or None, {}, set(), set())
@@ -2352,8 +2428,13 @@ def _file_ids(repo: Repo, paths: set[str]) -> dict[str, str | None]:
 
 def tested_state(repo: Repo, changes: Changes) -> dict[str, Any]:
     """The files as they are: a commit and the blob IDs of what differs from it."""
-    files = {**changes.staged, **_file_ids(repo, changes.unstaged)}
-    return {"head": changes.head, "files": files}
+
+    def find() -> dict[str, Any]:
+        files = {**changes.staged, **_file_ids(repo, changes.unstaged)}
+        return {"head": changes.head, "files": files}
+
+    key = ("tested_state", str(repo.root), str(repo.at_commit))
+    return _remember(key, find)
 
 
 def untracked_times(repo: Repo, changes: Changes) -> dict[str, int]:
@@ -2392,10 +2473,13 @@ class Trees:
 
 
 def _runs_path(repo: Repo, name: str, folder: str = RUNS_DIR) -> Path:
-    proc = _git(repo.root, "rev-parse", "--git-path", f"{folder}/{name}")
-    if proc.returncode != 0:
-        raise ContractError(f"git rev-parse failed: {proc.stderr.strip()}")
-    return repo.root / proc.stdout.rstrip("\n")  # an absolute path stays as it is
+    def find() -> Path:
+        proc = _git(repo.root, "rev-parse", "--git-path", f"{folder}/{name}")
+        if proc.returncode != 0:
+            raise ContractError(f"git rev-parse failed: {proc.stderr.strip()}")
+        return repo.root / proc.stdout.rstrip("\n")  # an absolute path stays as it is
+
+    return _remember(("runs_path", str(repo.root), folder, name), find)
 
 
 def _load_records(repo: Repo, name: str, folder: str) -> dict[str, dict[str, Any]]:
@@ -2517,34 +2601,36 @@ def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Re
         if repo.is_git:
             with suppress(ContractError):  # storing the result reports the problem
                 before = untracked_times(repo, read_changes(repo))
-        started = time.monotonic()
-        try:
-            code, output = execute(job.argv, repo.root / job.folder, env, keep)
-        except ContractError as exc:  # keep the results of the checks before it
-            raise ContractError("\n".join([*lines, str(exc)])) from None
-        seconds = time.monotonic() - started
-        when = _now()
-        ending = f"exit {code}" if code >= 0 else f"ended by signal {-code}"
-        evidence = f"{command}: {ending}, {when:%Y-%m-%d %H:%M:%S}{end}"
-        lines += [output] if output else []
-        stored = (repo, name, job, code, evidence, when, before, seconds)
-        try:
-            warnings += _store_result(*stored)
-        except ContractError as exc:
-            raise ContractError(
-                "\n".join([*lines, f"{evidence}; the result was not stored: {exc}"])
-            ) from None
-        status = "failed" if code else "passed"
-        lines.append(f"{', '.join(job.ids)} {status}: {evidence}")
-        results.append(
-            {
-                "criteria": job.ids,
-                "status": status,
-                "exit_code": code,
-                "evidence": evidence,
-                "output": output,
-            }
-        )
+        with _output_lock(keep):
+            started = time.monotonic()
+            try:
+                code, output = execute(job.argv, repo.root / job.folder, env, keep)
+            except ContractError as exc:  # keep the results of the checks before it
+                raise ContractError("\n".join([*lines, str(exc)])) from None
+            _forget_reads()  # the check may have changed the project files
+            seconds = time.monotonic() - started
+            when = _now()
+            ending = f"exit {code}" if code >= 0 else f"ended by signal {-code}"
+            evidence = f"{command}: {ending}, {when:%Y-%m-%d %H:%M:%S}{end}"
+            lines += [output] if output else []
+            stored = (repo, name, job, code, evidence, when, before, seconds)
+            try:
+                warnings += _store_result(*stored)
+            except ContractError as exc:
+                raise ContractError(
+                    "\n".join([*lines, f"{evidence}; the result was not stored: {exc}"])
+                ) from None
+            status = "failed" if code else "passed"
+            lines.append(f"{', '.join(job.ids)} {status}: {evidence}")
+            results.append(
+                {
+                    "criteria": job.ids,
+                    "status": status,
+                    "exit_code": code,
+                    "evidence": evidence,
+                    "output": output,
+                }
+            )
     ok = all(result["status"] == "passed" for result in results)
     data = {"ok": ok, "path": _rel(name), "runs": results, "warnings": warnings}
     text = "\n".join(lines) or "Nothing to repeat."
@@ -3700,6 +3786,16 @@ def cmd_list(repo: Repo) -> Result:
 
 def _tree_blobs(repo: Repo, rev: str, folder: str = CONTRACTS_DIR) -> dict[str, str]:
     """IDs of the files, and of the submodules, below a folder of a commit."""
+    key = (str(repo.root), rev, folder)
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev):
+        found = _COMMIT_TREES.get(key)
+        if found is None:
+            found = _COMMIT_TREES[key] = _read_tree_blobs(repo, rev, folder)
+        return found
+    return _remember(key, lambda: _read_tree_blobs(repo, rev, folder))
+
+
+def _read_tree_blobs(repo: Repo, rev: str, folder: str) -> dict[str, str]:
     where = ["--", f"{folder}/"] if folder else []
     proc = _git(repo.root, "ls-tree", "-r", "-z", rev, *where)
     if proc.returncode != 0:
@@ -3712,20 +3808,35 @@ def _tree_blobs(repo: Repo, rev: str, folder: str = CONTRACTS_DIR) -> dict[str, 
 
 
 def _index_blobs(repo: Repo) -> dict[str, str]:
-    proc = _git(repo.root, "ls-files", "-s", "-z", "--", f"{CONTRACTS_DIR}/")
-    if proc.returncode != 0:
-        raise ContractError(f"git ls-files failed: {proc.stderr.strip()}")
-    blobs = {}
-    for entry in filter(None, proc.stdout.split("\0")):
-        meta, _, path = entry.partition("\t")
-        _mode, oid, stage = meta.split(" ")
-        blobs[path] = oid if stage == "0" else "unmerged"
-    return blobs
+    def find() -> dict[str, str]:
+        proc = _git(repo.root, "ls-files", "-s", "-z", "--", f"{CONTRACTS_DIR}/")
+        if proc.returncode != 0:
+            raise ContractError(f"git ls-files failed: {proc.stderr.strip()}")
+        blobs = {}
+        for entry in filter(None, proc.stdout.split("\0")):
+            meta, _, path = entry.partition("\t")
+            _mode, oid, stage = meta.split(" ")
+            blobs[path] = oid if stage == "0" else "unmerged"
+        return blobs
+
+    return _remember(("index_blobs", str(repo.root)), find)
 
 
 def _rev_exists(repo: Repo, rev: str) -> bool:
-    proc = _git(repo.root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
-    return proc.returncode == 0
+    def find() -> bool:
+        proc = _git(repo.root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
+        return proc.returncode == 0
+
+    return _remember(("rev_exists", str(repo.root), rev), find)
+
+
+def _object_format(repo: Repo) -> str:
+    def find() -> str:
+        proc = _git(repo.root, "rev-parse", "--show-object-format")
+        found = proc.stdout.strip() if proc.returncode == 0 else ""
+        return found if found in ("sha1", "sha256") else "sha1"
+
+    return _remember(("object_format", str(repo.root)), find)
 
 
 def _worktree_blob(repo: Repo, rel: str) -> str | None:
@@ -3733,45 +3844,92 @@ def _worktree_blob(repo: Repo, rel: str) -> str | None:
     path = repo.root / rel
     if path.is_symlink() or not path.is_file():
         return None
-    proc = _git(repo.root, "hash-object", "--no-filters", "--", rel)
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    digest = hashlib.new(_object_format(repo))
+    digest.update(f"blob {len(data)}\0".encode("ascii"))
+    digest.update(data)
+    return digest.hexdigest()
 
 
 def _branch(repo: Repo) -> str | None:
-    head = _git(repo.root, "symbolic-ref", "-q", "HEAD")
-    return head.stdout.strip() if head.returncode == 0 else None
+    def find() -> str | None:
+        head = _git(repo.root, "symbolic-ref", "-q", "HEAD")
+        return head.stdout.strip() if head.returncode == 0 else None
+
+    return _remember(("branch", str(repo.root)), find)
 
 
 def _upstream(repo: Repo, branch: str) -> str | None:
     """Configured upstream ref of a branch, even if it is missing."""
-    proc = _git(repo.root, "for-each-ref", "--format=%(upstream)", branch)
-    return proc.stdout.strip() or None
+    key = ("upstream", str(repo.root), branch)
+
+    def find() -> str | None:
+        proc = _git(repo.root, "for-each-ref", "--format=%(upstream)", branch)
+        return proc.stdout.strip() or None
+
+    return _remember(key, find)
 
 
 def _on_a_remote(repo: Repo, rel: str) -> bool:
     """Whether a remote branch has the last commit of a file, as on a new branch."""
-    last = _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout
-    options = ("--count=1", "--contains", last.strip(), "refs/remotes")
-    return bool(last and _git(repo.root, "for-each-ref", *options).stdout.strip())
+
+    def find() -> bool:
+        last = _git(repo.root, "log", "-1", "--format=%H", "HEAD", "--", rel).stdout
+        options = ("--count=1", "--contains", last.strip(), "refs/remotes")
+        return bool(last and _git(repo.root, "for-each-ref", *options).stdout.strip())
+
+    return _remember(("on_remote", str(repo.root), rel), find)
 
 
 def _has_remote(repo: Repo) -> bool:
     """Whether the repository has a remote; a failing Git command is an error."""
-    proc = _git(repo.root, "remote")
-    if proc.returncode != 0:
-        raise ContractError(f"git remote failed: {proc.stderr.strip()}")
-    return bool(proc.stdout.strip())
+
+    def find() -> bool:
+        proc = _git(repo.root, "remote")
+        if proc.returncode != 0:
+            raise ContractError(f"git remote failed: {proc.stderr.strip()}")
+        return bool(proc.stdout.strip())
+
+    return _remember(("has_remote", str(repo.root)), find)
 
 
-def _output_problem(path: Path) -> str | None:
+def _output_problem(repo: Repo, path: Path) -> str | None:
     """Why the output folder of a contract cannot be removed safely, else None."""
-    if path.is_symlink():
-        return "its output folder is a symbolic link; not followed"
-    if path.parent.is_symlink():
-        return "the folder of its output folder is a symbolic link; not followed"
-    if path.exists() and not path.is_dir():
+    target = Path(os.path.abspath(path))
+    try:
+        common = Path(os.path.commonpath([str(repo.root), str(target)]))
+    except ValueError:
+        common = Path(target.anchor)
+    current = common
+    parts = target.relative_to(common).parts
+    for index, part in enumerate(parts):
+        current = current / part
+        if not current.is_symlink():
+            continue
+        if index == len(parts) - 1:
+            return "its output folder is a symbolic link; not followed"
+        if index == len(parts) - 2:
+            return "the folder of its output folder is a symbolic link; not followed"
+        return "a folder above its output folder is a symbolic link; not followed"
+    if target.exists() and not target.is_dir():
         return "its output folder is not a directory"
     return None
+
+
+def _claim_output(path: Path) -> int | None:
+    """Lock an output folder for removal; None when another process uses it."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:  # some network file systems cannot lock a folder
+        pass
+    return fd
 
 
 def cmd_prune(repo: Repo, dry_run: bool) -> Result:
@@ -3832,33 +3990,73 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
             kept.append({"path": rel, "reason": reason})
             continue
         output = _runs_path(repo, Path(rel).stem, OUTPUT_DIR)
-        if problem := _output_problem(output):
+        if problem := _output_problem(repo, output):
             kept.append({"path": rel, "reason": problem})
         else:
             removed.append((rel, output if output.is_dir() else None))
-    if dry_run:
-        deleted = [rel for rel, _ in removed]
-        outputs = [out for _, out in removed if out is not None]
-    else:
-        deleted, outputs = [], []
-        for rel, output in removed:
+    deleted, outputs = [], []
+    for rel, output in removed:
+        lock = None
+        if output is not None:
+            try:
+                lock = _claim_output(output)
+            except FileNotFoundError:
+                output = None
+            except OSError as exc:
+                kept.append(
+                    {
+                        "path": rel,
+                        "reason": "could not remove its output folder: "
+                        f"{exc.strerror or exc}",
+                    }
+                )
+                continue
+            if lock is None:
+                kept.append(
+                    {
+                        "path": rel,
+                        "reason": "its output folder is in use by another process",
+                    }
+                )
+                continue
+        try:
+            if dry_run:
+                deleted.append(rel)
+                if output is not None:
+                    outputs.append(output)
+                continue
+            path = repo.root / rel
+            try:
+                original = path.read_bytes()
+                path.unlink()
+            except OSError as exc:
+                kept.append(
+                    {
+                        "path": rel,
+                        "reason": f"could not remove the contract: {exc.strerror or exc}",
+                    }
+                )
+                continue
             if output is not None:
                 try:
                     shutil.rmtree(output)
                 except OSError as exc:
-                    kept.append(
-                        {
-                            "path": rel,
-                            "reason": "could not remove its output folder: "
-                            f"{exc.strerror or exc}",
-                        }
+                    problem = (
+                        f"could not remove its output folder: {exc.strerror or exc}"
                     )
+                    try:
+                        _write_text(path, original.decode("utf-8"))
+                    except (OSError, UnicodeError) as back:
+                        problem += f"; could not restore the contract: {back}"
+                    kept.append({"path": rel, "reason": problem})
                     continue
                 outputs.append(output)
-            (repo.root / rel).unlink(missing_ok=True)
             for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR, SEEN_DIR):
                 _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
             deleted.append(rel)
+        finally:
+            if lock is not None:
+                os.close(lock)
     removed = deleted
     shown = [portable(repo, str(out)) for out in outputs]
     open_count = len(valid) - len(done)
@@ -4124,22 +4322,28 @@ def run(args: argparse.Namespace, command: list[str]) -> Result:
         return cmd_prune(repo, args.dry_run)
 
 
+_NEXT_MODULE: dict[str, Any] | None = None
+
+
+def _next_step_module() -> dict[str, Any]:
+    global _NEXT_MODULE
+    if _NEXT_MODULE is None:
+        _NEXT_MODULE = runpy.run_path(str(NEXT_SCRIPT))
+    return _NEXT_MODULE
+
+
 def next_step(root: Path, name: str) -> str:
     """What next_step.py says about this contract, else how to ask it."""
     pointer = NEXT_STEP.format(_slug_of(name))
-    options = ("--repo", str(root), "--contract", Path(name).stem, "--after")
+    options = ["--repo", str(root), "--contract", Path(name).stem, "--after"]
     try:
-        done = subprocess.run(  # noqa: S603 - fixed sibling script, no shell
-            [sys.executable, "-I", "-B", str(NEXT_SCRIPT), *options],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = _next_step_module()["main"](options)
+    except (Exception, SystemExit):
         return pointer
-    said = done.stdout.strip()
-    return f"\n{said}" if said and done.returncode == 0 else pointer
+    said = out.getvalue().strip()
+    return f"\n{said}" if said and code == 0 else pointer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -4151,7 +4355,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(problem)
     json_output = getattr(args, "json_output", False)
     try:
-        result = run(args, command)
+        with _stable_reads():
+            result = run(args, command)
     except (ContractError, OSError) as exc:
         if json_output:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

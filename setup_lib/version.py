@@ -23,6 +23,9 @@ class VersionError(Exception):
 _PATH_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 _MAX_RUNTIME_NODES = 4096
 _MAX_RUNTIME_BYTES = 64 * 1024 * 1024
+# The standard shared temporary roots (root-owned sticky); a writable directory
+# inside them must have a protected child.
+_SHARED_TMP_ROOTS = (("tmp",), ("var", "tmp"))
 
 
 @functools.cache
@@ -146,7 +149,10 @@ def _trusted_open(
                 )
                 if want_directory:
                     if writable_by_others(info.st_mode, info.st_gid):
-                        if traversed != ["tmp"] and not allow_root_sticky:
+                        if (
+                            tuple(traversed) not in _SHARED_TMP_ROOTS
+                            and not allow_root_sticky
+                        ):
                             raise VersionError("unsupported writable ancestor")
                         if sticky_needs_protected_child:
                             raise VersionError(

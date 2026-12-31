@@ -76,7 +76,11 @@ before any step. An invalid manifest fails the step that reads it: bootstrap on 
 install stops setup, while on an existing Prime Agent and uv install each optional step
 prints its error and setup continues. A missing or changed Prime Agent or uv file stops
 the mandatory bootstrap step; an optional component whose file is missing or changed
-fails that step, and setup prints its output and continues without it.
+fails that step, and setup prints its output and continues without it. The offline
+bundle has no separate SBOM: the release SBOM describes the installer archive and
+its pinned packages, while the kernel wheels are resolved from PyPI when the bundle
+is built. The bundle manifest records the exact URL, size and SHA-256 of every
+bundled file, including those wheels.
 
 Setup shows one line per step and prints the output of a step that fails.
 `NO_COLOR` turns colors off. It continues without asking, except for:

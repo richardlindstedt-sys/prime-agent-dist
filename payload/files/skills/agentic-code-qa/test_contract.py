@@ -1465,6 +1465,90 @@ class PruneTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("needs a Git repository", err)
 
+    def test_prune_does_not_follow_a_symlinked_git_folder(self):
+        self.add_upstream()
+        path = self.done("ancestor")
+        self.ok("--repo", str(self.repo), "run", "ancestor", "c1", "--", "test", "1")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        self.assertTrue(out.is_dir())
+        real_git = self.tmp / "real-git"
+        (self.repo / ".git").rename(real_git)
+        (self.repo / ".git").symlink_to(real_git)
+        result = self.prune()
+        self.assertEqual((result["removed"], result["outputs"]), ([], []))
+        self.assertIn("symbolic link", result["kept"][0]["reason"])
+        self.assertTrue(path.exists() and out.is_dir())
+
+    def test_prune_keeps_the_contract_when_its_file_cannot_be_removed(self):
+        self.add_upstream()
+        path = self.done("stuck-contract")
+        self.ok(
+            "--repo", str(self.repo), "run", "stuck-contract", "c1", "--", "test", "1"
+        )
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        contracts = path.parent
+        contracts.chmod(0o500)
+        try:
+            result = self.prune()
+        finally:
+            contracts.chmod(0o700)
+        self.assertEqual((result["removed"], result["outputs"]), ([], []))
+        self.assertTrue(path.exists() and out.is_dir())
+        self.assertIn("could not remove the contract", result["kept"][0]["reason"])
+
+    def test_prune_keeps_an_output_folder_that_a_run_is_using(self):
+        self.add_upstream()
+        path = self.done("busy")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        go = self.tmp / "go"
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT),
+                "--repo",
+                str(self.repo),
+                "run",
+                "busy",
+                "c1",
+                "--",
+                "sh",
+                "-c",
+                f"until [ -e {shlex.quote(str(go))} ]; do sleep 0.05; done",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            log = out / "c1.log"
+            deadline = time.monotonic() + 30
+            while not log.exists():
+                if process.poll() is not None:
+                    self.fail(f"run ended early: {process.communicate()[0]}")
+                self.assertLess(time.monotonic(), deadline, "the check did not start")
+                time.sleep(0.05)
+            result = self.prune()
+            self.assertEqual((result["removed"], result["outputs"]), ([], []))
+            self.assertIn("in use", result["kept"][0]["reason"])
+            self.assertTrue(path.exists() and out.is_dir())
+        finally:
+            go.touch()
+            output, _ = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertTrue(path.exists() and log.exists())
+        commit_all(self.repo, "result")
+        git(self.repo, "push", "-q", "origin", "main")
+        result = self.prune()
+        self.assertEqual(result["removed"], [f"{contract.CONTRACTS_DIR}/{path.name}"])
+        self.assertFalse(path.exists() or out.exists())
+
 
 class WorktreeAndCliTests(Base):
     def setUp(self):
@@ -4761,7 +4845,8 @@ class ProofTests(Base):
             self.write(f"more/{number}.py", str(number))
             (self.repo / f"more/link{number}").symlink_to(f"{number}.py")
         self.prove("c1")  # the same command, so for all three
-        self.assertEqual(calls(), few)
+        # The tree of a commit is kept, so a later report reads fewer Git states.
+        self.assertLessEqual(calls(), few)
 
 
 class StatedTests(Base):

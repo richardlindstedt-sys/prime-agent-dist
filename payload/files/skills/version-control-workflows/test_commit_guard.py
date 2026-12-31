@@ -22,8 +22,12 @@ from unittest import mock
 SKILL_DIR = Path(__file__).resolve().parent
 if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
+CONTRACT_DIR = SKILL_DIR.parent / "agentic-code-qa"
+if str(CONTRACT_DIR) not in sys.path:
+    sys.path.insert(0, str(CONTRACT_DIR))
 
 import commit_guard  # noqa: E402
+import contract  # noqa: E402
 
 SCRIPT = SKILL_DIR / "commit_guard.py"
 CONTRACT = commit_guard.CONTRACT_SCRIPT
@@ -113,12 +117,10 @@ class Base(unittest.TestCase):
         return self.ok("review", "reviewed", *args, "--summary", "read all", repo=repo)
 
     def contract(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, "-B", str(CONTRACT), "--repo", str(self.repo), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = contract.main(["--repo", str(self.repo), *args])
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
     def json(self, *args: str, repo: Path | None = None) -> dict:
         _, out, _ = self.cli("--json", *args, repo=repo)

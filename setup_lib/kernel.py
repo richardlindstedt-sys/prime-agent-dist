@@ -4,6 +4,11 @@ The offline bundle carries CPython 3.11, the wheels of the kernel runtime and
 its default packages, and the local prime-agent-runtime source. This builds the
 same venv and .bootstrap-version that Prime Agent's first session would build
 online, so the first session needs no network.
+
+Readiness compares the recorded runtime, extras and Python skill records with
+the current installation. The bundle carries only the kernel requirements, so a
+user Python skill whose dependencies are not bundled fails an offline rebuild
+closed instead of producing a kernel that lacks it.
 """
 
 from __future__ import annotations
@@ -234,7 +239,7 @@ def _probe(python, home):
     )
 
 
-def _version_ready(venv, identity):
+def _version_ready(venv, identity, skills):
     try:
         data = json.loads((venv / ".bootstrap-version").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -245,6 +250,7 @@ def _version_ready(venv, identity):
         and data.get("runtime") == identity
         and data.get("snapshot") == SNAPSHOT
         and data.get("extra_uv_args") == DEFAULT_EXTRAS
+        and data.get("python_skills") == skills
     )
 
 
@@ -263,15 +269,15 @@ def install(home):
         bundle.close()
     source = _runtime_source(home)
     identity = _runtime_identity(source)
+    skills = _skills(home)
     venv = home / KERNEL_DIR
     python = venv / "bin" / "python"
-    if _version_ready(venv, identity) and python.is_file():
+    if _version_ready(venv, identity, skills) and python.is_file():
         try:
             _probe(python, home)
             return "unchanged"
         except core.SetupError:
             pass
-    skills = _skills(home)
     uv = _uv(home)
     venv.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     candidate = venv.with_name(f"kernel-venv.candidate-setup-{os.getpid()}")

@@ -125,10 +125,13 @@ TRUST_ALL = re.compile(
     r"^trusted_project_path_patterns:\n- ['\"]\*\*['\"]\n(?!- )", re.M
 )
 POWERSHELL_CWD = "powershell-cwd"
-# Serena hands ls_specific_settings.powershell to SolidLSP, which merges
+# Serena hands the global ls_specific_settings.powershell to SolidLSP, which merges
 # initializationOptions into the LSP initialize request. PSES sets its own runspace
 # there, but PSScriptAnalyzer runs in a runspace pool of its own, which starts in
-# the process's working directory; PWSH_SHIM puts that in the empty folder too.
+# the process's working directory; PWSH_SHIM puts that in the workdir. Project-level
+# ls_specific_settings would be ignored under the default
+# trusted_project_path_patterns, which start_serena keeps empty so that a cloned
+# .serena/project.yml cannot name programs.
 POWERSHELL_SETTING = (
     "ls_specific_settings",
     "powershell",
@@ -352,7 +355,10 @@ def _folder(root: Path) -> Path:
 
 
 def _names_rules(root: Path) -> bool:
-    return any(path.name.lower() == ANALYZER_SETTINGS for path in root.iterdir())
+    try:
+        return any(path.name.lower() == ANALYZER_SETTINGS for path in root.iterdir())
+    except OSError:
+        return False
 
 
 def _left_out(root: Path) -> list[str]:
@@ -549,8 +555,8 @@ def _with_powershell_cwd(text: str, folder: Path) -> str:
     return "\n".join(lines) + ("\n" if ends_newline and lines else "")
 
 
-def configure(root: Path | None) -> None:
-    """Write what Serena reads at its start."""
+def configure(root: Path | None) -> Path:
+    """Write what Serena reads at its start; return the PowerShell workdir."""
     folder = _powershell_cwd()
     workdir = _powershell_workdir(root, folder)
     settings = DATA / "serena_config.yml"
@@ -577,7 +583,7 @@ def configure(root: Path | None) -> None:
     if updated != current:
         _write(settings, updated)
     if root is None:
-        return
+        return workdir
     project, local = (_folder(root) / f"project{x}.yml" for x in ("", ".local"))
     copied = _folder(root) / "own"  # says that these two are the project's
     if has_own_settings(root) and may_run(root):
@@ -589,7 +595,7 @@ def configure(root: Path | None) -> None:
             else:
                 path.unlink(missing_ok=True)
         _write(copied, "")
-        return
+        return workdir
     if copied.is_file():
         for path in (project, local, copied):
             path.unlink(missing_ok=True)
@@ -598,19 +604,17 @@ def configure(root: Path | None) -> None:
         # No language of the list above: let Serena look for one of its many others.
         project.unlink(missing_ok=True)
         local.unlink(missing_ok=True)
-        return
+        return workdir
+    # No ls_specific_settings here: Serena only applies those of the project when
+    # trusted_project_path_patterns trusts it, and start_serena keeps that empty so
+    # a cloned .serena/project.yml cannot name programs. The pwsh shim on PATH
+    # sets PowerShell's process working directory instead.
     languages = f"language_servers: {json.dumps(chosen)}\n"
-    if workdir != folder:
-        languages += (
-            "ls_specific_settings:\n"
-            "  powershell:\n"
-            "    initializationOptions:\n"
-            f"      initialWorkingDirectory: {json.dumps(str(workdir))}\n"
-        )
     if not project.is_file():
         _write(project, f"project_name: {json.dumps(root.name)}\n{languages}")
     # Serena rewrites project.yml, but takes these settings over its own.
     _write(local, languages)
+    return workdir
 
 
 def status(root: Path | None) -> str:
@@ -763,10 +767,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    configure(root)
-    folder = _powershell_cwd()
+    workdir = configure(root)
     temp = private_temp()
-    shim = _powershell_shim(_powershell_workdir(root, folder), Path(temp) / "bin")
+    shim = _powershell_shim(workdir, Path(temp) / "bin")
     command = [str(serena), "start-mcp-server", "--context", "ide"]
     command += ["--agent-interface", "tools", "--log-level", "ERROR"]
     command += ["--enable-web-dashboard", "false", "--open-web-dashboard", "false"]

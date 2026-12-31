@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "start_serena.py"
 SPEC = importlib.util.spec_from_file_location("start_serena", SCRIPT)
@@ -348,13 +349,10 @@ print(json.dumps(dict(path=os.environ["PATH"])))
             config,
         )
         local = (self.settings / "project.local.yml").read_text()
-        self.assertIn(
-            "ls_specific_settings:\n"
-            "  powershell:\n"
-            "    initializationOptions:\n"
-            f'      initialWorkingDirectory: "{self.project}"\n',
-            local,
-        )
+        self.assertIn('language_servers: ["powershell"]', local)
+        # Project-level ls_specific_settings is ignored under the empty
+        # trusted_project_path_patterns; the shim sets the working directory.
+        self.assertNotIn("ls_specific_settings", local)
         # The shim is per start, inside the private temporary folder.
         shim_dir = Path(out["path"].split(os.pathsep)[0])
         self.assertEqual(shim_dir.name, "bin")
@@ -430,6 +428,56 @@ sys.stdin.read()
                 process.stdin.close()
                 process.wait()
                 process.stdout.close()
+
+    def test_powershell_workdir_is_computed_once_for_configure_and_shim(self):
+        self.files("a.ps1", "PSScriptAnalyzerSettings.psd1")
+        self.install()
+        self.settings.mkdir(parents=True, exist_ok=True)
+        trust = self.settings / "trusted"
+        trust.write_text("no\n")
+        static = self.data / "language_servers/static"
+        pyright_node = static / "PyrightServer/node"
+        pyright = (
+            static / START.PINNED["python"] / "node_modules/.bin/pyright-langserver"
+        )
+        original = START.configure
+        seen = {}
+
+        def configure_then_untrust(root):
+            workdir = original(root)
+            seen["returned"] = workdir
+            trust.write_text("no\n")
+            return workdir
+
+        shim = mock.MagicMock(return_value=None)
+        with (
+            mock.patch.multiple(
+                START,
+                BASE=self.data.parent,
+                DATA=self.data,
+                STATIC=static,
+                PYRIGHT=pyright,
+                PYRIGHT_NODE=pyright_node,
+                find_project=lambda folder: self.project,
+                private_temp=lambda: str(self.tmp),
+                _powershell_shim=shim,
+                configure=configure_then_untrust,
+            ),
+            mock.patch.object(START.os, "execve", return_value=None),
+        ):
+            self.assertEqual(original(self.project), self.data / "powershell-cwd")
+            trust.write_text("yes\n")
+            START.main([])
+        self.assertEqual(seen["returned"], self.project)
+        self.assertEqual(shim.call_args.args[0], self.project)
+
+    def test_analyzer_rule_lookup_survives_oserror(self):
+        self.assertFalse(START._names_rules(self.base / "missing"))
+        file = self.base / "file"
+        file.write_text("x\n")
+        self.assertFalse(START._names_rules(file))
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            self.assertFalse(START._names_rules(self.project))
 
     def test_the_powershell_folder_is_emptied_and_never_a_link(self):
         self.files("a.py")

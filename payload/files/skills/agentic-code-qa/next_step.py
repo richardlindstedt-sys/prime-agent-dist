@@ -2632,6 +2632,12 @@ def render(task: Task, step: Step) -> str:
     return "\n".join(lines)
 
 
+def _cached(call: Any) -> Any:
+    """Run a read-only calculation with the Git state read once."""
+    with CONTRACT["_stable_reads"](), GUARD["_stable_reads"]():
+        return call()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Say what the next step of the current task is."
@@ -2682,7 +2688,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.arrive:
             task = Task(CONTRACT["find_repo"](where), "finish")
-            step = arrive(task.root, args.arrive == "asked")
+            step = _cached(lambda: arrive(task.root, args.arrive == "asked"))
         else:
             if args.last:
                 last = last_task(where)
@@ -2690,13 +2696,15 @@ def main(argv: list[str] | None = None) -> int:
                 args.no_contract, args.after = args.contract is None, True
                 args.hosted_ci = args.hosted_ci or last.get("hosted_ci")
                 OPTIONS["docs"] = last.get("docs") is not False
-            task, step = next_step(
-                where,
-                args.contract,
-                args.until,
-                args.no_contract,
-                args.after,
-                args.hosted_ci,
+            task, step = _cached(
+                lambda: next_step(
+                    where,
+                    args.contract,
+                    args.until,
+                    args.no_contract,
+                    args.after,
+                    args.hosted_ci,
+                )
             )
             if task.broken:
                 step.notes.append(
