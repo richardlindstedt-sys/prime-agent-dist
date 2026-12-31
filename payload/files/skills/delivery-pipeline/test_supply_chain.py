@@ -1946,8 +1946,10 @@ class HookTests(Base):
         # Only these programs are there, so Git LFS is not.
         programs = self.base / "bin"
         programs.mkdir()
-        for name in ("git", "sh", "cat", "python3"):
+        for name in ("git", "sh", "cat"):
             (programs / name).symlink_to(shutil.which(name) or name)
+        # Not the one on PATH: a shim of a version manager needs its own settings.
+        (programs / "python3").symlink_to(Path(sys.executable).resolve())
         path = str(programs)
         self.write("art/.gitattributes", "# *.psd filter=lfs\n")
         self.commit("two")

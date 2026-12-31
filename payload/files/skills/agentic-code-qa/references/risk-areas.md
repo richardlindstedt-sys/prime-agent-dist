@@ -56,4 +56,4 @@ Choose checks based on scope and impact. These examples are neither an exhaustiv
 
 ## Documentation and contracts
 
-Compare public behavior, API/schema, examples, environment and operational documentation with the implementation and measured results. Follow the authoritative docs source; cite its path/URL and ref. Flag conflicts rather than silently choosing a source. Update documentation only when authorized and do not describe an unimplemented or untested guarantee.
+Compare public behavior, API/schema, examples, environment and operational documentation with the implementation and measured results. Follow the documentation sources that bind the project (`project-docs` skill); cite path/URL and ref. Flag conflicts rather than silently choosing a source. Update documentation only when authorized and do not describe an unimplemented or untested guarantee.

@@ -1033,7 +1033,11 @@ def _summary(
 
 
 def docs_criteria(start: Path) -> tuple[list[str], list[str]]:
-    """Return a criterion per configured documentation source, and warnings."""
+    """Return a criterion for each source that the project follows, and warnings.
+
+    The exceptions stand beside it: next_step.py finds a source by the exact text of
+    its criterion, which also has a limit.
+    """
     if not DOCS_SCRIPT.is_file():
         return [], []
     found = runpy.run_path(str(DOCS_SCRIPT))["resolve_sources"](start)
@@ -1044,6 +1048,10 @@ def docs_criteria(start: Path) -> tuple[list[str], list[str]]:
         for note in (source.get("problem"), source.get("hint")):
             if note:
                 warnings.append(f'warning: documentation source "{label}": {note}')
+        if source.get("use", "rules") != "rules":
+            continue  # to look up, and no requirement
+        for text in source.get("exceptions", []):
+            warnings.append(f'note: "{label}" does not count here in this: {text}')
         try:
             criteria.append(validate_text(DOCS_CRITERION.format(label), "criterion"))
         except ContractError:  # a name with a secret, or too long

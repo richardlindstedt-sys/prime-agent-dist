@@ -275,6 +275,24 @@ class DocsSourceTests(Base):
         self.assertIn("- c3 stated on an earlier version, not run: errors say", out)
         self.assertIn('- c4 stated, not run: follows documentation source "Own"', out)
 
+    def test_only_a_source_with_the_use_rules_is_a_criterion(self):
+        config = self.repo / ".prime/agent/docs-source.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        sources = [
+            {"type": "path", "location": ".", "name": f"The {use}", "use": use}
+            for use in ("reference", "examples", "design", "components", "rules")
+        ]
+        kept = "indent: tabs (AGENTS.md)"
+        sources[-1]["exceptions"] = [kept]
+        sources.append({"type": "path", "location": ".", "name": "Older"})
+        config.write_text(json.dumps({"sources": sources}), encoding="utf-8")
+        code, out, err = self.here("new", "demo", "--title", "T", "--criterion", "x")
+        self.assertEqual(code, 0, err)
+        named = re.findall(r'follows documentation source "([^"]+)"', out)
+        self.assertEqual(named[:2], ["The rules", "Older"])
+        self.assertEqual(set(named), {"The rules", "Older"})
+        self.assertIn(f'note: "The rules" does not count here in this: {kept}', err)
+
     def test_hint_of_a_source_is_a_warning(self):
         script = self.tmp / "docs_sources.py"
         source = {"type": "path", "label": "Guide", "hint": "contains PDF files"}

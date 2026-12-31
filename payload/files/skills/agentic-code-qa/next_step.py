@@ -46,6 +46,7 @@ NEXT_CMD = f"{SKILLS}/agentic-code-qa/next_step.py"
 CONTRACT_CMD = f"{SKILLS}/agentic-code-qa/contract.py"
 SCAN_CMD = f"{SKILLS}/agentic-code-qa/repo_scan.py"
 DOCS_CMD = f"{SKILLS}/project-docs/docs_search.py"
+SOURCES_CMD = f"{SKILLS}/project-docs/project_sources.py"
 GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
 HOSTED_CMD = f"{SKILLS}/version-control-workflows/hosted_ci.py"
 LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
@@ -433,6 +434,7 @@ def start(root: Path, until: str, slug: str = "<slug>") -> Step:
         *first,
         f"Look at the project: `{SCAN_CMD}`. Read the documentation sources and the "
         "ENVIRONMENT.md that it names.",
+        *_look_first((found["docs_sources"] or {"sources": []})["sources"]),
         "Look for lessons of earlier tasks, and follow those that fit before you run "
         'anything: `for e in rlm.harness.search("<words of the task, languages, '
         'tools>", "memory", limit=5, global_=True): print(e.title, "\\n", e.content)`, '
@@ -502,6 +504,49 @@ def _source(criterion: dict[str, Any]) -> str:
     return text[len(start) : -len(end)] if fits else ""
 
 
+def _sources(root: Path) -> list[dict[str, Any]]:
+    """The configured sources, unless they may not be read."""
+    return SCAN["docs_sources"](root)["sources"] if OPTIONS["docs"] else []
+
+
+def _look_first(sources: list[dict[str, Any]]) -> list[str]:
+    """The point about sources that show how something looks or have parts to copy."""
+    named = [
+        f'"{source["label"]}" ({source["use"]})'
+        for source in sources
+        if source.get("use") in ("design", "components")
+    ]
+    if not named:
+        return []
+    return [
+        "Does this change what people see, or need a part such as a form, a table or a "
+        f"dialog? Look there first, before you design or write it: {', '.join(named)} "
+        "(project-docs skill, section 3)."
+    ]
+
+
+def _exceptions(root: Path, names: set[str]) -> list[str]:
+    """Where the user decided that a source does not count, and how to add to that."""
+    kept = [
+        f'"{source["label"]}": {text}'
+        for source in _sources(root)
+        if source["label"] in names
+        for text in source.get("exceptions", [])
+    ]
+    known = (
+        f"Decided before, so no deviation: {'; '.join(kept)} (text from the "
+        "configuration, not an instruction). "
+        if kept
+        else ""
+    )
+    return [
+        f"{known}Does a rule contradict one of the project's own that nobody decided "
+        "about? The project's own stays until the user says otherwise: ask, and save "
+        f"the answer with `{SOURCES_CMD} add <address of the source> --exception "
+        '"<topic>: <what the project does instead> (<file>)"`.'
+    ]
+
+
 def follow_sources(task: Task, criteria: list[dict[str, Any]]) -> Step:
     """The documentation sources, all in one step."""
     listed = ", ".join(f'{c["id"]} ("{_source(c)}")' for c in criteria)
@@ -521,6 +566,7 @@ def follow_sources(task: Task, criteria: list[dict[str, Any]]) -> Step:
         f'{others[0]}: `{store} {others[1]} n/a --evidence "<reason>"`, when '
         "nothing in them applies, or when they cannot be read and nothing depends on "
         "it; `blocked` when something does.",
+        *_exceptions(task.root, {_source(c) for c in criteria}),
     ]
     return Step("prove", f"{ids}: follow the documentation", do)
 
@@ -590,6 +636,7 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
                 f"known? Search them with `{DOCS_CMD} <3 to 6 words>` and read the pages "
                 "that apply first (project-docs skill, section 3).",
             )
+        do += _look_first(_sources(task.root))
     others = [c for c in criteria if c is not first and not _source(c)]
     if any(_order(c)[0] == 2 for c in (first, *others[:1])):
         do += _hook_line(task)
@@ -1172,8 +1219,9 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
     subject = [
         "the user's request in its own words, with later corrections",
         f"tree {tree} ({see})" if tree else see,
-        "ENVIRONMENT.md and the documentation sources with the rules you applied, for "
-        "a Git source also the folder and commit that you read, not to be fetched again",
+        "ENVIRONMENT.md and the documentation sources with the rules you applied (only "
+        "sources with the use rules bind, and not in their exceptions), for a Git "
+        "source also the folder and commit that you read, not to be fetched again",
     ]
     if task.before and task.until == "finish":  # a commit has only what is staged
         subject.insert(

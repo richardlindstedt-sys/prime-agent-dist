@@ -24,6 +24,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -66,6 +67,7 @@ BUSY = "the site asks to wait"
 # A list with fewer pages than this is not the list of the documentation.
 FEW = 10
 MAX_FILES = 20_000
+BY_NAME = ("components", "examples")  # uses of code, which has no pages
 INDEX_VERSION = "1"
 MARKDOWN = ("text/markdown", "text/x-markdown", "text/plain")
 WEB_PAGE = ("text/html", "application/xhtml+xml")
@@ -914,9 +916,9 @@ class Website:
             raise CopyError(reasons[0])
 
 
-def _git(folder: Path, *args: str) -> str:
+def _git(folder: Path, *args: str, **settings: str) -> str:
     options = ("-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false")
-    proc = docs_sources._run_git("-C", str(folder), *options, *args)
+    proc = docs_sources._run_git("-C", str(folder), *options, *args, **settings)
     if proc.returncode:
         raise CopyError(f"git {args[0]}: {docs_sources._git_message(proc.stderr)}")
     return proc.stdout.strip()
@@ -933,10 +935,15 @@ def prepare(folder: Path, address: str, project: Path) -> None:
 
 
 def revision_of(folder: Path, ref: str = "HEAD") -> str:
-    """Return the commit of a repository, or nothing when there is none."""
+    """Return the commit of a repository, or nothing when there is none.
+
+    Its own settings can name a program that gets a missing commit: nothing is fetched.
+    """
+    offline = {"GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
     with suppress(CopyError):
         if folder.is_dir():
-            return _git(folder, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}")
+            commit = f"{ref}^{{commit}}"
+            return _git(folder, "rev-parse", "-q", "--verify", commit, **offline)
     return ""
 
 
@@ -1095,9 +1102,34 @@ class Source:
     addresses: dict[str, str] = field(default_factory=dict)  # file: web page
 
     def heading(self) -> list[str]:
-        about = self.config.get("description")
-        lines = [f"[{self.config['label']}] ({self.note})"]
-        return [*lines, f"  description: {about}"] if about else lines
+        use = docs_sources.use_of(self.config)
+        lines = [f"[{self.config['label']}] ({self.note})", f"  use: {use}"]
+        if about := self.config.get("description"):
+            lines.append(f"  description: {about}")
+        lines += [f"  exception: {text}" for text in self.config.get("exceptions", [])]
+        folder = Path(self.config.get("path") or self.config.get("copy") or "")
+        if use in BY_NAME and self.files_are_here(folder):
+            where = shlex.quote(str(folder))
+            lines.append(f"  by name: grep -rn NAME {where}")
+            if "path" not in self.config and self.config.get("paths"):
+                lines.append(
+                    "  its other files are not in the copy; by name: git -C "
+                    f"{where} ls-tree -r --name-only HEAD | grep -i NAME; read one: "
+                    f"git -C {where} show HEAD:FILE"
+                )
+        return lines
+
+    def files_are_here(self, folder: Path) -> bool:
+        refused = self.config.get("problem") in docs_sources.ASK_FIRST
+        return folder.is_absolute() and folder.exists() and not refused
+
+    def page(self, file: str) -> str:
+        """What is the same for one page in the copies of several entries."""
+        folder = self.config.get("copy")
+        if "path" in self.config or not folder:
+            return file
+        ref = self.config.get("ref", "")
+        return f"{self.config['location']} {ref} {file.removeprefix(folder)}"
 
 
 def _state(files: list[Path]) -> str:
@@ -1217,6 +1249,8 @@ def open_source(source: dict[str, Any]) -> Source:
     # In front, because a note can end with a command.
     if len(found.files) == MAX_FILES:
         found.note = f"ONLY ITS FIRST FILES, narrow it with `paths`; {found.note}"
+    elif not found.files and source.get("use") in BY_NAME and "problem" not in source:
+        found.note = f"it has no pages, look for names in its code; {found.note}"
     elif not found.files and not found.note.startswith("NOT SEARCHED"):
         # The problem of a local source, such as a missing folder, is in the note.
         nothing = "it has no file in a format that the search reads; "
@@ -1304,8 +1338,10 @@ def expression(words: str) -> str:
     return " OR ".join(f'"{word}"' for word in dict.fromkeys(useful) if word)
 
 
-def find(index: sqlite3.Connection, query: str, limit: int) -> Iterator[dict[str, Any]]:
-    """Yield the best section of each of the best pages."""
+def find(
+    index: sqlite3.Connection, query: str, limit: int, sources: list[Source]
+) -> Iterator[dict[str, Any]]:
+    """Yield the best section of each of the best pages, each page once."""
     rows = index.execute(
         "select rowid, title, heading, file, place, source from parts "
         "where parts match ? order by bm25(parts, 10, 5, 1) limit 500",
@@ -1313,9 +1349,9 @@ def find(index: sqlite3.Connection, query: str, limit: int) -> Iterator[dict[str
     )
     seen: set[str] = set()
     for rowid, title, heading, file, place, source in rows:
-        if file in seen:
+        if (page := sources[source].page(file)) in seen:
             continue
-        seen.add(file)
+        seen.add(page)
         (text,) = index.execute(
             "select snippet(parts, 2, '', '', ' ... ', 40) from parts "
             "where parts match ? and rowid = ?",
@@ -1336,10 +1372,17 @@ def print_hits(
     sources: list[Source], index: sqlite3.Connection, query: str, limit: int
 ) -> int:
     count = 0
-    for count, hit in enumerate(find(index, query, limit), 1):
+    uses: dict[str, set[tuple[int, str]]] = {}  # a page can be in several entries
+    for source in sources:
+        use = docs_sources.use_of(source.config)
+        name = f"[{source.config['label']}] ({use})"
+        for path in source.files:
+            key = (docs_sources.USES.index(use), name)
+            uses.setdefault(source.page(_name(path)), set()).add(key)
+    for count, hit in enumerate(find(index, query, limit, sources), 1):
         source = sources[hit["source"]]
-        label = source.config["label"]
-        say("", f"{count}. {hit['name']} [{label}]", f"   {hit['place']}")
+        names = " ".join(name for _, name in sorted(uses[source.page(hit["file"])]))
+        say("", f"{count}. {hit['name']} {names}", f"   {hit['place']}")
         if address := source.addresses.get(hit["file"]):
             say(f"   {address}")
         say(f"   {hit['text']}")
@@ -1450,7 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
             and Path(s.get("copy", "")).name == Path(args.copy).name
         ]
     elif args.source:
-        sources = [s for s in sources if s["label"] == args.source]
+        sources = [s for s in sources if args.source in (s["label"], s.get("name"))]
     if not sources:
         say("No such documentation source is configured for this project.")
         return 1

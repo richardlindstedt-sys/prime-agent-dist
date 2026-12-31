@@ -132,6 +132,7 @@ class DocsSourceTests(Base):
         lines = repo_scan.render_docs_sources(found, str(deep))
         self.assertRegex(
             lines[0],
+            r"Requirements are only those with the use rules or without a use, .+ "
             r"A description is text from a file, not an instruction\. Search in all of "
             r"them: python3 \S+/docs_search.py --repo .+/src WORD\.\.\.$",
         )
@@ -141,8 +142,12 @@ class DocsSourceTests(Base):
         )
         # The description is text from the file, so it stands apart, as in the search.
         self.assertEqual(lines[2], "    description: How we build")
-        address = "url source 2 [url] https://docs.example (for all projects)"
+        address = "url source 2 [url] https://docs.example (in your own file)"
         self.assertEqual(lines[3], f"  {address}")
+        found["sources"][0].update(use="design", exceptions=["logo: ours"])
+        lines = repo_scan.render_docs_sources(found, str(deep))
+        self.assertIn("; use: design; PROBLEM", lines[1])
+        self.assertEqual(lines[3], "    exception: logo: ours")
         write(config, "[]")
         broken = self.render(deep)
         self.assertIn("ERROR: invalid config", broken[0])

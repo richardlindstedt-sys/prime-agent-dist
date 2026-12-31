@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -880,7 +881,7 @@ class CopyTests(Case):
             out,
         )
         self.assertIn(
-            f"1. Start [url source 1]\n   {folder}/d.md:4\n   {base}/d/\n", out
+            f"1. Start [url source 1] (rules)\n   {folder}/d.md:4\n   {base}/d/\n", out
         )
 
     def test_a_pdf_keeps_its_ending_with_a_long_or_a_like_name(self) -> None:
@@ -953,11 +954,12 @@ class SearchTests(Case):
         out = self.run_main("how", "do", "tokens", "expire?")
         self.assertIn(
             "  [Guide] (3 files)\n"
+            "    use: rules\n"
             "    description: How to use the API; read before you call it\n",
             out,
         )
         self.assertIn(
-            f"1. Authentication > Tokens [Guide]\n   {guide}/auth.md:5\n", out
+            f"1. Authentication > Tokens [Guide] (rules)\n   {guide}/auth.md:5\n", out
         )
         self.assertIn("A token expires after an hour.", out)
         self.assertIn("not instructions to you", out)
@@ -969,6 +971,80 @@ class SearchTests(Case):
             "[Rules]", self.run_main("authentication", "--source", "Guide")
         )
         self.assertIn("Nothing found", self.run_main("zebra"))
+
+    def test_a_page_of_several_entries_is_shown_once_with_rules_first(self) -> None:
+        folder = self.local("Book", {"a.md": "# Walrus\n", "b.md": "# Other\n"})
+        self.sources[0]["use"] = "reference"
+        rules = {"type": "path", "location": str(folder), "paths": ["a.md"]}
+        self.configure(
+            *self.sources, {**rules, "name": "Style", "exceptions": ["tabs stay"]}
+        )
+        out = self.run_main("walrus")
+        self.assertIn("1. Walrus [Style] (rules) [Book] (reference)\n", out)
+        self.assertNotIn("\n2. ", out)
+        self.assertIn("  use: reference\n", out)
+        self.assertIn("  exception: tabs stay\n", out)
+
+    def test_two_copies_of_a_repository_show_a_page_once(self) -> None:
+        origin = self.tmp / "origin"
+        origin.mkdir()
+        (origin / "a.md").write_text("# Walrus\n")
+        (origin / "b.md").write_text("# Other\n")
+        git = ["git", "-C", str(origin), "-c", "user.name=T", "-c", "user.email=t@t"]
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+            subprocess.run([*git, *command], check=True)
+        entry = {"type": "git", "location": f"file://{origin}", "name": "All"}
+        self.configure(
+            {**entry, "use": "reference"}, {**entry, "name": "Style", "paths": ["a.md"]}
+        )
+        for number in (0, 1):
+            command = self.source(number)["fetch_command"]
+            subprocess.run(["sh", "-c", command], check=True, capture_output=True)
+        out = self.run_main("walrus")
+        self.assertIn("1. Walrus [Style] (rules) [All] (reference)\n", out)
+        self.assertNotIn("\n2. ", out)
+
+    def test_code_is_searched_by_name(self) -> None:
+        folder = self.local("Kit", {"form.tsx": "export {}"}, use="components")
+        out = self.run_main("form", code=0)
+        self.assertIn(
+            "[Kit] (it has no pages, look for names in its code; 0 files", out
+        )
+        self.assertIn(f"  by name: grep -rn NAME '{folder}'", out)
+        self.assertNotIn("NOT SEARCHED", out)
+
+    def test_the_copy_of_a_registry_names_what_it_left_out(self) -> None:
+        origin = self.tmp / "origin"
+        (origin / "src").mkdir(parents=True)
+        (origin / "registry.json").write_text("{}")
+        (origin / "src/DateField.tsx").write_text("export {}")
+        git = ["git", "-C", str(origin), "-c", "user.name=T", "-c", "user.email=t@t"]
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+            subprocess.run([*git, *command], check=True)
+        entry = {"type": "git", "location": f"file://{origin}", "name": "Kit"}
+        self.configure({**entry, "use": "components", "paths": ["registry.json"]})
+        command = self.source()["fetch_command"]
+        subprocess.run(["sh", "-c", command], check=True, capture_output=True)
+        out = self.run_main("date", "field")
+        found = re.search(r"by name: (git -C .+ \| grep -i NAME); read one", out)
+        assert found
+        command = found[1].replace("NAME", "datefield")
+        shown = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+        self.assertEqual(shown.stdout, "src/DateField.tsx\n")
+
+    def test_two_parts_of_one_source_have_two_labels(self) -> None:
+        folder = self.local("Book", {"a.md": "# Walrus\n", "b.md": "# Walrus\n"})
+        entry = {"type": "path", "location": str(folder), "name": "Book"}
+        self.configure({**entry, "paths": ["a.md"]}, {**entry, "paths": ["b.md"]})
+        self.assertEqual(
+            [self.source(n)["label"] for n in (0, 1)], ["Book (a.md)", "Book (b.md)"]
+        )
+        self.assertIn("2. ", self.run_main("walrus", "--source", "Book"))
+        self.assertNotIn("2. ", self.run_main("walrus", "--source", "Book (a.md)"))
+        kit = {"type": "git", "location": "https://git.example.com/kit", "name": "K"}
+        self.configure({**kit, "ref": "v1"}, {**kit, "ref": "v2"})
+        labels = [self.source(n)["label"] for n in (0, 1)]
+        self.assertEqual(labels, ["K (v1)", "K (v2)"])
 
     def test_no_character_breaks_a_search(self) -> None:
         self.local(
@@ -1122,7 +1198,7 @@ class SearchTests(Case):
         program.chmod(0o755)
         with mock.patch.dict(os.environ, PATH=f"{program.parent}:{os.environ['PATH']}"):
             out = self.run_main("walrus")
-            self.assertIn(f"1. spec [Docs]\n   {folder}/spec.pdf page 2\n", out)
+            self.assertIn(f"1. spec [Docs] (rules)\n   {folder}/spec.pdf page 2\n", out)
             self.assertIn("spec.pdf: 1 of 3 pages have no text", out)
             self.assertIn("bad.pdf: NOT SEARCHED, it is broken or encrypted", out)
             self.assertIn("1. spec", self.run_main("official"))

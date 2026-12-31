@@ -27,6 +27,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -39,7 +40,13 @@ CONFIG = Path(".prime/agent/docs-source.json")
 SEARCH = Path(__file__).resolve().with_name("docs_search.py")
 ALLOWED_TYPES = ("git", "url", "path")
 LEGACY_TYPES = ("git", "url", "path", "unset")
-SOURCE_KEYS = ("type", "location", "ref", "paths", "name", "description", "auth_env")
+SOURCE_KEYS = (
+    *("type", "location", "ref", "paths", "name", "description", "auth_env"),
+    *("use", "exceptions", "projects"),
+)
+# What a source is for. Only the first one binds the project, and an entry without
+# `use` means that one.
+USES = ("rules", "reference", "examples", "design", "components")
 TOKEN_RE = re.compile(r"gh[oprsu]_|github_pat_|glpat-|hf_|x-token-auth$", re.I)
 ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # name:password@ at the start, also in an address that is otherwise malformed.
@@ -78,10 +85,11 @@ PDF_RE = re.compile(r"\.pdf(?=$|[?#])", re.I)
 OFFICE_RE = re.compile(r"\.(?:docx|xlsx)(?=$|[?#])", re.I)
 MAX_LISTED = 5000
 MAX_DESCRIPTION = 300
+MAX_EXCEPTION = 200
 UNLISTED = (".git", "node_modules", ".venv")
-GIT_SECONDS = 30
+GIT_SECONDS: int = 30
 # Git's own limit, for when this program was stopped and cannot stop Git.
-GIT_STOP_SECONDS = 35
+GIT_STOP_SECONDS: int = 35
 URL_SECONDS = 20
 LIST_SECONDS = 5
 # With these answers, many sites refuse a script but not a browser.
@@ -275,6 +283,24 @@ def _validate_source(
                 f"{label}: 'auth_env' must be a valid environment variable name"
             )
         normalized["auth_env"] = auth_env
+
+    if "use" in raw:
+        if raw["use"] in USES:
+            normalized["use"] = raw["use"]
+        else:  # of a newer setup, or misspelled: the strictest one, and not an error
+            normalized["unknown_use"] = " ".join(str(raw["use"]).split())[:40]
+
+    for key in ("exceptions", "projects"):
+        if key not in raw:
+            continue
+        texts = raw[key]
+        if not isinstance(texts, list) or not all(map(_is_non_empty_string, texts)):
+            raise ValueError(f"{label}: '{key}' must be an array of non-empty strings")
+        normalized[key] = list(texts)
+    if "exceptions" in normalized:
+        normalized["exceptions"] = [
+            " ".join(text.split())[:MAX_EXCEPTION] for text in normalized["exceptions"]
+        ]
 
     if source_type in ("git", "url"):
         _split_link(normalized)
@@ -470,6 +496,8 @@ def _nearby(location: str) -> bool:
     host = _host(location)
     if not host and SCP_RE.fullmatch(location):
         host = location.partition(":")[0].rpartition("@")[2]
+    with suppress(UnicodeError):  # as _ascii_url asks for it, such as a circled letter
+        host = unquote(host).encode("idna").decode("ascii")
     host = host.lower().rstrip(".")
     if host in NEARBY_NAMES or host.endswith(".localhost"):
         return True
@@ -570,14 +598,16 @@ def _describe(
     described = []
     for number, source in enumerate(sources, first):
         item = dict(source)
-        name = " ".join(source.get("name", "").split())
+        name = _one_line(source.get("name", ""))[:100].replace('"', "'")
         item["label"] = name or f"{source['type']} source {number}"
+        if "exceptions" in item:
+            item["exceptions"] = [_one_line(text) for text in item["exceptions"]]
+        if about := item.get("description"):
+            item["description"] = "".join(filter(str.isprintable, about))
         location = source["location"].strip()
         local = source["type"] == "git" and _is_local(location, base)
         if local or source["type"] == "path":
-            if location == "~" or location.startswith("~/"):
-                location = str(home) + location[1:]
-            item["path"] = os.path.normpath(base / location)
+            item["path"] = os.path.normpath(base / expand_home(location, home))
         refused = _ask_first(item, project) if project is not None else None
         problem = refused or _problem(item)
         if problem:
@@ -592,14 +622,33 @@ def _describe(
             )
         if "auth_env" in item and item["type"] != "url":
             hints.append(NOT_FOR_GIT)
+        if "projects" in item and project is not None:
+            item.setdefault("ignored", []).append("projects")
+        item.pop("projects", None)  # names other projects of the user
+        if unknown := item.pop("unknown_use", None):
+            hints.append(f"{UNKNOWN_USE} {unknown!r} and counts the source as rules")
         if ignored := item.pop("ignored", None):
             hints.append(
-                f"this version does not know and ignores: {', '.join(ignored)}"
+                "this version does not know and ignores: "
+                f"{_one_line(', '.join(ignored))}"
             )
         if hints:
             item["hint"] = "; ".join(hints)
         described.append(item)
+    for key in ("paths", "ref"):  # a contract has to tell the parts of one source apart
+        names = Counter(item["label"] for item in described)
+        for item in described:
+            if names[item["label"]] > 1 and item.get(key):
+                part = item[key] if key == "ref" else ", ".join(item[key])
+                part = _one_line(part)[:60].replace('"', "'")
+                item["label"] += f" ({part})"
     return described
+
+
+def _one_line(text: str) -> str:
+    """Return a text of a file so that it cannot look like a line of a script."""
+    line = " ".join(text.replace("`", "'").split())
+    return "".join(letter for letter in line if letter.isprintable())
 
 
 def _result(
@@ -619,7 +668,22 @@ def _result(
 
 def _identity(source: dict[str, Any]) -> tuple[Any, ...]:
     where = source.get("path", source["location"])
-    return source["type"], where, source.get("ref"), tuple(source.get("paths", ()))
+    return source["type"], where, source.get("ref"), paths_of(source)
+
+
+def paths_of(source: dict[str, Any]) -> tuple[str, ...]:
+    """Return the paths of a source, however its entry spells them ("docs/")."""
+    paths = [posixpath.normpath(p.strip("/") or ".") for p in source.get("paths", ())]
+    return () if "." in paths else tuple(paths)  # "." is the whole source
+
+
+def where_of(source: dict[str, Any], base: Path, home: Path) -> str:
+    """Return the folder or address of a source, however its entry spells it."""
+    location = str(source["location"]).strip()
+    local = source["type"] == "git" and _is_local(location, base)
+    if local or source["type"] == "path":
+        return os.path.normpath(base / expand_home(location, home))
+    return location
 
 
 def _quote(*words: str) -> str:
@@ -744,6 +808,42 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
     source["fetch_command"] = f"({GIT_NEVER_ASKS}; {command})"
 
 
+UNKNOWN_USE = "this version does not know the use"
+
+
+def use_of(source: dict[str, Any]) -> str:
+    """Return what a source is for."""
+    return str(source.get("use", USES[0]))
+
+
+def expand_home(location: str, home: Path) -> str:
+    return str(home) + location[1:] if re.match(r"~(?:/|$)", location) else location
+
+
+def for_project(
+    sources: list[dict[str, Any]], project: Path, home: Path
+) -> list[dict[str, Any]]:
+    """Return the entries of the user's own file that count in this project.
+
+    One that names the project goes before the same one for all projects, also when it
+    has another version: the user chose it for this project.
+    """
+    named, general = [], []
+    for source in sources:
+        folders = [Path(expand_home(p, home)) for p in source.get("projects", [])]
+        if "projects" not in source:
+            general.append(source)
+        elif project in [folder.resolve() for folder in folders]:
+            named.append(source)
+
+    def part(source: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+        return where_of(source, project, home), paths_of(source)
+
+    known = [part(source) for source in named]
+    general = [source for source in general if part(source) not in known]
+    return [source for source in sources if source in named or source in general]
+
+
 def resolve_sources(
     repo_root: str | Path, home: str | Path | None = None
 ) -> dict[str, Any]:
@@ -752,12 +852,14 @@ def resolve_sources(
     The nearest configuration from that folder up to the Git root wins, then the
     main checkout of a linked worktree. The global one is added to it. `unset` and
     an empty list count as missing. An invalid file stops the search with an error,
-    but the valid sources of the project stay next to that of the global file.
+    but the valid sources of the project stay next to that of the global file. An
+    entry of the global file with `projects` counts only in these.
     """
     start = Path(repo_root).resolve()
     home_path = Path.home() if home is None else Path(home)
     root = _git_root(start)
     global_config = home_path / CONFIG
+    here = project_of(start).resolve()
     for folder in _config_folders(start, root):
         config = folder / CONFIG
         if config == global_config.resolve() or config == global_config:
@@ -769,7 +871,8 @@ def resolve_sources(
             sources = _describe(payload[0], folder, home_path, project=folder)
             state, shared, error = _load_config(global_config)
             if state == "ok":
-                mine = _describe(shared[0], root, home_path, len(sources) + 1)
+                shared_here = for_project(shared[0], here, home_path)
+                mine = _describe(shared_here, root, home_path, len(sources) + 1)
                 # The user's own file allows what the project's may not name.
                 allowed = [_identity(source) for source in mine]
                 sources = [
@@ -789,8 +892,8 @@ def resolve_sources(
     state, payload, error = _load_config(global_config)
     if state == "error":
         return _result("global", global_config, [], error)
-    if state == "ok" and not payload[1]:
-        return _result("global", global_config, _describe(payload[0], root, home_path))
+    if state == "ok" and (mine := for_project(payload[0], here, home_path)):
+        return _result("global", global_config, _describe(mine, root, home_path))
     return _result("none", None, [])
 
 
@@ -800,13 +903,13 @@ def _run_git(*args: str, **settings: str) -> subprocess.CompletedProcess[str]:
         raise CheckError("cannot be checked: git is not installed")
     env = {k: v for k, v in os.environ.items() if k not in REPOSITORY_ENV}
     env.update(
-        settings,
         GIT_TERMINAL_PROMPT="0",
         GIT_ASKPASS="",
         SSH_ASKPASS_REQUIRE="never",
         GIT_ALLOW_PROTOCOL="https:http:ssh:file",
         LC_ALL="C",
     )
+    env.update(settings)
     # With `-s KILL`, the timeout of uutils stops only Git and not its helpers.
     command = ["timeout", "-k", "1", str(GIT_STOP_SECONDS)]
     command += ["git", "-c", "credential.interactive=false", *args]

@@ -775,6 +775,109 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(configured(result)["sources"], [source])
 
 
+class UseTests(unittest.TestCase):
+    """What a source is for, which exceptions it has, and where it counts."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.home, self.repo, self.other = base / "home", base / "a", base / "b"
+        for folder in (self.home, self.repo, self.other):
+            folder.mkdir()
+        for repo in (self.repo, self.other):
+            (repo / ".git").mkdir()
+
+    def write(self, folder, *sources):
+        config = folder / docs_sources.CONFIG
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"sources": sources}), encoding="utf-8")
+
+    def resolve(self, repo):
+        return docs_sources.resolve_sources(repo, self.home)
+
+    def test_a_source_has_a_use_and_without_one_it_is_rules(self):
+        page = {"type": "url", "location": "https://example.com/"}
+        self.assertEqual(docs_sources.use_of(page), "rules")
+        for use in docs_sources.USES:
+            (found,), _ = docs_sources.parse_config({**page, "use": use})
+            self.assertEqual(docs_sources.use_of(found), use)
+
+    def test_an_unknown_use_is_rules_and_does_not_hide_the_other_sources(self):
+        page = {"type": "url", "location": "https://example.com/"}
+        self.write(self.repo, {**page, "use": "poetry"}, {**page, "use": ["x"]}, page)
+        found = self.resolve(self.repo)
+        self.assertTrue(found["ok"])
+        self.assertEqual(
+            [docs_sources.use_of(source) for source in found["sources"]], ["rules"] * 3
+        )
+        self.assertIn("does not know the use 'poetry'", found["sources"][0]["hint"])
+        self.assertNotIn("unknown_use", found["sources"][0])
+
+    def test_exceptions_are_short_lines(self):
+        page = {"type": "url", "location": "https://example.com/"}
+        (found,), _ = docs_sources.parse_config(
+            {**page, "exceptions": ["indent:\n tabs (AGENTS.md)", "x" * 900]}
+        )
+        self.assertEqual(found["exceptions"][0], "indent: tabs (AGENTS.md)")
+        self.assertEqual(len(found["exceptions"][1]), docs_sources.MAX_EXCEPTION)
+        for wrong in ("tabs", [""], [1]):
+            with self.assertRaisesRegex(ValueError, "'exceptions' must be an array"):
+                docs_sources.parse_config({**page, "exceptions": wrong})
+
+    def test_an_entry_with_projects_counts_only_there(self):
+        notes = self.home / "notes"
+        notes.mkdir()
+        entry = {"type": "path", "location": "~/notes", "projects": [str(self.repo)]}
+        self.write(self.home, entry)
+        found = self.resolve(self.repo)
+        self.assertEqual([s["path"] for s in found["sources"]], [str(notes)])
+        self.assertNotIn("projects", found["sources"][0])  # it names other projects
+        self.assertEqual(self.resolve(self.other)["scope"], "none")
+
+    def test_it_allows_nothing_to_another_repository(self):
+        """A repository that names a folder which the user allowed for another one."""
+        private = self.home / "private"
+        private.mkdir()
+        entry = {"type": "path", "location": str(private)}
+        self.write(self.home, {**entry, "projects": [str(self.repo)]})
+        for repo in (self.repo, self.other):
+            self.write(repo, entry)
+        allowed = self.resolve(self.repo)["sources"]
+        self.assertEqual([s.get("problem") for s in allowed], [None])
+        refused = self.resolve(self.other)["sources"]
+        self.assertEqual([s["problem"] for s in refused], [docs_sources.OUTSIDE])
+
+    def test_the_entry_for_this_project_goes_before_the_one_for_all(self):
+        entry = {"type": "url", "location": "https://example.com/"}
+        here = {**entry, "use": "reference", "projects": [str(self.repo)]}
+        self.write(self.home, {**entry, "use": "rules"}, here)
+        uses = [
+            [docs_sources.use_of(source) for source in self.resolve(repo)["sources"]]
+            for repo in (self.repo, self.other)
+        ]
+        self.assertEqual(uses, [["reference"], ["rules"]])
+
+    def test_a_worktree_belongs_to_its_project(self):
+        shutil.rmtree(self.repo / ".git")
+        git = ["git", "-C", str(self.repo), "-c", "user.name=T", "-c", "user.email=t@t"]
+        for command in (
+            ["init", "-q"],
+            ["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"],
+            ["worktree", "add", "-q", str(self.repo.parent / "tree")],
+        ):
+            subprocess.run([*git, *command], check=True, capture_output=True)
+        entry = {"type": "url", "location": "https://example.com/"}
+        self.write(self.home, {**entry, "projects": [str(self.repo)]})
+        self.assertEqual(len(self.resolve(self.repo.parent / "tree")["sources"]), 1)
+
+    def test_a_projects_file_cannot_limit_or_widen_it(self):
+        page = {"type": "url", "location": "https://example.com/"}
+        self.write(self.repo, {**page, "projects": ["/somewhere/else"]})
+        (found,) = self.resolve(self.repo)["sources"]
+        self.assertIn("ignores: projects", found["hint"])
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

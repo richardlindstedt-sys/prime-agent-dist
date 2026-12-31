@@ -15,8 +15,10 @@ It installs rules, skills, scripts, roles for subagents and settings below
 - **Web search:** the agent searches the web and reads pages, also pages that need
   JavaScript or check for bots, with two servers on your computer: no hosted service
   and no key.
-- **Documentation:** name a website, Git repository, folder or PDF file, and the agent
-  searches and follows it.
+- **Project sources:** name a website, Git repository or folder, and the agent finds out
+  what it is good for: rules to follow, documentation to look up, examples, a design or
+  components. It compares it with your project first and asks only about what is unclear.
+  `/sources` shows them.
 - **Script library:** steps that come back become tested scripts for all your
   projects. `/scripts` shows them.
 - **Projects that travel:** a project's `ENVIRONMENT.md` names the tools, MCP servers
