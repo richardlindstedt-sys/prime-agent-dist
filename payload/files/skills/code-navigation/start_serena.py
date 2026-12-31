@@ -355,10 +355,11 @@ def _folder(root: Path) -> Path:
 
 
 def _names_rules(root: Path) -> bool:
+    """Whether the project names analyzer rules; an unreadable folder is assumed to."""
     try:
         return any(path.name.lower() == ANALYZER_SETTINGS for path in root.iterdir())
     except OSError:
-        return False
+        return True
 
 
 def _left_out(root: Path) -> list[str]:

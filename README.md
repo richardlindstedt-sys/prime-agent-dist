@@ -59,28 +59,28 @@ python3 -I -B scripts/build_offline.py --output ~/prime-agent-offline --machine 
 `--machine` selects `x86_64` or `aarch64`; it defaults to this computer's
 architecture. It writes `~/prime-agent-offline/prime-agent-setup-offline-<arch>.tar.gz`.
 Copy that file to the computer without network, unpack it and run `./setup.sh` there.
-Setup finds `offline/manifest.json` beside it; `./setup.sh --offline <dir>` selects
-another bundle directory and setup prints the selected path. The bundle holds the
-pinned downloads of setup: Prime Agent, uv, Serena with Python 3.13, Node.js,
-PowerShellEditorServices, PSScriptAnalyzer and its language servers, the Prime Agent
-kernel (Python 3.11, the wheels of its runtime and default packages, and the runtime
-source from the installed Prime Agent), the web search packages and Chromium, and
-agent-browser. Setup builds the kernel venv from it, so the first session needs no
-network for the kernel. The npm language servers still need `node` and `npm`, and
-PowerShell needs `pwsh`, on PATH. System packages (`gh`, `pdftotext`, `tmux`, Docker, a
-browser package) and the QA tools that `scripts/bootstrap` installs in a project are
-not bundled: setup names missing system packages and continues. Without a system
-browser, page tests use the bundled Chromium. Every file of the bundle is checked
-against the manifest's size and SHA-256 before use. A missing manifest stops setup
-before any step. An invalid manifest fails the step that reads it: bootstrap on a fresh
-install stops setup, while on an existing Prime Agent and uv install each optional step
-prints its error and setup continues. A missing or changed Prime Agent or uv file stops
-the mandatory bootstrap step; an optional component whose file is missing or changed
-fails that step, and setup prints its output and continues without it. The offline
-bundle has no separate SBOM: the release SBOM describes the installer archive and
-its pinned packages, while the kernel wheels are resolved from PyPI when the bundle
-is built. The bundle manifest records the exact URL, size and SHA-256 of every
-bundled file, including those wheels.
+Setup finds the `offline/` folder beside it and needs `manifest.json` inside it;
+`./setup.sh --offline <dir>` selects another bundle directory and setup prints the
+selected path. The bundle holds the pinned downloads of setup: Prime Agent, uv, Serena
+with Python 3.13, Node.js, PowerShellEditorServices, PSScriptAnalyzer and its language
+servers, the Prime Agent kernel (Python 3.11, the wheels of its runtime and default
+packages, and the runtime source from the installed Prime Agent), the web search
+packages and Chromium, and agent-browser. Setup builds the kernel venv from it, so the
+first session needs no network for the kernel. The npm language servers still need
+`node` and `npm`, and PowerShell needs `pwsh`, on PATH. System packages (`gh`,
+`pdftotext`, `tmux`, Docker, a browser package) and the QA tools that
+`scripts/bootstrap` installs in a project are not bundled: setup names missing system
+packages and continues. Without a system browser, page tests use the bundled Chromium.
+Every file of the bundle is checked against the manifest's size and SHA-256 before use.
+A missing manifest stops setup before any step. An invalid manifest fails the step that
+reads it: bootstrap on a fresh install stops setup, while on an existing Prime Agent and
+uv install each optional step prints its error and setup continues. A missing or changed
+Prime Agent or uv file stops the mandatory bootstrap step; an optional component whose
+file is missing or changed fails that step, and setup prints its output and continues
+without it. The offline bundle has no separate SBOM: the release SBOM describes the
+installer archive and its pinned packages, while the kernel wheels are resolved from
+PyPI when the bundle is built. The bundle manifest records the exact URL, size and
+SHA-256 of every bundled file, including those wheels.
 
 Setup shows one line per step and prints the output of a step that fails.
 `NO_COLOR` turns colors off. It continues without asking, except for:

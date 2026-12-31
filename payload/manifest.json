@@ -159,13 +159,13 @@
     {
       "path": "files/skills/agentic-code-qa/contract.py",
       "role": "source",
-      "sha256": "a8fe379327a6c73ea1c79f71798c1c53b79f6b92ca29e6e2d070890610744c30",
+      "sha256": "c20b5afc3a4dc9c886d68432f160f6833ff7cb1a0fb217097e187230486190bd",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_contract.py",
       "role": "source",
-      "sha256": "0290a14c335b11ea3ef0f4c9a095f98ef1c8d4122f354a48a458d9486b6a2e6c",
+      "sha256": "c303432b62e2ad48ada0e9dcd306285bd5788dede9eb569d4873476cb623ce56",
       "source": "project-authored"
     },
     {
@@ -233,7 +233,7 @@
     {
       "path": "files/skills/version-control-workflows/commit_guard.py",
       "role": "source",
-      "sha256": "8cbffc74b4608b9f8c7831c8700335f5466707cdbac9b72c299873a711715f57",
+      "sha256": "be8bce0dd4c9731b16752f8a95bbaa1a397085c2357652fd6d14c830aa60ab81",
       "source": "project-authored"
     },
     {
@@ -305,13 +305,13 @@
     {
       "path": "files/skills/code-navigation/start_serena.py",
       "role": "source",
-      "sha256": "8ddce7dcad8acc00afd2a60e6db5fa71845206cb980c643c602b94de9b3ddf4e",
+      "sha256": "4e8a5706c490bfcd277191dc67f4564d39536a64104446a2015e022abb115dfa",
       "source": "project-authored"
     },
     {
       "path": "files/skills/code-navigation/test_start_serena.py",
       "role": "source",
-      "sha256": "40f92beb0c7d8d5a1bdff00445ee73b5e8fce29a92d4ee4d60186f19c7554c76",
+      "sha256": "fc2300ae8ec2320314f1331ab9212b1af7846f61f027d8f9b1b5ed1f25ad5022",
       "source": "project-authored"
     },
     {
@@ -365,13 +365,13 @@
     {
       "path": "files/skills/ui-testing/browser.py",
       "role": "source",
-      "sha256": "bf830ef80d196dd6342711176a2c82b8121a56762eeeb94020d679908a2a7f49",
+      "sha256": "f609117b99432dad8dd9244006d567ed8ebb5c6e03e13fafecedeaebb1ebcccf",
       "source": "project-authored"
     },
     {
       "path": "files/skills/ui-testing/test_browser.py",
       "role": "source",
-      "sha256": "0f1f642fbe358ab9fc56cf5c692a0cc886d52fc66eaf07af6b576cc31822f794",
+      "sha256": "38da90663f9cc26bccd29f9885d9dfc00e40e50b6b86eec2e94870f409499db2",
       "source": "project-authored"
     },
     {

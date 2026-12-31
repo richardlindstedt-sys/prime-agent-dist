@@ -13,7 +13,8 @@ exact tree. Records live in the Git directory
 (`git rev-parse --git-path prime-agent-guard/<label>.json`), so they are local
 and untracked. This script never stages, commits, amends, pushes or edits hooks:
 `--worktree`, `tree` and `finish` use a temporary index and object folder. The only
-subprocesses are `git` and the sibling scripts contract.py and next_step.py.
+subprocesses are `git`; contract.py, next_step.py and repo_scan.py are loaded
+in-process with runpy.
 """
 
 from __future__ import annotations

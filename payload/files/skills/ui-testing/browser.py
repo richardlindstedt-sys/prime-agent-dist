@@ -398,7 +398,12 @@ def _offline_file(base: Path, relative: str) -> Path:
 
 def _read_bounded(path: Path, limit: int) -> bytes:
     """Read a regular file of at most limit bytes, without following a link."""
-    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | os.O_CLOEXEC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(path, flags)
     try:
         info = os.fstat(fd)

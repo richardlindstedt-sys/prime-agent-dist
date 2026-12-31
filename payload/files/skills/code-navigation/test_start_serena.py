@@ -472,12 +472,16 @@ sys.stdin.read()
         self.assertEqual(shim.call_args.args[0], self.project)
 
     def test_analyzer_rule_lookup_survives_oserror(self):
-        self.assertFalse(START._names_rules(self.base / "missing"))
+        # An unreadable project folder is treated as if it names the rules.
+        self.assertTrue(START._names_rules(self.base / "missing"))
         file = self.base / "file"
         file.write_text("x\n")
-        self.assertFalse(START._names_rules(file))
+        self.assertTrue(START._names_rules(file))
         with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
-            self.assertFalse(START._names_rules(self.project))
+            self.assertTrue(START._names_rules(self.project))
+        self.assertFalse(START._names_rules(self.project))
+        self.files("PSScriptAnalyzerSettings.psd1")
+        self.assertTrue(START._names_rules(self.project))
 
     def test_the_powershell_folder_is_emptied_and_never_a_link(self):
         self.files("a.py")

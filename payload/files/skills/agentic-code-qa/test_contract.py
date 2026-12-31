@@ -1458,6 +1458,62 @@ class PruneTests(Base):
         self.assertTrue(path.exists())
         self.assertIn("could not remove its output folder", result["kept"][0]["reason"])
 
+    def test_prune_restores_the_contract_when_output_removal_is_interrupted(self):
+        self.add_upstream()
+        path = self.done("interrupted")
+        self.ok("--repo", str(self.repo), "run", "interrupted", "c1", "--", "test", "1")
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        original = path.read_bytes()
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        real_rmtree = shutil.rmtree
+
+        def interrupted(found, *args, **kwargs):
+            if Path(found) == out:
+                raise KeyboardInterrupt
+            return real_rmtree(found, *args, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.prune()
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(out.is_dir())
+
+    def test_prune_restores_non_utf8_contract_bytes_when_output_cannot_be_removed(
+        self,
+    ):
+        self.add_upstream()
+        path = self.done("binary")
+        self.ok("--repo", str(self.repo), "run", "binary", "c1", "--", "test", "1")
+        data = self.read(path)
+        original = path.read_bytes().replace(b'"Demo"', b'"Demo\xff"')
+        with self.assertRaises(UnicodeDecodeError):
+            original.decode("utf-8")
+        path.write_bytes(original)
+        commit_all(self.repo)
+        git(self.repo, "push", "-q", "origin", "main")
+        out = self.repo / ".git" / contract.OUTPUT_DIR / path.stem
+        real_load = contract.load_contract
+
+        def load(found, label):
+            return data if found == path else real_load(found, label)
+
+        real_rmtree = shutil.rmtree
+
+        def refuse(found, *args, **kwargs):
+            if Path(found) == out:
+                raise OSError(13, "Permission denied")
+            return real_rmtree(found, *args, **kwargs)
+
+        with mock.patch.object(contract, "load_contract", side_effect=load):
+            with mock.patch.object(shutil, "rmtree", side_effect=refuse):
+                result = self.prune()
+        self.assertEqual(result["removed"], [])
+        self.assertTrue(out.is_dir())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIn("could not remove its output folder", result["kept"][0]["reason"])
+
     def test_prune_outside_git_fails(self):
         plain = self.tmp / "plain"
         plain.mkdir()

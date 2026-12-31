@@ -1112,6 +1112,29 @@ class OfflineDownloads(Base):
         with self.assertRaisesRegex(browser.CheckError, "offline manifest"):
             browser._download(self.url, "sha256", self.entry["sha256"])
 
+    def test_a_fifo_is_refused_without_blocking(self):
+        fifo = self.bundle / "files/fifo"
+        os.mkfifo(fifo)
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                browser._read_bounded(fifo, 1024)
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+        worker.join(2)
+        finished = not worker.is_alive()
+        if not finished:
+            # Let a blocking open finish, so the test fails cleanly instead of hanging.
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(2)
+        self.assertTrue(finished, "_read_bounded blocked on a FIFO")
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], OSError)
+
 
 class UnpackTexts(Base):
     def archive(self, member: tarfile.TarInfo) -> bytes:

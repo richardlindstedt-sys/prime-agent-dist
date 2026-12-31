@@ -26,8 +26,10 @@ files. `edit` changes a criterion, which then needs its run again. `list`, `prun
 repo_scan.py call a contract done when its report passes; one that is committed and
 unchanged is judged at its commit, without the uncommitted work.
 
-The only subprocesses are `git`, next_step.py beside this file and, for `run`, the
-given command. Nothing else here uses the network.
+The only subprocesses are `git` and, for `run`, the given command. The other
+scripts of this setup (next_step.py, repo_scan.py, project_drift.py,
+hosted_ci.py, docs_sources.py) are loaded in-process with runpy. Nothing else
+here uses the network.
 """
 
 from __future__ import annotations
@@ -743,13 +745,18 @@ def write_contract(path: Path, contract: dict[str, Any]) -> None:
 
 
 def _write_text(path: Path, text: str) -> None:
+    _write_bytes(path, text.encode("utf-8"))
+
+
+def _write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
     """Write atomically: temp file in the same directory, then os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = _file_mode(path)
+    if mode is None:
+        mode = _file_mode(path)
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temp, mode)
@@ -4028,6 +4035,7 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
             path = repo.root / rel
             try:
                 original = path.read_bytes()
+                mode = path.stat().st_mode & 0o777
                 path.unlink()
             except OSError as exc:
                 kept.append(
@@ -4045,11 +4053,15 @@ def cmd_prune(repo: Repo, dry_run: bool) -> Result:
                         f"could not remove its output folder: {exc.strerror or exc}"
                     )
                     try:
-                        _write_text(path, original.decode("utf-8"))
-                    except (OSError, UnicodeError) as back:
+                        _write_bytes(path, original, mode)
+                    except OSError as back:
                         problem += f"; could not restore the contract: {back}"
                     kept.append({"path": rel, "reason": problem})
                     continue
+                except BaseException:
+                    with suppress(OSError):
+                        _write_bytes(path, original, mode)
+                    raise
                 outputs.append(output)
             for folder in (RUNS_DIR, STATED_DIR, NEXT_DIR, SEEN_DIR):
                 _runs_path(repo, Path(rel).name, folder).unlink(missing_ok=True)
