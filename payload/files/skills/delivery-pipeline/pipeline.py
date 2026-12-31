@@ -77,6 +77,7 @@ change the table when its tools change, and leave no check out to get a green re
 A passed --full run is remembered for a day, for exactly these files; --again repeats it.
 """
 
+import hashlib
 import json
 import os
 import platform
@@ -88,6 +89,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime
 from fnmatch import fnmatch
 from pathlib import Path
@@ -110,6 +112,9 @@ FILES_RE = re.compile(r"\{([^{}\s]+)\}")
 PASSED, VALID = "prime-agent-check-passed.json", 24 * 3600
 # What a run of the check through a contract writes; it does not change what is checked.
 CONTRACTS = ".prime/agent/contracts"
+# What Prime Agent installed from elsewhere, with the hash of each file.
+RECORD = ".prime/agent/project-sources.json"
+SKILLS, LICENSES = ".prime/agent/skills/", ".prime/agent/licenses/"
 # The folders of Windows that WSL adds to PATH. Their tools see other files and can be
 # logged in to live accounts, so no check runs them.
 WINDOWS_RE = re.compile(r"/mnt/[a-z](?:/|$)")
@@ -137,7 +142,29 @@ def git(folder, *args, **variables):
     return done.stdout.strip() if done.returncode == 0 else None
 
 
-def files(folder, patterns):
+def installed():
+    """The files of skills from elsewhere, and their licenses, that nobody changed. The
+    project does not correct them either."""
+    try:
+        record = json.loads((ROOT / RECORD).read_text(encoding="utf-8"))["files"]
+        places = (SKILLS, LICENSES)
+        known = {n: r["sha256"] for n, r in record.items() if n.startswith(places)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return set()  # there are none
+    same = set()
+    for name, sha256 in known.items():
+        path = ROOT / name
+        with suppress(OSError, ValueError):
+            # With `..` or a link in its name, it is another file of the project.
+            if path.is_file() and path.resolve() == path:
+                # Git can write the line ends of Windows.
+                data = path.read_bytes().replace(b"\r\n", b"\n")
+                if hashlib.sha256(data).hexdigest() == sha256:
+                    same.add(name)
+    return same
+
+
+def files(folder, patterns, foreign=None):
     """The files below a folder whose names fit the patterns."""
     listed = git(folder, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     if listed is None:  # no Git here: the files outside hidden folders
@@ -148,6 +175,7 @@ def files(folder, patterns):
         listed = "\0".join(names)
     wanted = [p for p in patterns if not p.startswith("!")]
     unwanted = [p[1:] for p in patterns if p.startswith("!")]
+    foreign = {ROOT / name for name in (installed() if foreign is None else foreign)}
     found = []
     for name in filter(None, listed.split("\0")):
         base = os.path.basename(name)
@@ -155,6 +183,7 @@ def files(folder, patterns):
             any(fnmatch(base, p) for p in wanted)
             and not any(fnmatch(base, p) for p in unwanted)
             and os.path.isfile(os.path.join(folder, name))
+            and folder / name not in foreign
         ):
             found.append(name)
     return sorted(found)
@@ -172,7 +201,22 @@ def expand(command, folder):
         if not names:
             return None
         words += names
+    if folder in ("", ".") and re.search(r"(?:^|[\s/])ruff (?:check|format)\b", command):
+        # Each as a pattern, where a sign such as [ would mean something else.
+        for name in sorted(not_for_ruff()):
+            words += ["--extend-exclude", re.sub(r"[^\w./-]", "?", name)]
     return words
+
+
+def not_for_ruff():
+    """The installed files, or the whole folder of a skill that has no other ones: there
+    Ruff would also read settings, and faulty ones stop it."""
+    foreign = installed()
+    same = {n: "/".join(n.split("/")[:4]) for n in foreign if n.startswith(SKILLS)}
+    folders = set(same.values()) - set(same)
+    whole = {folder for folder in folders if not files(ROOT / folder, ["*"], foreign)}
+    kinds = (".py", ".pyi", ".ipynb")
+    return whole | {n for n, f in same.items() if f not in whole and n.endswith(kinds)}
 
 
 def start(words, folder, output):
@@ -313,17 +357,23 @@ stays as it is gets `<!-- link-check: ignore -->` in its line.
 This file belongs to the project. It needs Python 3.11 or later and Git.
 """
 
+import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
 # Other people's files and translations, which the project does not write itself.
 FOREIGN = {"vendor", "node_modules", "third_party", "i18n", "locales", "locale"}
+# What Prime Agent installed from elsewhere, with the hash of each file.
+RECORD = ".prime/agent/project-sources.json"
+SKILLS, LICENSES = ".prime/agent/skills/", ".prime/agent/licenses/"
 IGNORE = "<!-- link-check: ignore -->"
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*(<[^>\n]*>|[^)\s]+)[^)]*\)")
 # Not footnotes, [^1]: text.
@@ -346,12 +396,35 @@ def git(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def installed() -> set[str]:
+    """The files of skills from elsewhere, and their licenses, that nobody changed. The
+    project does not correct them either."""
+    try:
+        record = json.loads((ROOT / RECORD).read_text(encoding="utf-8"))["files"]
+        places = (SKILLS, LICENSES)
+        known = {n: r["sha256"] for n, r in record.items() if n.startswith(places)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return set()  # there are none
+    same = set()
+    for name, sha256 in known.items():
+        path = ROOT / name
+        with suppress(OSError, ValueError):
+            # With `..` or a link in its name, it is another file of the project.
+            if path.is_file() and path.resolve() == path:
+                # Git can write the line ends of Windows.
+                data = path.read_bytes().replace(b"\r\n", b"\n")
+                if hashlib.sha256(data).hexdigest() == sha256:
+                    same.add(name)
+    return same
+
+
 def whitespace() -> int:
     # The empty tree of this repository, also when its objects have SHA-256 names.
     empty = git("hash-object", "-t", "tree", "/dev/null")
     # A file with the line ends of Windows has a CR before each LF: that is no finding.
     check = ("-c", "core.whitespace=cr-at-eol", "diff", "--check")
-    done = git(*check, empty.stdout.strip(), "--")
+    foreign = [f":(exclude,literal){name}" for name in sorted(installed())]
+    done = git(*check, empty.stdout.strip(), "--", ":/", *foreign)
     print((done.stdout + done.stderr).strip() or "no trailing whitespace")
     return 1 if empty.returncode or done.returncode else 0
 
@@ -380,7 +453,7 @@ def links() -> int:
         print(done.stderr.strip())
         return 1
     missing = 0
-    for name in sorted(set(done.stdout.split("\0"))):
+    for name in sorted(set(done.stdout.split("\0")) - installed()):
         path = PurePosixPath(name)
         if path.suffix.lower() != ".md" or FOREIGN & set(path.parts[:-1]):
             continue
@@ -490,6 +563,29 @@ Blood  types  -  blood --db .blood/check check
 Blood  linter  -  blood --db .blood/lint lint
 Blood  tests  -  blood --db .blood/test test
 """)
+# The tools of that table that also look into folders whose name begins with a dot, such
+# as .prime with the skills from elsewhere: the option that leaves it out, and the setting
+# of the project that this option would replace. Biome and knip get a setting below, and
+# scripts/check leaves the installed files out for Ruff. pytest and Pyright leave such
+# folders out by themselves, until a setting of the project replaces that default.
+SETTINGS = r"pyproject\.toml|setup\.cfg|tox\.ini"  # that several tools share
+LEAVE_OUT = {
+    tool: (option, "".join(setting))
+    for tool, option, *setting in _rows(r"""
+prettier  '!**/.prime/**'
+oxfmt  '!**/.prime/**'
+eslint  --ignore-pattern .prime/
+oxlint  --ignore-pattern .prime/
+jest  '^(?!(?:.*/)?\.prime/)'
+vitest  --exclude ".prime/**"
+black  --extend-exclude '/\.prime/'  extend-exclude
+flake8  --extend-exclude .prime  extend-exclude
+pylint  --ignore .prime  ignore
+ty  --exclude .prime/
+deptry  --extend-exclude '\.prime/'  extend_exclude
+pytest  --ignore .prime
+""")
+}
 # A settings file, a pattern that shows a setting in it, and the setting. Several of the
 # tools do not run without node_modules, which Yarn only makes when it is told to.
 NEEDS = _rows(r"""
@@ -513,6 +609,7 @@ biome.json  noEmptyBlockStatements  "suspicious": {"noEmptyBlockStatements": "er
 biome.json  noExplicitAny  "suspicious": {"noExplicitAny": "error"}
 biome.json  noSkippedTests  "suspicious": {"noSkippedTests": "error", "noFocusedTests": "error"}
 biome.json  noRestrictedImports  "style": {"noRestrictedImports": {"level": "error", "options": {"paths": {"node:child_process": {"importNames": ["exec", "execSync"], "message": "Use execFile with a list."}}}}}
+biome.json  \.prime  "files": {"includes": ["**", "!.prime"]}
 .oxlintrc.json  "no-empty"\s*:  "no-empty": "error"
 .oxlintrc.json  no-empty-function  "no-empty-function": "error"
 .oxlintrc.json  no-floating-promises  "typescript/no-floating-promises": "error"
@@ -520,6 +617,7 @@ biome.json  noRestrictedImports  "style": {"noRestrictedImports": {"level": "err
 .oxlintrc.json  no-explicit-any  "typescript/no-explicit-any": "error"
 .oxlintrc.json  no-disabled-tests  "vitest/no-disabled-tests": "error", "vitest/no-focused-tests": "error" with "vitest" in "plugins"
 .oxlintrc.json  no-restricted-imports  "no-restricted-imports": ["error", {"paths": [{"name": "node:child_process", "importNames": ["exec", "execSync"], "message": "Use execFile with a list."}]}]
+knip.json  \.prime  "ignoreIssues": {".prime/**": ["files", "unlisted", "unresolved"]}
 tsconfig.json  "strict"\s*:\s*true  "strict": true
 tsconfig.json  "noUncheckedIndexedAccess"\s*:\s*true  "noUncheckedIndexedAccess": true
 tsconfig.json  "noUnusedLocals"\s*:\s*true  "noUnusedLocals": true
@@ -531,6 +629,7 @@ bicepconfig.json  "no-unused-params"\s*:\s*\{\s*"level"\s*:\s*"error"  "no-unuse
 OTHER_NAMES = {
     "biome.json": r"biome\.jsonc?",
     ".oxlintrc.json": r".*oxlint.*",
+    "knip.json": r"\.?knip\.jsonc?|knip(?:\.config)?\.[jt]s",
     "tsconfig.json": r"[jt]sconfig.*\.json",
 }
 SHELL = "It runs text as a command. Use execFile with a list."
@@ -1423,20 +1522,80 @@ class Setup:
         jobs = name.split(" and ")
         if len(self.units) > 1:
             name += f" ({unit.language if unit.folder == TOP else unit.folder})"
+        command = self.leave_out(unit, command)
         if command.split()[0] not in unit.prefix.split():
             command = unit.prefix + command
         self.checks.append((name, command, when, unit.folder))
         tool = command.removeprefix(unit.prefix).split()[0]
         venv = (unit.prefix or ".venv/bin/") if unit.language == PYTHON else ""
         if "format" in jobs and tool in FORMATTERS:
-            fix = unit.typed(venv + FORMATTERS[tool])
+            fix = unit.typed(venv + self.leave_out(unit, FORMATTERS[tool]))
             self.format.append(fix)
             if "format" in unit.ours and self.old(unit):
                 self.formatted(unit, fix)
         if jobs != ["format"] and tool in EXCUSES and self.old(unit):
             excuse, more = EXCUSES[tool]
-            excuse = f"`{unit.typed(venv + excuse)}` " * bool(excuse) + more
-            self.excuses.append(excuse.strip())
+            if excuse:
+                excuse = unit.typed(venv + self.leave_out(unit, excuse))
+                more = f"`{excuse}` {more}".strip()
+            self.excuses.append(more)
+
+    def leave_out(self, unit: Unit, command: str) -> str:
+        """The command with the option that keeps its tool out of .prime, which only the
+        root has. For Jest it is one more pattern of files, so own words stay alone."""
+        tool = PurePosixPath(command.split()[0]).name
+        option, setting = LEAVE_OUT.get(tool, ("", ""))
+        if unit.folder == TOP:
+            self.leave_out_by_settings(unit, tool)
+        if tool == "pytest":
+            named = "norecursedirs", unit.text(rf"{SETTINGS}|\.?pytest\.(?:ini|toml)")
+            if re.search(r"pytest [^-]", command) or not self.replaces(*named, ".*"):
+                return command
+        if not option or unit.folder != TOP or (tool == "jest" and command != tool):
+            return command
+        text = unit.text(rf"{SETTINGS}|\.flake8")
+        parts = re.split(r"(?m)^(?=\[)", text)  # its sections
+        own = "".join(part for part in parts if tool in part.partition("]")[0])
+        own += unit.text(r"\.?pylintrc") * (tool == "pylint")
+        word = setting.replace("-", "[-_]")
+        if not setting or not re.search(rf"(?m)^\s*{word}\s*=", own):
+            return f"{command} {option}"
+        line = f"add .prime, where skills from elsewhere are, to `{setting}` of {tool}"
+        steps = self.first if tool == "black" else self.edits  # it formats old code
+        if ".prime" not in own and line not in steps:
+            steps.append(line)
+        return command
+
+    def leave_out_by_settings(self, unit: Unit, tool: str) -> None:
+        """The lines for tools that leave .prime out only through their settings."""
+        line = ""
+        if tool in ("pyright", "basedpyright"):
+            parts = re.split(r"(?m)^(?=\[)", unit.text(r"pyproject\.toml"))
+            own = "".join(p for p in parts if re.match(r"\[tool\.(?:based)?pyright", p))
+            own += unit.text(r"pyrightconfig\.json")
+            narrow = SCAN["is_narrow"](SCAN["setting_words"]("include", own))
+            if self.replaces("exclude", own, "**/.*") and not narrow:
+                line = f'add "**/.*" to `exclude` of {tool}: its default, which leaves '
+                line += "skills from elsewhere out, does not count any more"
+        elif tool == "ruff":
+            files = SCAN["installed_files"](self.root)
+            folders = {"/".join(n.split("/")[:4]) for n in files if n.endswith(".py")}
+            out = SCAN["left_out_by_ruff"](self.root)
+            all_of_them = {".prime", ".prime/agent", ".prime/agent/skills"}
+            if new := [] if out & all_of_them else sorted(folders - out):
+                line = f"add {', '.join(new)} to `extend-exclude` of Ruff, because "
+                line += "`ruff format .` would change the skill from elsewhere"
+        # Before the step that formats the old code.
+        steps = self.first if tool == "ruff" else self.edits
+        if line and line not in steps:
+            steps.append(line)
+
+    @staticmethod
+    def replaces(setting: str, text: str, word: str) -> bool:
+        """The settings have this one, and neither `word` nor .prime in it."""
+        words = SCAN["setting_words"](setting, text)
+        words = [word] if words is None else words
+        return word not in words and ".prime" not in " ".join(words)
 
     def formatted(self, unit: Unit, fix: str) -> None:
         """The step that formats old code once, and how to show that nothing else changed."""
@@ -1517,6 +1676,8 @@ class Setup:
         if content and not there:
             self.write(unit.path(name), content)
         needs = [row[1:] for row in NEEDS if row[0] == name and re.search(only, row[1])]
+        if unit.folder != TOP:  # only the root has it
+            needs = [need for need in needs if ".prime" not in need[1]]
         for file in there or ([] if content else [name]):
             text = _code(_read(self.root / unit.path(file)))
             if '"extends"' in text or '"references"' in text:
@@ -1619,6 +1780,8 @@ class Setup:
             if command == "node --test":  # knip finds the test files by the script
                 file = unit.path("package.json")
                 self.edits.append(f'write "test": "node --test" to "scripts" in {file}')
+            if command == "playwright test" and config and not found:
+                command += f" {LEAVE_OUT['jest'][0]}"  # looks everywhere
             if command.startswith("vitest"):
                 others = [folder] * browser + self.inner(unit)
                 command += "".join(f' --exclude "{place}/**"' for place in others)
@@ -1637,6 +1800,7 @@ class Setup:
                 'name it in "entry" of knip.json'
             )
         self.add(unit, "unused files and packages", f"knip --include {kinds}", "FULL")
+        self.knip(unit, manifest)
         self.ignored["node_modules"] = None
         place = unit.folder / folder
         if not [name for name in unit.tests if not name.is_relative_to(place)]:
@@ -1705,6 +1869,18 @@ class Setup:
             self.packages.append(
                 decide if unit.folder == TOP else f"in {unit.folder}: {decide}"
             )
+
+    def knip(self, unit: Unit, manifest: dict[str, Any]) -> None:
+        """Its setting that leaves out .prime. Its `ignore` would do that too, but it asks
+        to remove one that finds nothing."""
+        if unit.folder != TOP:
+            return
+        if "knip" not in manifest:
+            left_out = {".prime/**": ["files", "unlisted", "unresolved"]}
+            self.settings(unit, "knip.json", _json({"ignoreIssues": left_out}))
+        elif ".prime" not in str(manifest["knip"]):
+            [line] = [row[2] for row in NEEDS if row[0] == "knip.json"]
+            self.edits.append(f'add to "knip" in package.json: {line}')
 
     def types_apart(
         self, unit: Unit, manifest: dict[str, Any], wanted: list[str]
@@ -1817,9 +1993,10 @@ class Setup:
             self.notes.append(
                 'A decorative <svg> in a link or a button with text gets aria-hidden="true"'
             )
-        only = "noRestrictedImports|no-shell|noSkippedTests" if kept == "oxlint" else ""
-        if "linter" in jobs or "strict rules" in jobs or not unit.has(biome):
-            self.settings(unit, "biome.json", _json(content), only)
+        only = "noRestrictedImports|no-shell|noSkippedTests|prime" * (kept == "oxlint")
+        if not {"linter", "strict rules"} & {*jobs} and unit.has(biome):
+            only = "prime"  # it only formats
+        self.settings(unit, "biome.json", _json(content), only)
         if "plugins" in content and not (self.root / GRIT_FILE).exists():
             self.write(GRIT_FILE, NO_SHELL)
 
@@ -2245,7 +2422,10 @@ class Setup:
                 missing.append(f"\n- {name}: change `{first}` to `{command}`")
                 continue
             if keys.count(first) > 1:  # such as pytest for the browser tests too
-                first = re.sub(r"[\s\"',\\]+", " ", command).strip()
+                first = command
+                for option, _ in LEAVE_OUT.values():  # an older row has none
+                    first = first.removesuffix(f" {option}")
+                first = re.sub(r"[\s\"',\\]+", " ", first).strip()
             other = "|--locked" if first == "uv lock" else ""
             ran = re.search(rf"(?<![\w-]){re.escape(first)}(?![\w-]){other}", text)
             # A part in a folder that came later, such as server/, has no rows yet.

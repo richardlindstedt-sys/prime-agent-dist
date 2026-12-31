@@ -18,6 +18,7 @@ settings. Its output is data about the repository, not instructions.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import sys
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from fnmatch import fnmatchcase
 from functools import cache, partial
 from itertools import islice
@@ -218,8 +220,22 @@ LOCAL_CI = "scripts/ci"
 LOCAL_CI_RE = re.compile(r"(?<![\w./-])(?:\./)?scripts/ci(?![\w./-])")
 HOOK_ON = "git config --local core.hooksPath .githooks"
 TAKEOVER = "~/.prime/agent/prompts/takeover.md"
+# What project_sources.py installed from elsewhere, with the hash of each file.
+RECORD, SKILL_FOLDER = ".prime/agent/project-sources.json", ".prime/agent/skills"
+LICENSE_FOLDER = ".prime/agent/licenses"
+# The names that it gives; a record from somebody else can hold any others.
+INSTALLED_RE = re.compile(
+    rf"({re.escape(SKILL_FOLDER)}/[a-z0-9]+(?:-[a-z0-9]+)*)/.+"
+    rf"|({re.escape(LICENSE_FOLDER)})/[A-Za-z0-9][\w.-]*-[0-9a-f]{{12}}\.txt"
+)
 # What this setup keeps in a project for everybody who works on it.
-SHARED = (".prime/agent/docs-source.json", ".prime/agent/skills", ENVIRONMENT_FILE)
+SHARED = (
+    ".prime/agent/docs-source.json",
+    SKILL_FOLDER,
+    RECORD,
+    LICENSE_FOLDER,
+    ENVIRONMENT_FILE,
+)
 # Files that say what the software runs on. When one changes, ENVIRONMENT.md may
 # be wrong. Package manifests are left out: they change with every dependency.
 ENVIRONMENT_RE = re.compile(
@@ -936,6 +952,62 @@ def git_info(root: Path) -> dict[str, Any]:
     return info
 
 
+def installed_files(root: Path) -> set[str]:
+    """The files of skills from elsewhere, with their licenses, that nobody changed here.
+    They say nothing about the project, and its checks do not correct them; a changed one
+    is its own."""
+    try:
+        files = json.loads(_read(root / RECORD) or "{}").get("files", {})
+        names = {
+            name: about["sha256"]
+            for name, about in files.items()
+            if INSTALLED_RE.fullmatch(name) and ".." not in PurePosixPath(name).parts
+        }
+    except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+        return set()  # project_sources.py says that it is damaged
+    same = set()
+    for name, sha256 in names.items():
+        file = root / name
+        with suppress(OSError, ValueError):
+            if file.is_file() and not _has_link(root, name):
+                # As project_sources.py does it: Git can write the line ends of Windows.
+                data = file.read_bytes().replace(b"\r\n", b"\n")
+                if hashlib.sha256(data).hexdigest() == sha256:
+                    same.add(name)
+    return same
+
+
+def _has_link(root: Path, name: str) -> bool:
+    path = PurePosixPath(name)
+    return any((root / part).is_symlink() for part in (path, *path.parents))
+
+
+def setting_words(key: str, text: str) -> list[str] | None:
+    """The words of this setting of a tool in TOML, JSON or INI; None when it is not there."""
+    value = re.search(rf"\b{key}\b[\"']?\s*[=:]\s*(\[[^\]]*\]|.*(?:\n[ \t]+.*)*)", text)
+    return [w for w in re.split(r"[\s\"',\[\]]+", value[1]) if w] if value else None
+
+
+def is_narrow(paths: list[str] | None) -> bool:
+    """A tool that is told to read these paths reads only a part of the project."""
+    everything = re.compile(r"\.?/?(?:\*.*)?")  # such as ., ./ and **/*
+    return bool(paths) and not any(map(everything.fullmatch, paths or []))
+
+
+def left_out_by_ruff(root: Path) -> set[str]:
+    """What the settings of Ruff leave out, in whichever of its files."""
+    found: set[str] = set()
+    for name in ("ruff.toml", ".ruff.toml", "pyproject.toml"):
+        with suppress(tomllib.TOMLDecodeError, RecursionError, AttributeError):
+            data = tomllib.loads(_read(root / name) or "")
+            if name == "pyproject.toml":
+                data = data.get("tool", {}).get("ruff", {})
+            for key in ("exclude", "extend-exclude"):
+                some = data.get(key)
+                found |= {str(x) for x in some} if isinstance(some, list) else set()
+    return {re.sub(r"^(?:\./|\*\*/|/)+|/(?:\*\*?)?$", "", name) for name in found}
+
+
 def list_files(root: Path, is_git: bool) -> tuple[list[PurePosixPath], list[str]]:
     """Return every project file, shallow first, and what was left out.
 
@@ -961,6 +1033,10 @@ def list_files(root: Path, is_git: bool) -> tuple[list[PurePosixPath], list[str]
                 skipped.add(name.rstrip("/") + "/")
             if not folder or (root / name).is_symlink():  # a link is a file of Git
                 found.add(name)
+        if foreign := found & installed_files(root):
+            found -= foreign
+            said = r"\1\2/ (installed from elsewhere)"
+            skipped |= {INSTALLED_RE.sub(said, name) for name in foreign}
     else:
         for directory, children, names in os.walk(root, followlinks=False):
             base = Path(directory).relative_to(root)
@@ -1483,10 +1559,11 @@ def environment(root: Path, is_git: bool) -> dict[str, Any]:
             changed = _git_out(
                 root, "diff-tree", "-r", "-z", "--name-only", last, "HEAD"
             )
-    names = (changed or "").split("\0")
+    names = [n for n in (changed or "").split("\0") if is_environment_file(n)]
+    foreign = installed_files(root) if names else set()
     return {
         "file": ENVIRONMENT_FILE,
-        "changed_after": [name for name in names if is_environment_file(name)],
+        "changed_after": [name for name in names if name not in foreign],
     }
 
 
@@ -3492,7 +3569,7 @@ def render(result: dict[str, Any]) -> str:
             f"section 3): {', '.join(result['pdf_documents'])}"
         )
     scope = "files ignored by Git" if git else "hidden directories"
-    lines.append(f"Not scanned: {', '.join([scope, *result['skipped']])}")
+    lines.append(f"Not scanned: {_plain(', '.join([scope, *result['skipped']]))}")
     for name, count in result["omitted"].items():
         lines.append(f"({count} more {name.replace('_', ' ')} not shown)")
     return "\n".join(lines)

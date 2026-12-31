@@ -59,7 +59,9 @@ class Case(unittest.TestCase):
         settings.write_text(
             f'[url "file://{self.server}/"]\n\tinsteadOf = {SERVER}\n'
             "[user]\n\tname = T\n\temail = t@example.invalid\n"
-            "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n"
+            # As GitHub does it: only what was asked for arrives.
+            "[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n",
             encoding="utf-8",
         )
         env = {
@@ -170,12 +172,13 @@ class LookTests(Case):
             "languages: ",
             "skill 'kit': 2 files, 1 with code",
             "it says: 'Builds forms'",
-            "1 skills are for people who work on the source: ignored",
+            "1 skills are in folders that begin with a dot, such as '.claude/",
             "components: 1 in a registry: 'form'",
             "uses it already: '@other/kit'",
             "--use reference=README.md,docs: documentation to look up",
             "--use components=registry.json",
-            "Skills and components are only named",
+            "Components are only named",
+            "Make ONE plan with all skills",
         ):
             self.assertIn(text, output)
         self.assertEqual(

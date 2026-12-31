@@ -41,7 +41,11 @@ work, so do not write these files by hand:
    trailing whitespace (excuse a file with `<path> -whitespace` in `.gitattributes`; a line
    break in Markdown is a backslash; CRLF line ends are fine) and no broken relative link in Markdown (excuse one
    with `<!-- link-check: ignore -->` in its line). In the table, `{*.sh,*.bash}` stands
-   for the files that Git knows. A repository of only Markdown documents gets these two
+   for the files that Git knows. These checks and Ruff leave out the files of a skill from
+   a project source, and the copy of its license, while nobody changed them. The other tools
+   that setup adds for JavaScript, TypeScript, Python and Rust leave out the whole folder
+   `.prime`: by themselves, with an option in the table, or through `biome.json` and
+   `knip.json`. The package scan and the secret scan read it. A repository of only Markdown documents gets these two
    rows and the hook as well (`--language Markdown` when it has no file yet). Declining
    uses the names of the scan: `Not wanted: whitespace check` or `link check`. In a project
    with a check of its own, setup names each

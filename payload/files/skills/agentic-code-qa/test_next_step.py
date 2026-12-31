@@ -670,6 +670,19 @@ class StepTests(StepBase):
         self.assertNotIn("project-docs (", start)
         self.assertNotIn("of-the-user", start)
 
+    def test_a_skill_from_elsewhere_is_no_script_of_the_library(self) -> None:
+        self.new()
+        task = mock.Mock(root=self.repo, report={"created": "2026-01-01T00:00:00Z"})
+        self.script("forms", self.repo)
+        names = [script.name for script in next_step._changed_scripts(task)]
+        self.assertEqual(names, ["forms"])
+        self.write(
+            ".prime/agent/project-sources.json",
+            json.dumps({"items": {"kit/skill:forms": {}}}),
+        )
+        self.assertEqual(next_step._changed_scripts(task), [])
+        self.assertEqual(next_step._unchecked(task), [])
+
     def test_a_project_that_starts_with_this_setup_is_not_taken_over(self) -> None:
         self.sh("git init -q ../new")
         look = f"cd ../new && {SKILLS}/agentic-code-qa/next_step.py --arrive"

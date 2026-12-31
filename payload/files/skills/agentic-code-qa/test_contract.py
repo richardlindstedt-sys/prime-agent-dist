@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -165,6 +166,19 @@ class Base(unittest.TestCase):
         code, out, err = self.cli(*args, now=now)
         self.assertEqual(code, 0, out + err)
         return out
+
+    def install(self, files: dict[str, str]) -> str:
+        """Put a skill there as project_sources.py does, and return its folder."""
+        folder = ".prime/agent/skills/forms"
+        entries = {
+            f"{folder}/{name}": {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+            for name, text in files.items()
+        }
+        for name, text in files.items():
+            self.write(f"{folder}/{name}", text)
+        record = {"version": 1, "items": {"kit/skill:forms": {}}, "files": entries}
+        self.write(".prime/agent/project-sources.json", json.dumps(record))
+        return folder
 
     def new(self, slug: str = "demo", *criteria: str, now=None, repo=None) -> Path:
         args = ["--repo", str(repo or self.repo), "new", slug, "--title", "Demo"]
@@ -2206,6 +2220,25 @@ class EnvironmentFileTests(Base):
         self.set("demo", "c3", "passed")
         self.assertTrue(self.report()["ok"])
 
+    def test_a_skill_from_elsewhere_does_not_say_what_it_runs_on(self):
+        self.start()
+        folder = self.install({"Dockerfile": "FROM x\n"})
+        self.assertEqual(self.report()["gaps"], [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.report("demo", "--staged")["gaps"], [])
+        self.write(f"{folder}/Dockerfile", "FROM ours\n")
+        gaps = self.report()["gaps"]
+        self.assertIn(f"{folder}/Dockerfile changed, but not ENV", gaps[0])
+        # A statement about the environment outlives it too.
+        own = {"for": "environment", "text": "says where it runs", "check": "read it"}
+        self.plan("new", "own", {**PLAN, "criteria": [*PLAN["criteria"], own]})
+        self.install({"Dockerfile": "FROM x\n"})
+        self.set("own", "c3", "passed", "read it")
+        self.install({"Dockerfile": "FROM z\n"})
+        self.assertNotIn("c3 was stated", "\n".join(self.report("own")["warnings"]))
+        self.write(f"{folder}/Dockerfile", "FROM ours\n")
+        self.assertIn("c3 was stated", "\n".join(self.report("own")["warnings"]))
+
     def test_staged_looks_only_at_the_staged_files(self):
         self.start()
         git(self.repo, "add", contract.CONTRACTS_DIR)
@@ -2542,6 +2575,16 @@ class LookTests(Base):
         self.assertIn("menu.py changed", self.gaps()[0])
         self.look(self.picture("Menu\n".encode(), "screen.txt"))
         self.assertEqual(self.gaps(), [])
+
+    def test_a_skill_from_elsewhere_is_no_interface_of_the_project(self):
+        self.set("demo", "c2", "passed")
+        page = "export const B = () => <p>b</p>\n"
+        folder = self.install({"B.tsx": page, "index.html": "<html><p>b</p></html>\n"})
+        self.assertEqual(self.gaps(), [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.gaps("--staged"), [])
+        self.edit("ours", f"{folder}/B.tsx")
+        self.assertTrue(self.gaps()[0].startswith(f"{folder}/B.tsx changed, but"))
 
     def test_a_project_can_switch_it_off(self):
         self.edit("one")

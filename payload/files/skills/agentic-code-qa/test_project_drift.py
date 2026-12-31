@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -143,6 +144,21 @@ class PathTests(Base):
             "both and the reason",
         )
         self.assertEqual(words, ["README.md", "tools/run.py"])
+
+    def test_a_document_from_elsewhere_is_not_corrected(self):
+        own, installed = "docs/use.md", ".prime/agent/skills/forms/SKILL.md"
+        text = "Start `tools/run.py`.\n"
+        files = {installed: {"sha256": hashlib.sha256(text.encode()).hexdigest()}}
+        self.start(
+            {
+                "tools/run.py": "",
+                own: text,
+                installed: text,
+                ".prime/agent/project-sources.json": json.dumps({"files": files}),
+            }
+        )
+        (self.repo / "tools/run.py").unlink()
+        self.assert_named((own, "tools/run.py"))
 
     def test_a_document_with_many_places_shows_five(self):
         self.start({"tools/run.py": "", "README.md": "`tools/run.py`\n\n" * 8})
@@ -979,6 +995,31 @@ class MentionTests(Base):
         self.assertEqual(project_drift.mentions(self.repo, []), [])
         self.assertEqual(project_drift.mentions(self.repo, ["README.md"]), [])
         self.assertEqual(project_drift.mentions(self.repo, ["no/such.file"]), [])
+
+    def test_a_skill_from_elsewhere_is_not_corrected(self):
+        folder = ".prime/agent/skills/forms"
+        texts = {
+            f"{folder}/SKILL.md": "Start `scripts/fill.py`, then `tools/run.py`.\n",
+            f"{folder}/scripts/fill.py": "print(1)\n",
+        }
+        files = {
+            name: {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+            for name, text in texts.items()
+        }
+        record = {".prime/agent/project-sources.json": json.dumps({"files": files})}
+        guide = {
+            "README.md": "`tools/run.py` uses `fill.py`.\n",
+            "tools/run.py": "x = 1\n",
+        }
+        self.start({**guide, **texts, **record})
+        changed = ["tools/run.py", *texts]
+        found = project_drift.mentions(self.repo, changed)
+        self.assertEqual(found, ["README.md:1 (tools/run.py)"])
+        # Changed here, both are the project's own.
+        self.write({name: f"{text}# ours\n" for name, text in texts.items()})
+        found = project_drift.mentions(self.repo, changed)
+        self.assertIn(f"{folder}/SKILL.md:1 (tools/run.py)", found)
+        self.assertIn(f"README.md:1 ({folder}/scripts/fill.py)", found)
 
 
 class OddInputTests(Base):

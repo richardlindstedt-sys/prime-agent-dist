@@ -977,10 +977,11 @@ def _created(contract: dict[str, Any]) -> float:
 
 
 def _changed_scripts(task: Task) -> list[Any]:
-    """Scripts of the library that changed since this task began."""
+    """Scripts of the library that changed since this task began. A skill from elsewhere
+    is none: its files are in the change that the review reads."""
     began = _created(task.report)
     scripts = LIBRARY["saved"](task.root)
-    return [script for script in scripts if script.changed_after(began)]
+    return [s for s in scripts if not s.source and s.changed_after(began)]
 
 
 def _unchecked(task: Task) -> list[str]:

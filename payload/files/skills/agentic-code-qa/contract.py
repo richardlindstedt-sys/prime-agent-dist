@@ -1251,7 +1251,7 @@ def environment_gaps(repo: Repo, contract: dict[str, Any], staged: bool) -> list
     paths = _changed_paths(read_changes(repo), staged)
     if not exists:
         return [f"{ENVIRONMENT_FILE} was removed"] if ENVIRONMENT_FILE in paths else []
-    found = _environment_files(paths)
+    found = _environment_files(repo, paths)
     if not found or ENVIRONMENT_FILE in paths:
         return []
     return [
@@ -1288,13 +1288,23 @@ def _wrong_form(repo: Repo, criteria: list[dict[str, Any]]) -> list[str]:
         raise _broken(exc) from None
 
 
-def _environment_files(paths: set[str]) -> set[str]:
+def _environment_files(repo: Repo, paths: set[str]) -> set[str]:
     """Those that say what the project runs on."""
     try:
         is_environment_file = _load(SCAN_SCRIPT)["is_environment_file"]
-        return {path for path in paths if is_environment_file(path)}
+        found = {path for path in paths if is_environment_file(path)}
+        return found - _installed_files(repo) if found else found
     except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
         raise _broken(exc) from None
+
+
+def _installed_files(repo: Repo) -> set[str]:
+    """Unchanged files of skills from elsewhere, which say nothing about the project."""
+    key = ("installed_files", str(repo.root))
+    found: set[str] = _remember(
+        key, lambda: _load(SCAN_SCRIPT)["installed_files"](repo.root)
+    )
+    return found
 
 
 def _changed_paths(changes: Changes, staged: bool) -> set[str]:
@@ -1316,6 +1326,7 @@ def interface_files(repo: Repo, staged: bool = False) -> dict[str, str | None]:
     try:
         scan = _load(SCAN_SCRIPT)
         shown = {path for path in paths if scan["is_ui_file"](repo.root, path)}
+        shown -= _installed_files(repo) if shown else set()
         if not shown or scan["is_declined"](repo.root, UI_CHECK):
             return {}
     except (Exception, SystemExit) as exc:
@@ -2886,16 +2897,16 @@ def check_proofs(
                 changed = _changed_since(trees, then, now) - output
                 if staged:
                     changed &= _changed_in_commit(trees, then, changes)
-                earlier[criterion["id"]] = _outdating(criterion, changed)
+                earlier[criterion["id"]] = _outdating(repo, criterion, changed)
         return proofs, earlier, warnings + _stated_warnings(earlier)
     except ContractError as exc:
         return proofs, {}, [f"warning: cannot tell whether files changed: {exc}"]
 
 
-def _outdating(criterion: dict[str, Any], changed: set[str]) -> set[str]:
+def _outdating(repo: Repo, criterion: dict[str, Any], changed: set[str]) -> set[str]:
     """The changed files after which a statement can be wrong."""
     if changed and _for(criterion) == ["environment"]:
-        return _environment_files(changed) | (changed & {UNKNOWN_FILES})
+        return _environment_files(repo, changed) | (changed & {UNKNOWN_FILES})
     if "supply_chain" not in criterion["text"]:  # it runs at the push
         changed = changed - {CHAIN_FILE}
     return {path for path in changed if not _is_documentation(path)}
@@ -3391,6 +3402,7 @@ def package_gaps(
             paths |= _tree_blobs(repo, "HEAD", "").keys()
         elif new:  # the first scan can be of all files, committed or not
             paths |= {p.as_posix() for p in scan["list_files"](repo.root, True)[0]}
+            paths |= scan["installed_files"](repo.root)
         packages = {
             path
             for path in paths

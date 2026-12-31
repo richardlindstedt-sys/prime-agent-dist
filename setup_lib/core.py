@@ -28,6 +28,8 @@ PAYLOAD_FILES = (
     "skills/project-docs/test_docs_search.py",
     "skills/project-docs/project_sources.py",
     "skills/project-docs/test_project_sources.py",
+    "skills/project-docs/source_items.py",
+    "skills/project-docs/test_source_items.py",
     "skills/agentic-code-qa/SKILL.md",
     "skills/agentic-code-qa/contract.py",
     "skills/agentic-code-qa/test_contract.py",

@@ -760,10 +760,12 @@ def _stale_places(
     new = {
         (hunk.path, hunk.start + n) for hunk in written for n in range(len(hunk.added))
     }
+    foreign = scan["installed_files"](state.root)
     places = [
         place
         for place in state.grep(_words(gone), DOC_PATHS, new=False) or []
         if (place.path, place.line) not in new
+        and place.path not in foreign
         and _is_current(scan, place.path)
         and _named(
             Line(dirname(place.path), place.text, [place.text], place.text), gone
@@ -1389,11 +1391,13 @@ def mentions(root: Path, paths: list[str]) -> list[str]:
     """Where the documentation names one of these files: `docs/setup.md:12 (run.py)`.
 
     Once for each document and file. A document itself is left out, because a link to it
-    stays right when it changes.
+    stays right when it changes. So is what was installed from elsewhere: it is new here,
+    and its documents are not the project's.
     """
     scan = runpy.run_path(str(SCAN_SCRIPT))
     state = State(root, False)
-    wanted = [path for path in paths if not _is_document(path)][:MAX_NAMES]
+    foreign = scan["installed_files"](root)
+    wanted = [p for p in paths if not _is_document(p) and p not in foreign][:MAX_NAMES]
     if not wanted:
         return []
     count = Counter(basename(path) for path in state.files() | set(wanted))
@@ -1406,7 +1410,7 @@ def mentions(root: Path, paths: list[str]) -> list[str]:
     exact: dict[str, None] = {}
     seen = set()
     for place in state.grep(map(basename, wanted), DOC_PATHS) or []:
-        if not _is_current(scan, place.path):
+        if place.path in foreign or not _is_current(scan, place.path):
             continue
         line = Line(dirname(place.path), place.text, [place.text], "")
         named = _paths_in(line, wanted)

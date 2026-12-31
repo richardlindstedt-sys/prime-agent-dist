@@ -17,7 +17,9 @@ import json
 import os
 import re
 import runpy
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,7 @@ SETUP_SKILLS = (
     "ui-testing",
     "version-control-workflows",
 )
+RECORD = "project-sources.json"  # what project_sources.py installed from elsewhere
 STAMP = ".checked"  # what `check` found, for exactly these files
 REMOVED = ".removed"  # where a removed folder was
 SKIPPED = {".git", "__pycache__", "node_modules", ".venv"}
@@ -44,6 +47,7 @@ TEMPLATES = {"assets", "templates"}  # files for new projects, with tests of the
 CONTAINER_HOME_RE = re.compile(r"/(?:home/(?:node|runner|vscode)|root)(?![\w-])")
 NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TEST_SECONDS = 120
+MAX_TEXT = 5 << 20  # bytes; project_sources.py refuses a larger record
 SHOWN = 300
 # `unittest discover` skips a file name with a hyphen, and scripts are named so.
 RUN_TESTS = (
@@ -75,6 +79,27 @@ def library_folders(where: Path) -> list[tuple[Path, str]]:
     return found
 
 
+def _text(path: Path) -> str:
+    """The text of a file. In a repository of somebody else, a link to a device without
+    an end can stand in its place."""
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_TEXT:
+        raise ValueError(f"no file, or a very large one: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def _sources(folder: Path) -> dict[str, str]:
+    """The project source of each skill that came from one, as the record beside this
+    folder says."""
+    record = folder.with_name(RECORD)
+    try:
+        keys = [] if record.is_symlink() else json.loads(_text(record))["items"].keys()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+    pairs = [key.split("/skill:") for key in keys]
+    return {pair[1]: pair[0] for pair in pairs if len(pair) == 2}
+
+
 def _fields(text: str) -> dict[str, str]:
     """`name` and `description` of a SKILL.md, or why they cannot be read."""
     parts = re.split(r"(?m)^---[ \t]*$", text, maxsplit=2)
@@ -82,7 +107,8 @@ def _fields(text: str) -> dict[str, str]:
         return {}
     found: dict[str, str] = {}
     for key, first, more in re.findall(
-        r"(?m)^(name|description):[ \t]*(.*)((?:\n[ \t]+\S.*|\n[ \t]*(?=\n[ \t]))*)",
+        r"(?m)^(name|description):[ \t]*(.*)"
+        r"((?:\n[ \t]+[^ \t\n].*|\n[ \t\n]*(?=\n[ \t]))*)",
         parts[1],
     ):
         value = " ".join([first, *more.split("\n")]).strip()
@@ -98,7 +124,8 @@ def _fields(text: str) -> dict[str, str]:
                 )
         elif re.fullmatch(r"'(?:[^']|'')*'", value):
             value = value[1:-1].replace("''", "'")
-        elif re.search(r":(?: |$)| #|^[\[\]{},|>&*!%@`']|^[-?] ", value):
+        # A # at its beginning makes a comment of it, and the next line the value.
+        elif re.search(r":(?: |$)| #|^[\[\]{},|>&*!%@`'#]|^[-?] ", value):
             found["problem"] = (
                 f"put the text of `{key}` in double quotes, it is no valid YAML"
             )
@@ -112,6 +139,7 @@ def _fields(text: str) -> dict[str, str]:
 class Script:
     folder: Path
     scope: str
+    source: str = ""  # the project source that it came from
 
     @property
     def name(self) -> str:
@@ -153,7 +181,7 @@ class Script:
     def checked(self) -> str | None:
         """The day of the check that these files passed, "" when they changed since."""
         try:
-            stamp = json.loads((self.folder / STAMP).read_text(encoding="utf-8"))
+            stamp = json.loads(_text(self.folder / STAMP))
             # One for all projects may contain less. An older stamp does not say it.
             for_all = self.scope == "all projects"
             if for_all and stamp.get("for", self.scope) != self.scope:
@@ -161,7 +189,14 @@ class Script:
             return stamp["on"] if stamp["files"] == self.fingerprint() else ""
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            RecursionError,
+        ):
             return ""
 
     def state(self) -> str:
@@ -182,20 +217,29 @@ def saved(where: Path) -> list[Script]:
     for folder, scope in library_folders(where):
         if not folder.is_dir():
             continue
+        # Skills for all projects are never installed from a source.
+        sources = _sources(folder) if scope == "this project" else {}
         for skill in sorted(folder.iterdir()):
             ours = folder == shared_folder() and skill.name in SETUP_SKILLS
             if not ours and (skill / "SKILL.md").is_file():
-                found.setdefault(skill.name, Script(skill, scope))
+                script = Script(skill, scope, sources.get(skill.name, ""))
+                found.setdefault(skill.name, script)
     return list(found.values())
 
 
 def in_library(where: Path) -> list[Script]:
     """The saved scripts that were checked once; other skills never were."""
-    return [script for script in saved(where) if script.checked() is not None]
+    scripts = [script for script in saved(where) if not script.source]
+    return [script for script in scripts if script.checked() is not None]
 
 
 def _short(text: str, length: int = SHOWN) -> str:
     return text if len(text) <= length else text[: length - 3].rstrip() + "..."
+
+
+def _line(text: str) -> str:
+    """Words of a file that anybody can have written, on one line."""
+    return "".join(letter if letter.isprintable() else "?" for letter in text)[:64]
 
 
 def find(where: Path, name: str) -> Script:
@@ -224,7 +268,9 @@ def _removed() -> list[str]:
 def show_list(where: Path) -> str:
     scripts = in_library(where)
     names = {script.name for script in scripts}
-    others = [script.name for script in saved(where) if script.name not in names]
+    rest = [script for script in saved(where) if script.name not in names]
+    others = [_line(script.name) for script in rest if not script.source]
+    foreign = [f"{_line(s.name)} ({_line(s.source)})" for s in rest if s.source]
     lines = [f"Script library, {len(scripts)} in it:"]
     if not scripts:
         lines = [
@@ -239,6 +285,11 @@ def show_list(where: Path) -> str:
         lines.append(
             "Other skills in the same folder, never checked by the library: "
             f"{', '.join(others)}"
+        )
+    if foreign:
+        lines.append(
+            "Installed from a source, according to the project's record; "
+            f"project_sources.py of the skill project-docs removes them: {', '.join(foreign)}"
         )
     if removed := _removed():
         lines.append(f"Removed, `restore <name>` brings one back: {', '.join(removed)}")
@@ -431,7 +482,16 @@ def main(argv: list[str] | None = None) -> int:
             print(restore(args.name))
         else:
             action = {"show": show, "check": check, "remove": remove}[args.command]
-            print(action(find(where, args.name)))
+            script = find(where, args.name)
+            if script.source and args.command != "show":
+                source = _line(script.source)
+                raise LibraryError(
+                    f"{_line(script.name)} came from the project source {source}, so it "
+                    "is not part of the library. `project_sources.py remove "
+                    f"{shlex.quote(source)} --skill {shlex.quote(script.name)}` (skill "
+                    "project-docs) takes it out"
+                )
+            print(action(script))
     except (LibraryError, OSError) as exc:
         print(f"library.py: {exc}", file=sys.stderr)
         return 1

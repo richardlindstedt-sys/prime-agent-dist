@@ -17,7 +17,9 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +28,8 @@ if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
 import docs_sources  # noqa: E402
+import project_sources  # noqa: E402
+import source_items  # noqa: E402
 
 SCRIPT = SKILL_DIR / "docs_sources.py"
 GITHUB = "https://github.com/team/docs"
@@ -482,15 +486,29 @@ class ResolverTests(unittest.TestCase):
                 "http://metadata.google.internal/",
                 "http://100.100.100.200/latest/meta-data/",
                 "http://[fd00:ec2::254]/",
+                "http://[fd00:ec2::254%251]/",
+                "http://localhost.localdomain/",
+                "http://[fd00:ec2::23]/v1/credentials",
+                "http://168.63.129.16/",
+                "http://instance-data.ec2.internal/latest",
+                "http://api.localhost.localdomain./",
+                "http://ip6-localhost/",
+                "http://ip6-loopback/",
+                "http://_outbound/",
+                "http://ⓛocalhost/",
             )
         ]
         nearby += [
             {"type": "git", "location": "http://localhost/docs.git"},
             {"type": "git", "location": "git@127.0.0.1:team/docs.git"},
+            # Git reads both as localhost, and the codec of Python does not.
+            {"type": "git", "location": "http://🄻ocalhost/docs.git"},
+            {"type": "git", "location": "http://local\u2064host/docs.git"},
         ]
         fine = [
             {"type": "url", "location": "https://docs.example.com/"},
             {"type": "url", "location": "https://beef.cafe/"},
+            {"type": "url", "location": "https://bücher.example/"},
             {"type": "url", "location": "http://10.1.2.3/docs/"},  # an intranet
             {"type": "git", "location": "git@example.com:team/docs.git"},
         ]
@@ -1129,6 +1147,9 @@ class AddressTests(SourceCase):
             ("url", "https://[docs"),
             ("url", "the wiki"),
             ("url", "file:///etc/hostname"),
+            ("url", "http://127.0.0.1%3a8080/"),
+            ("url", "http://%5B%3A%3A1%5D/"),
+            ("git", "http://127.0.0.1%3A8080/docs.git"),
             ("git", "the wiki"),
             ("git", "ftp://example.com/docs.git"),
             ("git", "ext::sh"),
@@ -1486,7 +1507,8 @@ class GitCheckTests(SourceCase):
             "GIT_ASKPASS=",
             "SSH_ASKPASS_REQUIRE=never",
             "GIT_ALLOW_PROTOCOL=https:http:ssh:file",
-            f"-c credential.interactive=false ls-remote -- {GITHUB}",
+            "-c credential.interactive=false -c http.followRedirects=false "
+            f"ls-remote -- {GITHUB}",
         ):
             self.assertIn(line, text.splitlines())
         self.assertNotIn("hunter", source["problem"])
@@ -1714,6 +1736,428 @@ class UrlCheckTests(SourceCase):
         self.assertNotIn("hunter2", str(headers))
         source = self.check("url", f"{self.site}/missing", auth_env="DOCS_TOKEN")
         self.assertIn("(tried without the token in DOCS_TOKEN)", source["problem"])
+
+
+class Moved(http.server.BaseHTTPRequestHandler):
+    """A server of repositories: the first part of an address says where it leads.
+
+    It is a proxy too, so that a command can ask it for the name of a foreign host.
+    """
+
+    asked: list[str]
+    root: Path
+
+    def do_GET(self):
+        host = self.headers["Host"]
+        path = re.sub(r"^http://[^/]+", "", self.path)  # as a proxy gets it
+        asked = f"{host.partition(':')[0]}{path}"
+        self.asked.append(asked)
+        inside = f"http://127.0.0.1:{self.server.server_address[1]}"
+        first, _, rest = path[1:].partition("/")
+        there = {
+            "old": f"http://{host}/{rest}",  # as after a new name
+            "inside": f"{inside}/{rest}",
+            "chain": f"http://{host}/inside/{rest}",
+            "file": f"file://{self.root}/{rest}",
+        }.get(first)
+        # later2 gives two normal answers, of which the first one is for our question.
+        if later := re.fullmatch(r"later(\d?)", first):
+            path = f"/{rest}"
+            if self.asked.count(asked) > int(later[1] or 1):
+                there = f"{inside}{path}"
+        file = self.root / path.partition("?")[0][1:]
+        if not there and "?service=" in path:
+            return self.answer_git(path)
+        self.send_response(302 if there else 200 if file.is_file() else 404)
+        if there:
+            self.send_header("Location", there)
+        kind = "text/html" if path == "/page" else "text/plain"
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        if not there and file.is_file():
+            self.wfile.write(file.read_bytes())
+
+    def do_POST(self):
+        path = re.sub(r"^http://[^/]+", "", self.path)
+        self.answer_git(re.sub(r"^/later\d?/", "/", path))
+
+    def answer_git(self, path):
+        name, _, query = path.partition("?")
+        env = os.environ | {
+            "GIT_PROJECT_ROOT": str(self.root),
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "GIT_PROTOCOL": self.headers["Git-Protocol"] or "",
+            "PATH_INFO": name,
+            "QUERY_STRING": query,
+            "REQUEST_METHOD": self.command,
+            "CONTENT_TYPE": self.headers["Content-Type"] or "",
+            "HTTP_CONTENT_ENCODING": self.headers["Content-Encoding"] or "",
+        }
+        done = subprocess.run(
+            ["git", "http-backend"],
+            env=env,
+            input=self.rfile.read(int(self.headers["Content-Length"] or 0)),
+            capture_output=True,
+            check=False,
+        )
+        self.wfile.write(b"HTTP/1.0 200 OK\r\n" + done.stdout)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class OddRedirectTests(unittest.TestCase):
+    """What http.client would do with an address that a server answers."""
+
+    def follow(self, location, asked="https://docs.example.com/a/b"):
+        """Return the host to which urllib goes on, or nothing."""
+        handler, headers = docs_sources.NotNearby(), Message()
+        handler.parent = mock.Mock()
+        # As http.client reads a header.
+        headers["Location"] = location.encode().decode("latin-1")
+        request = urllib.request.Request(asked)
+        request.timeout = 1
+        try:
+            handler.http_error_302(request, io.BytesIO(), 302, "Found", headers)
+        except docs_sources.CheckError as exc:
+            self.assertIn("not read: it leads to an address", str(exc))
+            handler.parent.open.assert_not_called()
+            return None
+        return handler.parent.open.call_args[0][0].host
+
+    def test_no_way_to_write_this_computer_gets_through(self):
+        for location in (
+            "http://127.0.0.1:+8080/admin",
+            "http://127.0.0.1:4_0115/admin",
+            "http://127.0.0.1:%208080/admin",
+            "http://127.0.0.1:８080/",
+            "http://127.0.0.1:99999/",
+            "http://127.0.0.1%3a8080/",
+            "http://127.0.0.1%3A8080/",
+            "http://%5B%3A%3A1%5D/",
+            "http://%31%32%37.0.0.1/",
+            "http://localhost%2e/",
+            "http://localhost%2f/",
+            "http://127.0.0.1%C2%A0/",  # older systems leave out the space
+            "http://[::1%251]/",
+            "http://[fd00:ec2::254%251]/",
+            "http://１２７。0。0。1/",
+            "http://ⓛⓞⓒⓐⓛⓗⓞⓢⓣ/",
+            "http://user@localhost./",
+            "http://docs.example.com\\@127.0.0.1/",
+            "http://127.0.0.\t1/",
+            "\x01 HTTP://LOCALHOST/",
+            "//localhost/",
+            "http:///localhost/",
+            *(f"http://{name}/" for name in docs_sources.NEARBY_NAMES),
+            "http://a.localhost.localdomain/",
+        ):
+            with self.subTest(location=location):
+                self.assertIsNone(self.follow(location))
+
+    def test_other_redirects_are_followed(self):
+        for location, host in (
+            ("http://git.example.com:8080/x.git", "git.example.com:8080"),
+            ("https://bücher.example/", "bücher.example"),
+            ("https://xn--bcher-kva.example/", "xn--bcher-kva.example"),
+            ("https://%67it.example%2ecom/", "git.example.com"),
+            ("//my_docs.example.com", "my_docs.example.com"),
+            ("http://[2001:db8::1]:80/", "[2001:db8::1]:80"),
+            ("/\\localhost/", "docs.example.com"),
+            ("/a b", "docs.example.com"),
+            ("../c", "docs.example.com"),
+        ):
+            with self.subTest(location=location):
+                self.assertEqual(self.follow(location), host)
+        # Somebody who names this computer may be sent on there.
+        here = self.follow("http://127.0.0.1:81/", asked="http://localhost/")
+        self.assertEqual(here, "127.0.0.1:81")
+
+
+class RedirectTests(SourceCase):
+    """In these tests `localhost` stands for a foreign host, 127.0.0.1 for this one."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.home
+        self.served = self.tmp / "www/docs.git"
+        init = ["git", "init", "-q", "--bare", "-b", "main", str(self.served)]
+        subprocess.run(init, check=True)
+        for name in ("allowFilter", "allowAnySHA1InWant"):
+            self.git("config", f"uploadpack.{name}", "true")
+        self.commit = self.save("Hello")
+        members = {"asked": [], "root": self.tmp / "www"}
+        self.pages = type("M", (Moved,), members)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.pages)
+        server.daemon_threads = True
+        server.handle_error = lambda *args: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.site = f"http://localhost:{server.server_address[1]}"
+        patcher = mock.patch.object(
+            docs_sources, "_nearby", lambda url: "127.0.0.1" in url
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        docs_sources.git_address.cache_clear()
+        self.addCleanup(docs_sources.git_address.cache_clear)
+
+    def git(self, *args):
+        """Run Git in the repository that is served, whose files are in `files`."""
+        where = (f"--git-dir={self.served}", f"--work-tree={self.tmp / 'files'}")
+        author = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        return subprocess.run(
+            ["git", *where, *author, *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def save(self, text):
+        for name in ("docs/page", "skill/SKILL.md", "other"):
+            file = self.tmp / "files" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"{text} {name}\n")
+        self.git("add", "-A", str(self.tmp / "files"))
+        self.git("commit", "-q", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def inside(self):
+        return [name for name in self.pages.asked if name.startswith("127.0.0.1")]
+
+    def test_a_repository_that_moved_is_found(self):
+        for way in ("", "old/", "old/old/"):
+            with self.subTest(way=way):
+                source = self.check("git", f"{self.site}/{way}docs.git")
+                self.assertNotIn("problem", source)
+                self.assertRegex(source["revision"], r"^[0-9a-f]{40}$")
+
+    def test_no_repository_leads_to_this_computer(self):
+        for way in ("inside", "old/inside", "chain"):
+            with self.subTest(way=way):
+                source = self.check("git", f"{self.site}/{way}/docs.git")
+                self.assertIn("address of this computer", source["problem"])
+                self.assertNotIn("revision", source)
+        self.assertEqual(self.inside(), [])
+
+    def test_git_does_not_follow_a_server_that_answers_it_otherwise(self):
+        source = self.check("git", f"{self.site}/later/docs.git")
+        self.assertIn("repository not found or no access", source["problem"])
+        self.assertEqual(self.inside(), [])
+
+    def test_no_page_leads_to_this_computer(self):
+        for way in ("inside", "old/inside", "chain"):
+            with self.subTest(way=way):
+                source = self.check("url", f"{self.site}/{way}/docs.git/HEAD")
+                self.assertIn("address of this computer", source["problem"])
+        source = self.check("url", f"{self.site}/old/docs.git/HEAD")
+        self.assertNotIn("problem", source)
+        self.assertEqual(self.inside(), [])
+
+    def test_a_list_of_pages_that_leads_here_is_only_left_out(self):
+        (self.tmp / "www/page").write_text("<p>Hello</p>")
+        real = docs_sources._get
+
+        def moved(url):
+            return real(url.replace("/llms.txt", "/inside/llms.txt"))
+
+        with mock.patch.object(docs_sources, "_get", moved):
+            source = self.check("url", f"{self.site}/page")
+        self.assertIn("localhost/inside/llms.txt", self.pages.asked)
+        self.assertNotIn("problem", source)
+        self.assertNotIn("index", source)
+        self.assertEqual(self.inside(), [])
+
+    def test_no_repository_leads_to_a_file_of_this_computer(self):
+        source = self.check("git", f"{self.site}/file/docs.git")
+        self.assertIn("repository not found or no access", source["problem"])
+        self.assertNotIn("revision", source)
+
+    def look(self, address):
+        """Look at a source of localhost, and return what the command wrote."""
+        text = io.StringIO()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        with (
+            mock.patch.object(project_sources, "_prime_agent", return_value=None),
+            redirect_stdout(text),
+            redirect_stderr(text),
+        ):
+            args = ["look", address, "--own-address", "--repo", str(self.repo)]
+            return project_sources.main(args), text.getvalue()
+
+    def test_no_look_leads_to_this_computer_after_the_first_answer(self):
+        code, output = self.look(f"{self.site}/docs.git")
+        self.assertEqual(code, 0, output)
+        # Git asks for the branches, for the names of all files and for the texts.
+        for number in (1, 2, 3):
+            with self.subTest(number=number):
+                self.pages.asked.clear()
+                code, output = self.look(f"{self.site}/later{number}/docs.git")
+                self.assertEqual(self.inside(), [])
+                self.assertEqual(code, 1, output)
+                sent = [name for name in self.pages.asked if "/info/refs?" in name]
+                self.assertGreater(len(sent), number)
+
+    def test_no_installation_leads_to_this_computer_after_the_first_answer(self):
+        def read(way):
+            """Install from a store without the setting that a look leaves there."""
+            store = self.tmp / f"store {way}"
+            for args in (
+                ("init", "-q", str(store)),
+                ("-C", str(store), "fetch", "-q", f"file://{self.served}", "HEAD"),
+            ):
+                subprocess.run(["git", *args], check=True)
+            names = ["docs/page", "other", "skill/SKILL.md"]
+            address = f"{self.site}/{way}docs.git"
+            return source_items.from_repository(
+                store, address, self.commit, "skill", names
+            )
+
+        self.assertEqual(list(read("").files), ["SKILL.md"])
+        self.assertEqual(list(read("old/").files), ["SKILL.md"])
+        with self.assertRaises(source_items.Problem):
+            read("later/")
+        self.assertEqual(self.inside(), [])
+
+    def fetch(self, way, paths=(), name="docs.git"):
+        """Run the command for a copy of a foreign host, for which this is the proxy.
+
+        It runs outside of this process, where localhost is this computer.
+        """
+        python = f'exec {shlex.quote(sys.executable)} -B "$@"'
+        self.stub("python3", python)  # one that needs nothing of the real home
+        address = f"http://docs.example.invalid/{way}{name}"
+        fields = {"paths": list(paths)} if paths else {}
+        source = self.source("git", address, **fields)
+        docs_sources.add_fetch_command(source, self.repo, self.home)
+        self.assertEqual(json.dumps(source["fetch_command"])[1:-1].count("\\"), 0)
+        done = subprocess.run(
+            ["sh", "-c", source["fetch_command"]],
+            env=os.environ | {"http_proxy": self.site},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return done, Path(source["copy"])
+
+    def assert_copied(self, way, paths, text):
+        done, copy = self.fetch(way, paths)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(done.stdout.split(), [self.git("rev-parse", "HEAD")])
+        self.assertEqual((copy / "docs/page").read_text(), f"{text} docs/page\n")
+        self.assertEqual((copy / "other").exists(), not paths)
+        # The cleaner takes the first address as the one that the user gave.
+        config = (copy / ".git/config").read_text()
+        first = re.search(r"(?m)^\s*url = (.+)$", config)[1]
+        self.assertEqual(first, f"http://docs.example.invalid/{way}docs.git")
+
+    def address(self, *args):
+        """Return what the option --address prints, and where."""
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = docs_sources.main([*args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_option_address_prints_only_where_a_repository_is(self):
+        there = f"{self.site}/docs.git\n"
+        for way in ("", "old/", "old/old/"):
+            found = self.address("--address", f"{self.site}/{way}docs.git")
+            self.assertEqual(found, (0, there, ""))
+        code, out, err = self.address("--address", f"{self.site}/old/inside/docs.git")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("address of this computer", err)
+        for location in ("-x", "--upload-pack=x", "http://-x/", "x@example.com:y", ""):
+            with self.subTest(location=location):
+                code, out, err = self.address(f"--address={location}")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("not a valid web address", err)
+        self.assertEqual(self.inside(), [])
+
+    def test_only_the_command_for_a_web_address_asks_first(self):
+        for address in ("git@example.com:team/docs.git", f"file://{self.served}"):
+            source = self.source("git", address)
+            docs_sources.add_fetch_command(source, self.repo, self.home)
+            self.assertIn(" origin HEAD ", source["fetch_command"])
+            self.assertNotIn("--address", source["fetch_command"])
+            self.assertNotIn("source", source["fetch_command"])
+        source = self.source("git", "HTTPS://example.com/docs.git")
+        docs_sources.add_fetch_command(source, self.repo, self.home)
+        self.assertIn(" source HEAD ", source["fetch_command"])
+
+    def test_the_command_copies_a_repository_that_moved(self):
+        for way in ("", "old/", "old/old/"):
+            for number, paths in enumerate(([], ["docs"])):
+                with self.subTest(way=way, paths=paths):
+                    self.assert_copied(way, paths, "Hello")
+                    self.save(f"Later {way}{number}")
+                    self.assert_copied(way, paths, f"Later {way}{number}")
+                    self.save("Hello")
+
+    def test_a_sign_of_the_shell_in_an_address_stays_as_it_is(self):
+        (self.served.parent / "d*.git").symlink_to(self.served)
+        folder = self.tmp / "files/http:/docs.example.invalid"
+        folder.mkdir(parents=True)
+        (folder / "docs.git").write_text("Like the address, seen from the copy.")
+        self.save("Hello")
+        for _ in range(2):
+            done, copy = self.fetch("", name="d*.git")
+            self.assertEqual(done.returncode, 0, done.stderr)
+        config = (copy / ".git/config").read_text()
+        self.assertEqual(config.count("url = http://docs.example.invalid/d*.git\n"), 2)
+
+    def test_the_command_renews_a_copy_of_the_older_command(self):
+        for way in ("", "old/"):
+            for paths in ([], ["docs"]):
+                with self.subTest(way=way, paths=paths):
+                    source = self.source(
+                        *("git", f"http://docs.example.invalid/{way}docs.git"),
+                        **({"paths": paths} if paths else {}),
+                    )
+                    docs_sources.add_fetch_command(source, self.repo, self.home)
+                    copy = Path(source["copy"])
+                    chosen = copy / ".git/info/sparse-checkout"
+                    chosen.parent.mkdir(parents=True)
+                    chosen.write_text("/docs\n" if paths else "/*\n")
+                    small = ["--filter=blob:none"] if paths else []
+                    for args in (
+                        ["init", "-q"],
+                        ["config", "remote.origin.url", source["location"]],
+                        ["config", "core.sparseCheckout", "true"],
+                        ["config", "core.sparseCheckoutCone", "false"],
+                        ["fetch", "-q", "--depth", "1", *small, "origin", "HEAD"],
+                        ["checkout", "-qf", "FETCH_HEAD"],
+                    ):
+                        subprocess.run(
+                            ["git", *args],
+                            cwd=copy,
+                            env=os.environ | {"http_proxy": self.site},
+                            capture_output=True,
+                            check=True,
+                        )
+                    self.assertEqual((copy / "other").exists(), not paths)
+                    self.save("New")
+                    self.assert_copied(way, paths, "New")
+                    self.save("Hello")
+
+    def test_the_command_for_a_copy_does_not_lead_to_this_computer(self):
+        for way in ("inside/", "old/inside/", "chain/"):
+            with self.subTest(way=way):
+                done, copy = self.fetch(way)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn("leads to an address of this computer", done.stderr)
+                self.assertFalse(copy.exists())
+                self.assertEqual(self.inside(), [])
+        # Git asks once for the commit, and with `paths` once more for the files.
+        for way, paths in (("later/", []), ("later/", ["docs"]), ("later2/", ["docs"])):
+            with self.subTest(way=way, paths=paths):
+                self.pages.asked.clear()
+                done, copy = self.fetch(way, paths)
+                self.assertEqual(self.inside(), [])
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse((copy / "docs/page").exists())
+                fetched = (copy / ".git/FETCH_HEAD").read_text()
+                self.assertEqual(bool(fetched), way == "later2/")
 
 
 class CheckOptionTests(SourceCase):

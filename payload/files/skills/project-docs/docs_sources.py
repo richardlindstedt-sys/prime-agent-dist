@@ -5,7 +5,8 @@ Stdlib only. Supports the legacy single-source config file and the
 multi-source config file, with repo-local config overriding the global one.
 It reads configuration files, turns copied GitHub and GitLab links into Git
 sources and checks whether local sources exist. It does not read the documentation
-itself. Only `--check` uses the network: it contacts each source once.
+itself. Only two options use the network: `--check` contacts each source once, and
+`--address` asks where one repository is now.
 """
 
 from __future__ import annotations
@@ -25,19 +26,22 @@ import socket
 import subprocess
 import sys
 import threading
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
+from functools import cache
 from itertools import islice, pairwise
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
 CONFIG = Path(".prime/agent/docs-source.json")
-SEARCH = Path(__file__).resolve().with_name("docs_search.py")
+SCRIPT = Path(__file__).resolve()
+SEARCH = SCRIPT.with_name("docs_search.py")
 ALLOWED_TYPES = ("git", "url", "path")
 LEGACY_TYPES = ("git", "url", "path", "unset")
 SOURCE_KEYS = (
@@ -125,9 +129,20 @@ FILE_ADDRESS = (
     "skill, section 3)"
 )
 ASK_FIRST = (OUTSIDE, BARE, NEARBY, FILE_ADDRESS)
-NEARBY_NAMES = ("localhost", "metadata.google.internal")
-# Metadata services that are no loopback or link-local address: Alibaba, AWS over IPv6.
-NEARBY_ADDRESSES = ("100.100.100.200", "fd00:ec2::254")
+# Systems have more names for this computer: Debian ip6-, Fedora 4 and 6, systemd _.
+NEARBY_NAMES = (
+    *("localhost", "localhost4", "localhost6", "localhost.localdomain"),
+    *("localhost4.localdomain4", "localhost6.localdomain6"),
+    *("ip6-localhost", "ip6-loopback", "_outbound"),
+    *("metadata.google.internal", "metadata.goog", "metadata"),
+    *("instance-data", "instance-data.ec2.internal"),
+)
+# Metadata services that are no loopback or link-local address: Alibaba, Azure, then AWS
+# (also for its containers) and Google over IPv6.
+NEARBY_ADDRESSES = (
+    *("100.100.100.200", "168.63.129.16"),
+    *("fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254"),
+)
 NOT_FOR_GIT = (
     "auth_env is only used for websites; a private Git repository uses the login of "
     "Git (SSH, gh or a credential helper)"
@@ -412,7 +427,11 @@ def _host(location: str) -> str:
     except ValueError:
         return ""
     host = parts.hostname or ""
-    return "" if host.startswith("-") or re.search(r"\s", host) else host
+    # An encoded sign can be a ":" with a port behind it, which only Python's web
+    # client would see. A % begins the zone of an IPv6 address.
+    signs = unquote("".join(re.findall(r"%[0-7][0-9a-f]", host, re.I)))
+    odd = re.search(r"[^\w.%-]", signs) or re.search(r"\s", unquote(host))
+    return "" if odd or host.startswith("-") else host
 
 
 def _address_problem(source: dict[str, Any]) -> str | None:
@@ -496,13 +515,14 @@ def _nearby(location: str) -> bool:
     host = _host(location)
     if not host and SCP_RE.fullmatch(location):
         host = location.partition(":")[0].rpartition("@")[2]
-    with suppress(UnicodeError):  # as _ascii_url asks for it, such as a circled letter
-        host = unquote(host).encode("idna").decode("ascii")
-    host = host.lower().rstrip(".")
-    if host in NEARBY_NAMES or host.endswith(".localhost"):
+    # Python and Git turn a circled letter into a plain one and leave out signs that
+    # nobody sees, each by its own list. So nothing but ASCII counts here.
+    host = unicodedata.normalize("NFKC", unquote(host)).replace("\u3002", ".")
+    host = host.encode("ascii", "ignore").decode().lower().rstrip(".")
+    if host in NEARBY_NAMES or host.endswith((".localhost", ".localhost.localdomain")):
         return True
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(host.partition("%")[0])  # without its zone
     except ValueError:
         if not re.fullmatch(r"[0-9a-fx.]+", host):
             return False
@@ -742,6 +762,26 @@ def _git_copy(
     return copy_folder(home, location, ref, *paths), paths
 
 
+def _steps_for_the_web(location: str) -> tuple[list[str], list[str]]:
+    """Return the steps that find a repository of the web, and those that note it.
+
+    Git would follow a redirect to this computer. So --address finds where the
+    repository is now, and Git stays there, also when it gets files later. The cleaner
+    knows a copy by its first address, so `origin` keeps the one that the user gave.
+    """
+    address = _quote("python3", str(SCRIPT), "--address", location)
+    return [
+        "set -f",  # $u cannot have double quotes, and a * in it is no pattern
+        f"u=$({address})",
+    ], [
+        "git config remote.source.url $u",
+        "git config http.followRedirects false",
+        # In a copy of an older version, Git would first ask the old address.
+        "(git config --unset-all remote.origin.promisor; true)",
+        "(git config --unset-all remote.origin.partialclonefilter; true)",
+    ]
+
+
 def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
     """Add the folder that keeps a copy of a remote source, and the command for it.
 
@@ -777,14 +817,18 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
                 break
     source["copy"] = copy
     key = f"project.{project_of(start)}.read"
+    web = re.match(r"https?://", location, re.I)
+    find, note = _steps_for_the_web(location) if web else ([], [])
     patterns = [f"/{path}" for path in paths] or ["/*"]
     patterns = "; ".join(_quote("echo", pattern) for pattern in patterns)
     steps = [
+        *find,
         _quote("mkdir", "-p", source["copy"]),
         _quote("cd", source["copy"]),
         "git init -q",
         "mkdir -p .git/info",
         _quote("git", "config", "remote.origin.url", location),
+        *note,
         _quote("git", "config", key) + " $(date +%s)",
         "git config core.sparseCheckout true",
         "git config core.sparseCheckoutCone false",
@@ -792,7 +836,7 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
         _quote(
             *("git", "fetch", "-q", "--depth", "1"),
             *["--filter=blob:none"] * bool(paths),
-            *("origin", ref),
+            *("source" if web else "origin", ref),
         ),
         "git checkout -qf FETCH_HEAD",
         "git config copy.fetched $(date +%s)",
@@ -982,9 +1026,50 @@ def _move_to_ref(source: dict[str, Any], refs: dict[str, str]) -> None:
             return
 
 
+class NotNearby(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but not from elsewhere to an address of this computer."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if not _host(newurl):  # http.client could read it otherwise than _nearby
+            raise CheckError("not read: it leads to an address that is not well-formed")
+        if _nearby(newurl) and not _nearby(req.full_url):
+            raise CheckError(
+                "not read: it leads to an address of this computer or of its cloud host"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Git follows the first redirect of a server to any address.
+NO_REDIRECT = ("-c", "http.followRedirects=false")
+
+
+@cache
+def git_address(location: str) -> str:
+    """Return where Git finds a repository that moved, for use with NO_REDIRECT.
+
+    Such as http instead of https, a new name, or .git at the end of the address.
+    """
+    address = _run_git("ls-remote", "--get-url", "--", location).stdout.strip()
+    if not re.match(r"https?://", address, re.I) or "?" in address:
+        return location
+    wanted = "/info/refs?service=git-upload-pack"
+    try:
+        url = _ascii_url(address).rstrip("/")
+        final = _get_in_time(url + wanted, URL_SECONDS)[1]
+    except urllib.error.HTTPError as exc:  # such as 401, for which Git has a login
+        final = exc.url  # also a file: address, to which urllib did not go
+        exc.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return location  # Git can have other settings, such as a proxy
+    web = re.match(r"https?://", final, re.I)
+    moved = web and final.endswith(wanted) and final != url + wanted
+    return final.removesuffix(wanted) if moved else location
+
+
 def _check_git(source: dict[str, Any]) -> None:
-    location = source.get("path") or source["location"].strip()
-    proc = _run_git("ls-remote", "--", location, GIT_SSH_COMMAND=_ssh_command())
+    location = source.get("path") or git_address(source["location"].strip())
+    listing = (*NO_REDIRECT, "ls-remote", "--", location)
+    proc = _run_git(*listing, GIT_SSH_COMMAND=_ssh_command())
     if proc.returncode:
         message = _git_message(proc.stderr)
         raise CheckError(f"repository not found or no access: {message}")
@@ -1035,7 +1120,7 @@ def web_opener(
 
 def _get(url: str) -> tuple[str, str, bytes]:
     """Return the content type, the final address and the first bytes of a page."""
-    opener = web_opener(urllib.request.HTTPRedirectHandler)
+    opener = web_opener(NotNearby)
     request = urllib.request.Request(  # noqa: S310 - the opener has no other schemes
         url, headers={"User-Agent": "project-docs-check"}
     )
@@ -1065,7 +1150,7 @@ def _page_list(page: str) -> str | None:
         except urllib.error.HTTPError as exc:
             exc.close()
             continue
-        except (OSError, ValueError, http.client.HTTPException):
+        except (CheckError, OSError, ValueError, http.client.HTTPException):
             continue
         text = content_type in ("text/plain", "text/markdown")
         same = urlsplit(final).hostname == urlsplit(page).hostname
@@ -1119,6 +1204,18 @@ def check_source(source: dict[str, Any]) -> None:
     source["problem"] = problem
 
 
+def _print_address(location: str) -> int:
+    """Print where Git finds a repository now, or on stderr why it must not go there."""
+    try:
+        if problem := _address_problem({"type": "url", "location": location}):
+            raise CheckError(problem)
+        print(git_address(location))
+    except CheckError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Resolve project documentation sources."
@@ -1144,7 +1241,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also contact each Git and URL source once and report whether it answers",
     )
+    parser.add_argument(
+        "--address",
+        metavar="LOCATION",
+        help="Only print where the Git repository of a web address is now",
+    )
     args = parser.parse_args(argv)
+    if args.address is not None:
+        return _print_address(args.address.strip())
     repo_root = Path(args.repo) if args.repo is not None else Path.cwd()
     result = resolve_sources(repo_root, home=args.home)
     if args.check and result["sources"]:

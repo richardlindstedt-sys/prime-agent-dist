@@ -1256,9 +1256,11 @@ class SetupTest(PipelineTest):
             table["format and strict rules"], ("biome ci --error-on-warnings .", "fast")
         )
         self.assertEqual(
-            table["linter"], ("oxlint --type-aware --deny-warnings", "fast")
+            table["linter"],
+            ("oxlint --type-aware --deny-warnings --ignore-pattern .prime/", "fast"),
         )
-        self.assertEqual(table["tests"], ('vitest run --exclude "e2e/**"', "fast"))
+        tests = 'vitest run --exclude "e2e/**" --exclude ".prime/**"'
+        self.assertEqual(table["tests"], (tests, "fast"))
         self.assertEqual(table["lock file"], ("npm ci --dry-run", "fast"))
         self.assertEqual(table["build"], ("npm run build", "full"))
         self.assertEqual(table["browser tests"], ("playwright test", "last"))
@@ -1521,7 +1523,8 @@ class SetupTest(PipelineTest):
             self.table()["strict rules"][0], "biome ci --error-on-warnings ."
         )
         self.assertIn(
-            "`node_modules/.bin/prettier --write .` corrects the format", text
+            "`node_modules/.bin/prettier --write . '!**/.prime/**'` corrects the format",
+            text,
         )
 
     def test_the_test_runner_of_node(self) -> None:
@@ -1595,7 +1598,7 @@ class SetupTest(PipelineTest):
         self.assertEqual(self.read("scripts/check.sh"), check)
         self.assertIn("add to scripts/check.sh what it does not run yet:", text)
         self.assertIn("- format and strict rules: `biome ci", text)
-        self.assertIn("- linter: `oxlint --type-aware --deny-warnings`", text)
+        self.assertIn("- linter: `oxlint --type-aware --deny-warnings ", text)
         self.assertIn("- unused files and packages: `knip", text)  # only installed
         self.assertNotIn("- tests: ", text)
         self.assertNotIn("- types: ", text)
@@ -1613,7 +1616,8 @@ class SetupTest(PipelineTest):
         self.assertEqual(
             self.commands(),
             ["ruff format --check .", "ruff check .", "mypy .", "pytest"]
-            + ["deptry . --ignore DEP002,DEP003", "uv lock --check"]
+            + ["deptry . --ignore DEP002,DEP003 --extend-exclude '\\.prime/'"]
+            + ["uv lock --check"]
             + [command for command, _ in TEXT_ROWS.values()],
         )
         self.assertEqual(self.table()["packages"][1], "full")
@@ -1686,11 +1690,11 @@ class SetupTest(PipelineTest):
         self.assertEqual(
             self.commands(),
             [
-                "poetry run black --check .",
-                "poetry run flake8 .",
+                "poetry run black --check . --extend-exclude '/\\.prime/'",
+                "poetry run flake8 . --extend-exclude .prime",
                 "poetry run pyright",
                 "poetry run python -m unittest discover -s tests",
-                "poetry run deptry . --ignore DEP002,DEP003",
+                "poetry run deptry . --ignore DEP002,DEP003 --extend-exclude '\\.prime/'",
                 "poetry check --lock",
                 *(command for command, _ in TEXT_ROWS.values()),
             ],
@@ -1995,8 +1999,8 @@ class SetupTest(PipelineTest):
         text = self.setup_text()
         self.assertNotIn("format the old code", text)
         self.assertIn(
-            '`node_modules/.bin/eslint --suppress-all .` after each rule at "warn" is '
-            'set to "error"',
+            "`node_modules/.bin/eslint --suppress-all . --ignore-pattern .prime/` after "
+            'each rule at "warn" is set to "error"',
             text,
         )
         # What it asks for comes before the check that needs it.
@@ -2053,7 +2057,12 @@ class SetupTest(PipelineTest):
             ({"test": "jest --coverage"}, {"jest": "30"}, "tests", "jest --coverage"),
             ({"test": "ng test"}, {"vitest": "4"}, "tests", "npm run test"),
             ({"test": "CI=1 jest"}, {"jest": "30"}, "tests", "npm run test"),
-            ({"test": "jest --watch"}, {"jest": "30"}, "tests", "jest"),
+            (
+                {"test": "jest --watch"},
+                {"jest": "30"},
+                "tests",
+                r"jest '^(?!(?:.*/)?\.prime/)'",
+            ),
             (
                 {"check": "svelte-kit sync && svelte-check"},
                 {"svelte-check": "4", "svelte": "5"},
@@ -2162,7 +2171,9 @@ class SetupTest(PipelineTest):
         own = '[project]\nname = "shop"\n\n[tool.ty]\n'
         self.write(PROJECTS[PYTHON] | {"pyproject.toml": own})
         self.setup_text()
-        self.assertEqual(self.table()["types"][0], "ty check --error-on-warning")
+        self.assertEqual(
+            self.table()["types"][0], "ty check --error-on-warning --exclude .prime/"
+        )
         self.assertIn('"RUF006", "ANN"]', self.read("pyproject.toml"))
 
     def test_what_the_tools_that_are_there_change(self) -> None:
@@ -2182,11 +2193,16 @@ class SetupTest(PipelineTest):
         )
         self.setup_text()
         table = self.table()
-        self.assertEqual(table["tests"][0], 'vitest run --exclude "tests/e2e/**"')
+        self.assertEqual(
+            table["tests"][0],
+            'vitest run --exclude "tests/e2e/**" --exclude ".prime/**"',
+        )
         # Two linters can look for different mistakes.
         commands = self.commands()
-        self.assertIn("oxlint --type-aware --deny-warnings", commands)
-        self.assertIn("eslint --max-warnings 0 .", commands)
+        self.assertIn(
+            "oxlint --type-aware --deny-warnings --ignore-pattern .prime/", commands
+        )
+        self.assertIn("eslint --max-warnings 0 . --ignore-pattern .prime/", commands)
         # Ruff only formats here, and a Poetry project with .venv needs no `poetry run`.
         root = self.root = self.temp / "python"
         own = '[tool.poetry]\nname = "shop"\n'
@@ -2933,6 +2949,351 @@ class SetupTest(PipelineTest):
         done = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("windows.txt:1: trailing whitespace.", done.stdout)
+
+    def test_the_tools_leave_out_the_skills_from_elsewhere(self) -> None:
+        packages = dict.fromkeys(["eslint", "prettier", "jest"], "1")
+        manifest = {"package.json": json.dumps({"devDependencies": packages})}
+        lock = {"package-lock.json": "{}", "src/a.ts": "export const a = 1;\n"}
+        self.write(manifest | lock)
+        text = self.setup_text()
+        table = self.table()
+        out = "--ignore-pattern .prime/"
+        self.assertEqual(table["linter"][0], f"eslint --max-warnings 0 . {out}")
+        self.assertEqual(table["format"][0], "prettier --check . '!**/.prime/**'")
+        self.assertEqual(table["tests"][0], r"jest '^(?!(?:.*/)?\.prime/)'")
+        kinds = {".prime/**": ["files", "unlisted", "unresolved"]}
+        self.assertEqual(json.loads(self.read("knip.json")), {"ignoreIssues": kinds})
+        self.assertIn(
+            "!.prime", json.loads(self.read("biome.json"))["files"]["includes"]
+        )
+        self.assertNotIn(".prime to", text)
+        # Only the root has the folder .prime.
+        self.root = self.temp / "nested"
+        nested = {f"web/{name}": text for name, text in (manifest | lock).items()}
+        self.write(nested | {"web/biome.json": "{}\n"})
+        text = self.setup_text()
+        commands = self.commands()
+        for command in ("eslint --max-warnings 0 .", "prettier --check .", "jest"):
+            self.assertIn(command, commands)
+        self.assertFalse((self.root / "web/knip.json").exists())
+        self.assertNotIn("!.prime", text)
+
+    def test_the_option_that_leaves_out_skills_replaces_no_setting(self) -> None:
+        tools = "black>=1", "flake8>=1", "pylint>=1", "deptry>=1"
+        project = f'[project]\nname = "shop"\ndependencies = {json.dumps(tools)}\n'
+        # Settings of the same name that belong to other tools.
+        project += '\n[tool.ruff]\nextend-exclude = ["old"]\nlint.ignore = ["S"]\n'
+        lock = {"uv.lock": "version = 1\n", "app.py": "A = 1\n"}
+        self.write(lock | {"pyproject.toml": project})
+        self.assertNotIn("add .prime", self.setup_text())
+        options = {
+            "black --check .": r"--extend-exclude '/\.prime/'",
+            "flake8 .": "--extend-exclude .prime",
+            "pylint --recursive=y .": "--ignore .prime",
+            "deptry .": r"--extend-exclude '\.prime/'",
+        }
+        commands = self.commands()
+        for command, option in options.items():
+            self.assertIn(f"{command} {option}", commands)
+        self.root = self.temp / "settings"
+        project += (
+            "\n[tool.black]\ntarget-version = [\n  'py311'\n]\nextend-exclude = 'old'\n"
+        )
+        project += '\n[tool.deptry]\nextend_exclude = ["old"]\n'
+        self.write(lock | {"pyproject.toml": project})
+        self.write({".flake8": "[flake8]\nextend_exclude = old\n"})
+        self.write({".pylintrc": "[MASTER]\nignore=CVS\n"})
+        text = self.setup_text()
+        commands = self.commands()
+        for command in options:
+            self.assertIn(command, commands)
+        line = "add .prime, where skills from elsewhere are, to "
+        for hint in (
+            "`extend-exclude` of black",
+            "`extend-exclude` of flake8",
+            "`ignore` of pylint",
+            "`extend_exclude` of deptry",
+        ):
+            self.assertEqual(text.count(line + hint), 1, hint)
+        # With the folder in the settings there is nothing left to do.
+        self.write({"pyproject.toml": project.replace("old", "(old|.prime)")})
+        text = self.setup_text()
+        self.assertNotIn("of black", text)
+        self.assertNotIn("of deptry", text)
+
+    def test_a_setting_that_replaces_the_default_of_pytest_and_pyright(self) -> None:
+        """They leave out folders with a dot until the project names its own ones."""
+        tools = 'dependencies = ["pytest", "pyright"]\n'
+        project = f'[project]\nname = "shop"\n{tools}\n[tool.other]\nexclude = ["x"]\n'
+        lock = {"uv.lock": "version = 1\n", "app.py": "A = 1\n"}
+        line = 'add "**/.*" to `exclude` of pyright'
+        pytest = "[tool.pytest.ini_options]\nnorecursedirs = "
+        pyright = '[tool.pyright]\ntypeCheckingMode = "strict"\nexclude = '
+        for number, (more, command, hint) in enumerate(
+            (
+                ("", "pytest", False),
+                (f'{pytest}["build", "dist"]\n', "pytest --ignore .prime", False),
+                (f'{pytest}[\n  "build",\n  ".*",\n]\n', "pytest", False),
+                (f'{pyright}["build", "**/a"]\n', "pytest", True),
+                (f'{pyright}["build", "**/.*"]\n', "pytest", False),
+                (f'{pyright}["build"]\ninclude = ["shop"]\n', "pytest", False),
+                (f'{pyright}["build"]\ninclude = ["."]\n', "pytest", True),
+                (f'{pyright}["build", ".prime"]\n', "pytest", False),
+            )
+        ):
+            with self.subTest(more=more):
+                self.root = self.temp / f"case-{number}"
+                self.write(lock | {"pyproject.toml": f"{project}\n{more}"})
+                text = self.setup_text()
+                self.assertIn(command, self.commands())
+                self.assertEqual(line in text, hint, text)
+        self.root = self.temp / "files"
+        ini, own = "[pytest]\nnorecursedirs = build dist\n", '{"exclude": ["build"]}\n'
+        self.write(lock | {"pyproject.toml": project, "pytest.ini": ini})
+        self.write({"pyrightconfig.json": own})
+        self.assertIn(line, self.setup_text())
+        self.assertIn("pytest --ignore .prime", self.commands())
+
+    def test_ruff_gets_a_line_for_each_installed_skill(self) -> None:
+        """`ruff format .` would change them, and then they count as the project's own."""
+        folder = ".prime/agent/skills/forms"
+        project = '[project]\nname = "shop"\n\n[tool.ruff]\nextend-exclude = [%s]\n'
+        files = {f"{folder}/run.py": "x=1\n", f"{folder}/SKILL.md": "Do.\n"}
+        self.write({"uv.lock": "version = 1\n", "app.py": "A = 1\n"})
+        self.write(files)
+        self.record(files)
+        line = f"add {folder} to `extend-exclude` of Ruff"
+        for words, there in (
+            ('"old"', True),
+            (f'"{folder}-2"', True),
+            (f'"{folder}"', False),
+            ('".prime"', False),
+            ('".prime/agent/skills/**"', False),
+            # Tables of other tools and rules, which leave nothing out for Ruff.
+            ('"old"]\n[tool.ty.src]\nexclude = [".prime/"', True),
+            ('"old"]\n[tool.ruff.lint.per-file-ignores]\n".prime/**" = ["ALL"', True),
+        ):
+            with self.subTest(words=words):
+                self.write({"pyproject.toml": project % words})
+                self.assertEqual(line in self.setup_text(), there)
+        # In a project with old code, before the step that formats it.
+        self.root = self.temp / "old"
+        self.write({"uv.lock": "version = 1\n", "app.py": "A=1\n", **files})
+        self.write({"pyproject.toml": '[project]\nname = "shop"\n'})
+        self.record(files)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old")
+        text = self.setup_text()
+        self.assertLess(text.index(line), text.index("format the old code once"))
+
+    def test_settings_of_knip_and_biome_that_are_there_get_a_hint(self) -> None:
+        knip = '"ignoreIssues": {".prime/**": ["files", "unlisted", "unresolved"]}'
+        biome = '"files": {"includes": ["**", "!.prime"]}'
+        lock = {"package-lock.json": "{}", "a.ts": "export const a = 1;\n"}
+        self.write(lock | {"knip.config.ts": "export default {};\n"})
+        # Biome only formats here.
+        self.write({"biome.json": '{"linter": {"enabled": false}}\n'})
+        data = {
+            "scripts": {"lint": "standard"},
+            "devDependencies": {"@biomejs/biome": "2"},
+        }
+        self.write({"package.json": json.dumps(data)})
+        text = self.setup_text()
+        self.assertIn(f"add to knip.config.ts: {knip}\n", text)
+        self.assertIn(f"add to biome.json: {biome}\n", text)
+        self.assertFalse((self.root / "knip.json").exists())
+        self.root = self.temp / "package"
+        self.write(lock | {"package.json": '{"knip": {"entry": ["a.ts"]}}'})
+        self.assertIn(f'add to "knip" in package.json: {knip}\n', self.setup_text())
+        self.assertFalse((self.root / "knip.json").exists())
+        self.write({"package.json": '{"knip": {"ignore": [".prime/**"]}}'})
+        self.assertNotIn('add to "knip"', self.setup_text())
+
+    def test_playwright_without_a_folder_of_tests_leaves_out_skills(self) -> None:
+        data = {"devDependencies": {"@playwright/test": "1"}}
+        self.write({"package.json": json.dumps(data), "a.ts": "export const a = 1;\n"})
+        config = "export default { retries: 0 };\n"
+        for text, command in (
+            (config, r"playwright test '^(?!(?:.*/)?\.prime/)'"),
+            ('export default { testDir: "e2e" };\n', "playwright test"),
+        ):
+            with self.subTest(text):
+                (self.root / "scripts/check").unlink(missing_ok=True)
+                self.write({"playwright.config.ts": text})
+                self.setup_text()
+                self.assertEqual(self.table()["browser tests"][0], command)
+
+    def test_an_older_row_without_the_option_is_not_missing(self) -> None:
+        inner = {f"client/{name}": text for name, text in self.web.items()}
+        outer = {"package.json": '{"type": "module"}', "package-lock.json": "{}"}
+        self.write(inner | outer | {"src/server.ts": "export const a = 1;\n"})
+        self.setup_text()
+        check = self.read("scripts/check")
+        old = check.replace(r" --exclude \".prime/**\"", "")
+        old = old.replace(" --ignore-pattern .prime/", "")
+        self.assertNotEqual(old, check)
+        for text in (check, old):
+            self.write({"scripts/check": text})
+            self.assertNotIn("what it does not run yet", self.setup_text())
+
+    def install(self, files: dict[str, str], folder: str = "skills/forms") -> list[str]:
+        """Files of a skill from elsewhere, as project_sources.py keeps them."""
+        files = {f".prime/agent/{folder}/{n}": text for n, text in files.items()}
+        self.write(files)
+        self.record(files)
+        return list(files)
+
+    def record(self, files: dict[str, str]) -> None:
+        """The record of installed files with these contents."""
+        hashes = {
+            name: {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+            for name, text in files.items()
+        }
+        self.write({".prime/agent/project-sources.json": json.dumps({"files": hashes})})
+
+    def programs(self, table: str = "") -> list[dict]:
+        """The names in scripts/check with this table, and in scripts/check_text.py."""
+        found = []
+        for name, text in (
+            ("check", pipeline.CHECK.replace("@CHECKS@", table)),
+            ("check_text.py", pipeline.TEXT),
+        ):
+            file = self.root / "scripts" / name
+            found.append({"__name__": name, "__file__": str(file)})
+            exec(text, found[-1])  # our own template
+        return found
+
+    def assert_installed(self, names: list[str]) -> None:
+        """Both files that setup writes see exactly these as installed and unchanged."""
+        for program in self.programs():
+            with self.subTest(program=program["__name__"]):
+                self.assertEqual(program["installed"](), set(names))
+
+    def test_installed_files_count_only_while_nobody_changed_them(self) -> None:
+        texts = {"SKILL.md": "a\nb\n", "gone.md": "x\n", "changed.md": "x\n"}
+        same, gone, changed = self.install(texts)
+        self.assert_installed([same, gone, changed])
+        (self.root / gone).unlink()
+        self.write({changed: "y\n"})
+        # Git can write the line ends of Windows.
+        (self.root / same).write_bytes(b"a\r\nb\r\n")
+        self.assert_installed([same])
+        texts = {"a-0123456789ab.txt": "MIT License  \n\n"}
+        self.assert_installed(self.install(texts, "licenses"))
+
+    def test_the_record_hides_no_other_files(self) -> None:
+        skills = ".prime/agent/skills"
+        names = [
+            "src/app.py",
+            f"{skills}/../../../src/app.py",
+            f"{skills}/linked.py",
+            f"{skills}/linked/app.py",
+            f"{skills}/no\0name.py",
+        ]
+        own = f"{skills}/own/run.py"
+        self.write({"src/app.py": "x\n", own: ""})
+        (self.root / skills / "linked.py").symlink_to(self.root / "src/app.py")
+        (self.root / skills / "linked").symlink_to(self.root / "src")
+        # What is no file has no content, and neither does an empty one.
+        self.record(dict.fromkeys(names, "x\n") | {f"{skills}/own": "", own: ""})
+        self.assert_installed([own])
+        deep = '{"files": ' + "[" * 200_000 + "]" * 200_000 + "}"
+        self.write({".prime/agent/project-sources.json": deep})
+        self.assert_installed([])
+
+    def test_text_check_leaves_the_license_of_a_skill_as_it_is(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT, "README.md": "# Shop\n"})
+        self.git("init", "-q")
+        texts = {"a-0123456789ab.txt": "MIT License  \n\n"}
+        [name] = self.install(texts, "licenses")
+        self.git("add", "-A")
+        command = [sys.executable, "-B", "scripts/check_text.py", "whitespace"]
+        options: dict = {"cwd": self.root, "capture_output": True, "text": True}
+        done = subprocess.run(command, check=False, **options)
+        self.assertEqual(done.stdout, "no trailing whitespace\n")
+        self.assertEqual(done.returncode, 0)
+        self.write({name: "MIT License, changed  \n\n"})
+        self.git("add", "-A")
+        done = subprocess.run(command, check=False, **options)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(f"{name}:1: trailing whitespace.", done.stdout)
+
+    def test_text_check_leaves_installed_skills_as_they_are(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT, "README.md": "# Shop\n"})
+        self.git("init", "-q")
+        names = self.install({"SKILL.md": "See [it](gone.md).  \n", "a[1].md": "x  \n"})
+        self.git("add", "-A")
+
+        def check(job: str) -> tuple[int, str]:
+            command = [sys.executable, "-B", "scripts/check_text.py", job]
+            done = subprocess.run(
+                command, cwd=self.root, capture_output=True, text=True
+            )
+            return done.returncode, done.stdout + done.stderr
+
+        self.assertEqual(check("links"), (0, "no broken links\n"))
+        self.assertEqual(check("whitespace"), (0, "no trailing whitespace\n"))
+        # A changed one belongs to the project, and so does each file of its own.
+        self.write({names[0]: "See [this](gone.md).  \n", "own.md": "[a](b.md)  \n"})
+        self.git("add", "-A")
+        code, text = check("links")
+        self.assertEqual((code, text.count("is not there")), (1, 2), text)
+        code, text = check("whitespace")
+        self.assertEqual((code, text.count("trailing whitespace.")), (1, 2), text)
+        self.assertNotIn("a[1].md", text)
+        # The record names no other files, and a damaged one names none.
+        same = {"sha256": hashlib.sha256(b"[a](b.md)  \n").hexdigest()}
+        for record in ({"files": {"own.md": same}}, {"files": [1]}, []):
+            self.write({".prime/agent/project-sources.json": json.dumps(record)})
+            self.assertIn("own.md:1", check("links")[1])
+
+    def test_check_leaves_installed_scripts_as_they_are(self) -> None:
+        rows = [
+            ("shell", "echo {*.sh}", "FAST"),
+            ("lint", ".venv/bin/ruff check .", "FAST"),
+            ("format", "ruff format --check .", "FAST"),
+            ("other", "echo ruff", "FAST"),
+        ]
+        table = "".join(f'    ("{n}", {c!r}, {level}),\n' for n, c, level in rows)
+        own = {"own.sh": "true\n", ".prime/agent/skills/mine/run.py": "x\n"}
+        self.write(own)
+        self.git("init", "-q")
+        files = {"a[1].py": "x\n", "b.sh": "x\n", "ruff.toml": "x\n", "c.py": "x\n"}
+        names = self.install(files)
+        check = self.programs(table)[0]
+
+        def words() -> list[list[str]]:
+            return [check["expand"](command, "") for _, command, _ in rows]
+
+        # The whole folder: Ruff would also read the settings there.
+        out = ["--extend-exclude", ".prime/agent/skills/forms"]
+        shell, lint, layout, other = words()
+        self.assertEqual(shell, ["echo", "own.sh"])
+        self.assertEqual(lint, [".venv/bin/ruff", "check", ".", *out])
+        self.assertEqual(layout, ["ruff", "format", "--check", ".", *out])
+        self.assertEqual(other, ["echo", "ruff"])
+        (self.root / names[3]).unlink()
+        self.assertEqual(words()[1][3:], out)
+        # With another file in it, only the installed ones, each as a pattern.
+        self.write({".prime/agent/skills/forms/own.py": "x\n"})
+        out = ["--extend-exclude", ".prime/agent/skills/forms/a?1?.py"]
+        self.assertEqual(words()[1][3:], out)
+        self.write({name: "changed\n" for name in names})
+        shell, lint, *_ = words()
+        self.assertEqual(shell, ["echo", names[1], "own.sh"])
+        self.assertEqual(lint, [".venv/bin/ruff", "check", "."])
+        # The record names no files of the project.
+        self.record(own)
+        self.assertEqual(words()[0], ["echo", names[1], "own.sh"])
+
+    def test_check_leaves_installed_scripts_out_without_git(self) -> None:
+        names = self.install({"a.py": "x\n", "b.py": "x\n"})
+        expand = self.programs()[0]["expand"]
+        out = ["--extend-exclude", ".prime/agent/skills/forms"]
+        self.assertEqual(expand("ruff check .", "")[3:], out)
+        self.write({names[1]: "changed\n"})
+        self.assertEqual(expand("ruff check .", "")[3:], [out[0], names[0]])
 
     def test_text_check_links_not_in_footnotes_and_code(self) -> None:
         self.write({"scripts/check_text.py": pipeline.TEXT})

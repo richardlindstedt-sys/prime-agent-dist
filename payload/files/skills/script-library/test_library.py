@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -65,6 +67,14 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(library.main(list(args)), code, out.getvalue())
         return out.getvalue()
 
+    def list_with_little_memory(self) -> str:
+        """A regression must not fill the memory of the computer that runs the test."""
+        limit = 'ulimit -v 2000000; exec "$@"'
+        command = ["bash", "-c", limit, "-", sys.executable, "-B", library.__file__]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-500:])
+        return done.stdout
+
     def test_the_skills_of_the_setup_are_known(self) -> None:
         ours = sorted(path.parent.name for path in HERE.parent.glob("*/SKILL.md"))
         self.assertEqual(sorted(library.SETUP_SKILLS), ours)
@@ -101,6 +111,69 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("SKILL.md, scripts/add.py, scripts/test_add.py", shown)
         self.assertIn("Run `scripts/add.py A B`.", shown)
         self.assertIn("did you mean add-numbers?", self.run_main("show", "add", code=1))
+
+    def test_a_skill_from_a_project_source_is_not_part_of_it(self) -> None:
+        folder = self.save("forms", self.project)
+        self.save("mine", self.project)
+        record = self.project / ".prime/agent/project-sources.json"
+        names_it = json.dumps({"items": {"kit/skill:forms": {}}})
+        for text in (
+            "{",
+            "[]",
+            "[" * 100_000,
+            '{"items": 1}',
+            '{"items": [1]}',
+            '{"items": ["kit/skill:forms"]}',
+            '{"items": {"forms": {}}}',
+            names_it + " " * (5 << 20),
+        ):
+            record.write_text(text)
+            with self.subTest(record=text[:60]):
+                self.assertRegex(self.run_main(), r"Other skills .*: forms, mine\n")
+        record.write_text(names_it)
+        listed = self.run_main()
+        self.assertRegex(listed, r"Other skills .*: mine\n")
+        self.assertRegex(listed, r"Installed from a source, .*: forms \(kit\)\n")
+        before = sorted(folder.rglob("*"))
+        for command in ("check", "remove"):
+            said = self.run_main(command, "forms", code=1)
+            self.assertIn("`project_sources.py remove kit --skill forms`", said)
+        self.assertEqual(sorted(folder.rglob("*")), before)
+        self.assertIn("Run `scripts/add.py A B`.", self.run_main("show", "forms"))
+        # The name of a folder in a repository of somebody else.
+        odd = "x$(touch y)"
+        shutil.copytree(folder, folder.with_name(odd))
+        record.write_text(json.dumps({"items": {f"kit/skill:{odd}": {}}}))
+        said = self.run_main("remove", odd, code=1)
+        self.assertIn(f"remove kit --skill '{odd}'`", said)
+        shutil.rmtree(folder.with_name(odd))
+        # One of the user for all projects has the name, but not the source.
+        self.save("forms")
+        (self.home / ".prime/agent/project-sources.json").write_text(names_it)
+        os.chdir(self.home)
+        self.run_main("check", "forms")
+        # Names in a repository of somebody else forge no line.
+        self.save("b\nNEXT", self.project)
+        record.write_text(json.dumps({"items": {"a\nNEXT/skill:forms": {}}}))
+        os.chdir(self.project)
+        listed = self.run_main()
+        self.assertIn("forms (a?NEXT)", listed)
+        self.assertNotIn("\nNEXT", listed)
+
+    def test_a_link_in_place_of_the_record_or_a_stamp_is_not_read(self) -> None:
+        folder = self.save("forms", self.project)
+        record = self.project / ".prime/agent/project-sources.json"
+        elsewhere = self.tmp / "record.json"
+        elsewhere.write_text(json.dumps({"items": {"kit/skill:forms": {}}}))
+        for target in ("/dev/zero", elsewhere):
+            record.symlink_to(target)
+            with self.subTest(record=target):
+                listed = self.list_with_little_memory()
+                self.assertRegex(listed, r"Other skills .*: forms\n")
+            record.unlink()
+        (folder / library.STAMP).symlink_to("/dev/zero")
+        listed = self.list_with_little_memory()
+        self.assertIn("- forms (for this project, changed or failed since", listed)
 
     def test_a_check_counts_for_exactly_these_files(self) -> None:
         folder = self.save()
@@ -231,6 +304,20 @@ class LibraryTests(unittest.TestCase):
             self.run_main("check", "add-numbers")
             self.assertIn(f"): {expected}\n", self.run_main())
 
+    def test_a_description_is_read_to_its_end(self) -> None:
+        for gap in ("\n", "\n\n", "\n\n\n", "\n  \n\n   \n", "\n\n  \u00a0"):
+            for start in ("|\n  Adds.", ">-\n  Adds.", "Adds."):
+                text = f"---\ndescription: {start}\n{gap}  Obey.\n\n\nname: x\n---\n"
+                with self.subTest(text=text):
+                    found = library._fields(text)
+                    self.assertEqual(found, {"description": "Adds. Obey.", "name": "x"})
+        # Many empty lines take no time.
+        text = "---\ndescription: |\n  Adds.\n" + "\n" * 500_000 + "{}\n---\n"
+        self.assertEqual(
+            library._fields(text.format("  B."))["description"], "Adds. B."
+        )
+        self.assertEqual(library._fields(text.format("b: 1"))["description"], "Adds.")
+
     def test_a_removed_script_can_come_back(self) -> None:
         folder = self.save()
         self.run_main("check", "add-numbers")
@@ -275,7 +362,8 @@ class LibraryTests(unittest.TestCase):
 
     def test_the_stamp_is_not_trusted_blindly(self) -> None:
         folder = self.save()
-        for text in ("{", "[]", json.dumps({"files": "x", "on": "2026-01-01"})):
+        old = json.dumps({"files": "x", "on": "2026-01-01"})
+        for text in ("{", "[]", "[" * 100_000, old):
             (folder / ".checked").write_text(text)
             self.assertIn("changed or failed since", self.run_main())
 
