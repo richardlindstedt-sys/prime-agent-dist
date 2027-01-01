@@ -592,7 +592,7 @@ class CopyTests(Parts):
         self.git(kit, "init", "-q")
         self.git(kit, "add", "src/form/form.ts")
         output = self.ok("look", str(kit), "--find", "form")
-        self.assertNotIn("build", output)
+        self.assertNotIn("build/form.js", output)
         output = self.ok("add", str(kit), "--copy", "src/form=src/form")
         self.assertEqual(
             re.findall(r"new: (\S+)", output), ["src/form/form.ts", "src/form/new.ts"]
@@ -1010,7 +1010,7 @@ class PlaceTests(Parts):
         self.ok("look", KIT)
         output = self.stops("add", KIT, "--component", "one")
         self.assertIn("the component one is installed already, from commit", output)
-        self.assertIn("take it out first: remove kit --component one", output)
+        self.assertIn(" kit --component one`", output)
 
     def test_a_project_with_its_parts_in_a_package(self) -> None:
         self.parts |= {
@@ -1339,7 +1339,7 @@ class PlaceTests(Parts):
             self.assertIn(
                 f"the component {name} is installed already, from com", output
             )
-            self.assertIn(f"remove kit --component {name}", output)
+            self.assertIn(f" kit --component {name}`", output)
 
     def test_an_app_of_nx(self) -> None:
         self.source()
@@ -2135,6 +2135,73 @@ class ImportTests(unittest.TestCase):
             '/* @import "./x.css"; */\n/*\n@import "./y.css";\n*/\n@import "./a.css";'
         )
         self.assertEqual(self.specs("a.css", sheet), ["./a.css"])
+
+    def test_the_spellings_of_a_style_import(self) -> None:
+        """Each of them loads the sheet, in a style sheet, in markup and in the text of a
+        script, so none of them may stay out of a plan."""
+        far = "https://x.example/a.css"
+        cases = {
+            "minified.css": (f'.a{{}}@import"{far}";', 1),
+            "two-lines.css": (f'.a {{}}\n@import\n  "{far}";', 3),
+            "long-line.css": (f'{"a{}" * 2_000}@import "{far}";', 1),
+            "list.scss": (f'\n@import "a",\n  "{far}";', 3),
+            "script.tsx": (f'\nconst G = g`\n@import "{far}";`', 3),
+            "url.ts": (f"const G = g`@import url({far});`", 1),
+            "long-script.js": (f'{"a();" * 2_000}g`@import "{far}"`', 1),
+            "page.mdx": (f'<style>{{`@import "{far}";`}}</style>', 1),
+            "minified.vue": (f'<p/>\n<style>@import"{far}";</style>', 2),
+            "two-lines.svelte": (f'<style>\n@import\n"{far}";\n</style>', 3),
+            "odd.css": (f'@import "{far}!{{a}}";', 1),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                rows = [
+                    row for row in components.imports_in(name, text) if row.spec != "a"
+                ]
+                self.assertEqual(rows, [components.Import(line, far, "import")])
+        # The word at the end of a comment takes nothing from the next line.
+        for note in ("before each @import", "like @plugin", "the @config"):
+            sheet = f'$a: 1; // {note}\n@import "{far}";\n'
+            self.assertEqual(self.specs("a.scss", sheet), [far])
+        self.assertEqual(self.specs("a.scss", "$a: 1; // each @import\nbody {}"), [])
+        # A sign that ends a statement can stand in an address.
+        font = "https://fonts.example/css2?family=Inter:wght@400"
+        for first in (f'"{font};700"', f"url('{font};700')", f"url({font};700)"):
+            sheet = f"@import {first}, 'b/x.css',\n  \"c/x.css\";"
+            self.assertEqual(self.specs("a.scss", sheet), [font, "b/x.css", "c/x.css"])
+        # An entry can have spaces in its brackets, conditions and a comment.
+        for first in (
+            'url( "a/x.css" )',
+            '"a/x.css" layer(base)',
+            '"a/x.css" supports(display: grid) screen and (min-width: 9px)',
+            '"a/x.css" supports(not ((display: grid) or (gap: 1px)))',
+            '"a/x.css" print',
+        ):
+            sheet = f'@import {first}, // it\'s "one"\n  \'b/x.css\', "c/x.css";'
+            with self.subTest(first):
+                rows = components.imports_in("a.scss", sheet)
+                self.assertEqual(
+                    [(row.line, row.spec) for row in rows],
+                    [(1, "a/x.css"), (2, "b/x.css"), (2, "c/x.css")],
+                )
+        # Less has options before the address.
+        for options in ("(reference)", " (css, optional) "):
+            sheet = f'@import{options}"pkg/a";@import {options} url("{far}");'
+            self.assertEqual(self.specs("a.less", sheet), ["pkg/a", far])
+        # Other lists of texts are no imports.
+        self.assertEqual(
+            self.specs("a.sass", '@import "b/a"\n$fonts: "Inter", "Arial"\n'), ["b/a"]
+        )
+        script = "g`@import url('./r.css')`\nconst a = ['sm', 'md']\nconst b = ['@import', 'media', 'x']"
+        self.assertEqual(self.specs("a.tsx", script), ["./r.css"])
+        plugin = components.imports_in("a.css", '@plugin"some-plugin";@use"b"')
+        self.assertEqual([row.how for row in plugin], ["plugin", "use"])
+        script = "// @import 'x'\n@Dec() import('y'); const a = 'the @import rule', url = url('z')"
+        self.assertEqual(self.specs("a.ts", script), ["y"])
+        self.assertEqual(
+            self.specs("a.ts", f'{"a();" * 2_000}import "npm:b@1"'), ["npm:b@1"]
+        )
+        self.assertEqual(self.specs("a.py", f"import b{' ' * 6_000}"), ["b"])
 
     def test_mocks_and_the_tags_of_vue(self) -> None:
         text = (

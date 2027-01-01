@@ -22,6 +22,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -40,7 +41,8 @@ AGENT = ".prime/agent"
 RECORD = f"{AGENT}/project-sources.json"
 SKILL_FOLDER = f"{AGENT}/skills"
 LICENSE_FOLDER = f"{AGENT}/licenses"
-STAGE = f"{AGENT}/.project-sources"  # only there while a command writes
+STAGE = f"{AGENT}/.project-sources.part"  # only there while a command writes
+OLD_STAGE = f"{AGENT}/.project-sources"  # a folder, as older versions made it
 MAX_FILE = 1 << 20
 MAX_FILES = 200
 MAX_TOTAL = 10 << 20
@@ -57,6 +59,9 @@ LICENSE_PATH_RE = re.compile(
     re.escape(LICENSE_FOLDER) + r"/[A-Za-z0-9][\w.-]*-[0-9a-f]{12}\.txt"
 )
 LICENSE_RE = re.compile(r"(?:licen[sc]e|copying|unlicense)(?:[.-][\w.-]+)?", re.I)
+YEARS_RE = re.compile(
+    r"\b(?:19|20)\d\d\b(?:\s*(?:[-\u2013,]|to)\s*(?:(?:19|20)\d\d|present)\b)*"
+)
 NO_LICENSE_RE = re.compile(r".+\.(?:\w*py|[cm]?[jt]sx?|go|rs|sh|rb|java|json|ya?ml)")
 LICENSES = (
     ("AGPL", r"GNU AFFERO GENERAL PUBLIC"),
@@ -328,6 +333,12 @@ def licenses_near(names: Iterable[str], folder: str) -> list[str]:
     return []
 
 
+def terms_of(data: bytes) -> str:
+    """What a license says, without its years, as a short mark."""
+    text = YEARS_RE.sub("", data.decode("utf-8", "replace"))
+    return hash_of(" ".join(text.casefold().split()).encode())
+
+
 def license_title(text: str) -> str:
     """The usual name of a license, or nothing when the text is another one."""
     line = " ".join(text.split())
@@ -337,12 +348,17 @@ def license_title(text: str) -> str:
     return title
 
 
-def _objects(folder: Path, option: str, names: list[str]) -> bytes:
+def plain_environment() -> dict[str, str]:
+    """The environment without what points Git to a repository, and without a way to get
+    anything from elsewhere."""
     drop = docs_sources.REPOSITORY_ENV
-    env = {k: v for k, v in os.environ.items() if k not in drop}
+    return {**{k: v for k, v in os.environ.items() if k not in drop}, **OFFLINE}
+
+
+def _objects(folder: Path, option: str, names: list[str]) -> bytes:
     done = subprocess.run(  # noqa: S603 - fixed read-only git command, no shell
         ["git", "-C", str(folder), "cat-file", option],  # noqa: S607
-        env={**env, **OFFLINE},
+        env=plain_environment(),
         input="".join(f"{name}\n" for name in names).encode(),
         capture_output=True,
         timeout=60,
@@ -792,6 +808,15 @@ def _may_own(key: str, path: str) -> bool:
     return inner != path and not _is_left_out(inner)
 
 
+def _are_words(asked: object, folder: object) -> bool:
+    """Whether these can be the words that led to an item."""
+    if not isinstance(asked, dict):
+        return False
+    texts = [folder, *(value for name, value in asked.items() if name != "copy")]
+    copy = asked.get("copy", [])
+    return isinstance(copy, list) and all(isinstance(x, str) for x in (*texts, *copy))
+
+
 def _damage(data: Any) -> str:
     """What is wrong with the content of a record, or nothing."""
     if not isinstance(data, dict):
@@ -814,6 +839,8 @@ def _damage(data: Any) -> str:
             or not all(isinstance(need, str) for need in needs)
         ):
             return f"it does not say what {quoted(key, 80)} needs"
+        if not _are_words(about.get("asked", {}), about.get("folder", "")):
+            return f"it does not say what led to {quoted(key, 80)}"
     for path, about in files.items():
         owners = about.get("owners") if isinstance(about, dict) else None
         if not isinstance(owners, list) or not owners:
@@ -854,10 +881,12 @@ def load(root: Path) -> Record:
         if CONFLICT_RE.search(text):
             raise Problem(
                 f"{RECORD} has the conflict marks of a merge, so nothing was changed. "
-                "Take the record of one side as a whole, `git checkout --ours -- "
-                f"{RECORD}` or --theirs, and merge the other files like any code. What "
-                "only the other side had installed is then not in the record any more: "
-                "keep its files as the project's own, or delete them and install it again"
+                "Edit it: keep the entries of both sides, under items and under files. "
+                "Differ only the owners of a file? Keep the owners of both sides. Has an "
+                "item another commit, or a file another sha256? Take the entry of the side "
+                "with the older commit: with it, no change of the user gets lost. Merge "
+                "the other files like any code, then run `update`: it names what does not "
+                "fit"
             ) from None
         damage = "it cannot be read"
     if damage:
@@ -891,6 +920,9 @@ def locked(root: Path) -> Generator[None, None, None]:
     handle = os.open(folder, os.O_RDONLY)
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
+        for left in (STAGE, OLD_STAGE):  # a run was killed, and no other one writes now
+            check_way(root, left)
+            _clear(root / left)
         yield
     finally:
         os.close(handle)
@@ -904,7 +936,7 @@ def _stage(root: Path) -> Generator[Path, None, None]:
     """The name of a file beside the targets, under which each of them is written before
     it moves to its place. A run that is killed after the last move leaves nothing."""
     check_way(root, STAGE)
-    _clear(root / STAGE)  # a run was killed
+    _clear(root / STAGE)
     try:
         yield root / STAGE
     finally:
@@ -912,7 +944,7 @@ def _stage(root: Path) -> Generator[Path, None, None]:
 
 
 def _clear(stage: Path) -> None:
-    if stage.is_dir():  # as older versions of this setup made it
+    if stage.is_dir() and not stage.is_symlink():
         shutil.rmtree(stage)
     stage.unlink(missing_ok=True)
 
@@ -982,8 +1014,7 @@ def _check_free(root: Path, key: str, record: Record) -> None:
             raise Problem(
                 f"the skill {skill_of(key)} is installed already from the source "
                 f"{source_of(other)}. Ask the user which one they want. For this one, "
-                f"take the other out first: `remove {source_of(other)} --skill "
-                f"{skill_of(key)}`"
+                f"take the other out first: `{command_for(root, 'remove', other)}`"
             )
     folder, name = root / SKILL_FOLDER, skill_of(key)
     check_way(root, f"{SKILL_FOLDER}/{name}")
@@ -1000,12 +1031,35 @@ def _check_free(root: Path, key: str, record: Record) -> None:
             )
 
 
-def installed_already(key: str, about: dict[str, Any]) -> str:
+def same_about(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Whether two entries are about the same state of an item. The words that led to it
+    do not count: an older version of this setup did not write them down."""
+    words = ("asked", "folder")
+    first, second = (
+        {k: v for k, v in x.items() if k not in words} for x in (one, other)
+    )
+    return first == second
+
+
+def command_for(root: Path, action: str, key: str) -> str:
+    """A command about an installed item, for the folder in which the shell stands."""
     option, _, name = key.partition("/")[2].partition(":")
+    here = docs_sources._git_root(Path.cwd())
+    repo = (
+        []
+        if os.path.realpath(here) == os.path.realpath(root)
+        else ["--repo", str(root)]
+    )
+    script = str(Path(__file__).resolve().with_name("project_sources.py"))
+    words = [action, *repo, source_of(key), f"--{option}", name]
+    return shlex.join(["python3", script, *words])
+
+
+def installed_already(root: Path, key: str, about: dict[str, Any]) -> str:
     return (
         f"{words_of(key)} is installed already, from commit "
-        f"{quoted(about['commit'][:19])[1:-1]}. To replace it, take it out first: remove "
-        f"{source_of(key)} --{option} {name}"
+        f"{quoted(about['commit'][:19])[1:-1]}. This says what is new, and keeps what was "
+        f"changed here: `{command_for(root, 'update', key)}`"
     )
 
 
@@ -1015,10 +1069,10 @@ def _check_installed(root: Path, before: Record, item: Item) -> None:
     files = {path: before.files[path]["sha256"] for path in before.owned(item.key)}
     new = {path: file.sha256 for path, file in item.files.items()}
     same = files == new
-    if old != item.about or not same:
+    if not same_about(old, item.about) or not same:
         place = ("location", "commit")
         if not same and [old[k] for k in place] == [item.about[k] for k in place]:
-            code = [path for path in files if not _is_license(path)]
+            code = [path for path in files if not is_license(path)]
             if component_of(item.key) and files.keys() != new.keys() and code:
                 raise Problem(
                     f"{what} is in this project already, from this commit, with "
@@ -1030,7 +1084,7 @@ def _check_installed(root: Path, before: Record, item: Item) -> None:
                 "content there: somebody changed the record or the files. Compare "
                 f"them with the source before you use {what}"
             )
-        raise Problem(installed_already(item.key, old))
+        raise Problem(installed_already(root, item.key, old))
     states = {path: state_of(root, path, sha256) for path, sha256 in files.items()}
     if component_of(item.key) and "gone" in states.values():
         return  # a run that was killed goes on, whatever somebody adapted since
@@ -1056,7 +1110,7 @@ def plan_install(root: Path, items: list[Item], answers: list[Any]) -> Plan:
             _check_installed(root, before, item)
         else:
             _check_free(root, item.key, before)
-        after.items[item.key] = item.about
+            after.items[item.key] = item.about
         for path, file in item.files.items():
             check_way(root, path)
             entry = after.files.get(path)
@@ -1117,7 +1171,7 @@ LICENSE_STAYED = (  # nothing says which files these were
 )
 
 
-def _is_license(path: str) -> bool:
+def is_license(path: str) -> bool:
     base = posixpath.basename(path)
     named = LICENSE_RE.fullmatch(base) and not NO_LICENSE_RE.fullmatch(base.lower())
     return bool(named) or path.startswith(f"{LICENSE_FOLDER}/")
@@ -1150,8 +1204,8 @@ def plan_removal(root: Path, keys: list[str], keep: bool = False) -> Plan:
         del after.items[key]
         mine = before.owned(key)
         left = [p for p in mine if fates[p] in (CHANGED, OWN, NOT_COPIED)]
-        if not all(map(_is_license, left)):
-            for path in filter(_is_license, mine):
+        if not all(map(is_license, left)):
+            for path in filter(is_license, mine):
                 if fates[path] not in (CHANGED, OWN, "already gone"):
                     fates[path] = LICENSE_STAYS
                     if path in after.files:  # for the removal of its other owners
@@ -1192,17 +1246,17 @@ def take_out(root: Path, plan: Plan) -> dict[str, str]:
     before = plan.before.files
     kept: dict[str, str] = {}
     need: set[str] = set()  # the items whose license stays
-    for path in sorted(plan.fates, key=_is_license):  # the licenses last
+    for path in sorted(plan.fates, key=is_license):  # the licenses last
         if plan.fates[path] != "delete":
             continue
         owners = {*before[path]["owners"]}
-        if _is_license(path) and need & owners:
+        if is_license(path) and need & owners:
             kept[path] = LICENSE_STAYS
             continue
         check_way(root, path)
         if state_of(root, path, before[path]["sha256"]) == "changed":
             kept[path] = CHANGED
-            need |= owners if not _is_license(path) else set()
+            need |= owners if not is_license(path) else set()
             continue
         # First what Python made from it: after a stop, nothing would lead there.
         made = (root / path).parent / "__pycache__"

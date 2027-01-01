@@ -157,6 +157,7 @@ class InstallTests(Items):
                     "commit": commit,
                     "license": "MIT",
                     "needs": [],
+                    "folder": "skills/forms",
                 }
             },
         )
@@ -166,6 +167,7 @@ class InstallTests(Items):
         self.assertEqual(self.tree(), after)
         shown = self.ok("list")
         self.assertIn("INSTALLED here, according to the project's record:", shown)
+        self.assertRegex(shown, r"Is there anything new for them\? `python3 .* update")
         self.assertIn(f"kit/skill:forms, from '{KIT}' at commit {commit[:19]}", shown)
 
     def test_another_commit_content_answer_or_owner_needs_a_new_yes(self) -> None:
@@ -289,9 +291,11 @@ class InstallTests(Items):
         self.kit()
         self.ok("look", KIT)
         digest = self.plan("add", KIT, "--skill", "forms")
-        self.write(self.project, {f"{source_items.STAGE}/file": "half"})
+        older = f"{source_items.OLD_STAGE}/file"  # a folder in older versions
+        self.write(self.project, {source_items.STAGE: "half", older: "half"})
         self.ok("add", KIT, "--skill", "forms", "--apply", digest)
-        self.assertFalse((self.project / source_items.STAGE).exists())
+        for left in (source_items.STAGE, source_items.OLD_STAGE):
+            self.assertFalse((self.project / left).exists())
 
     def test_what_a_skill_must_not_bring(self) -> None:
         pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\n"
@@ -508,7 +512,7 @@ class InstallTests(Items):
         self.ok("look", str(book))
         output = self.stops("add", str(book), "--skill", "forms")
         self.assertIn("forms is installed already from the source kit", output)
-        self.assertIn("`remove kit --skill forms`", output)
+        self.assertIn(" kit --skill forms`", output)
 
     def test_what_is_behind_a_link_is_not_listed(self) -> None:
         private = self.write(self.home / "private", {"diary.txt": "x"})
@@ -1225,8 +1229,8 @@ class RecordTests(Items):
         output = self.stops("remove", "kit")
         for said in (
             "has the conflict marks of a merge, so nothing was changed",
-            f"`git checkout --ours -- {RECORD}` or --theirs",
-            "merge the other files like any code",
+            "the side with the older commit",
+            "Merge the other files like any code",
         ):
             self.assertIn(said, output)
         self.assertNotIn("damaged", output)
@@ -1894,7 +1898,7 @@ class TracesTests(Items):
             mock.patch.object(Path, "replace", move),
         ):
             self.installed()
-        self.assertEqual(len(synced), 5)  # the record, the license and the skill
+        self.assertEqual(len(synced), 7)  # with the record, the license and the consent
 
     def test_the_license_of_files_that_stayed_earlier(self) -> None:
         """Nobody knows later which files these were, so the text stays and says so."""

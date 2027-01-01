@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import zipfile
+from asyncio import run
 from contextlib import redirect_stdout
 from datetime import date
 from email.message import Message
@@ -1120,6 +1121,106 @@ class CopyTests(Case):
         with mock.patch.dict(os.environ, PATH=f"{program.parent}:{os.environ['PATH']}"):
             out = self.run_main("walrus")
         self.assertIn(f"rules.pdf page 1\n   {base}/d/rules.pdf\n", out)
+
+
+class GuideTests(unittest.TestCase):
+    """The recipe of SKILL.md for a site that needs a browser, with a server that answers
+    as scrapling does."""
+
+    PAGES = {
+        "/docs/": "[One](one) [Top](#top) [Shop](/shop) [Far](https://b.example/docs/)",
+        "/docs/one": "[Two](/docs/two#part) [Back](/docs/)",
+        "/docs/two": "[Three](three) ![Plan](<plan.png>)",
+        "/docs/three": "the end",
+    }
+
+    LEADS: dict[str, str] = {}  # an address that leads to another one
+
+    def crawl(
+        self, below: str = "https://a.example/docs/", **limits: int
+    ) -> tuple[dict[str, str], list[str]]:
+        guide = Path(__file__).with_name("SKILL.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"```python\n(.*?)```", guide, re.S)
+        recipe = next(block for block in blocks if "async def crawl" in block)
+        self.calls: list[str] = []
+        known: dict[str, object] = {"mcp": self}
+        exec(recipe.partition("\nfound, left =")[0], known)  # noqa: S102
+        start = "https://a.example/docs/"
+        with mock.patch("asyncio.sleep", self.sleep):
+            return run(known["crawl"](start, below, **limits))  # type: ignore[operator]
+
+    async def sleep(self, seconds: float) -> None:
+        self.calls.append(f"wait {seconds}")
+
+    async def call_tool(self, server: str, tool: str, words: dict[str, str]) -> object:
+        self.assertEqual(server, "scrapling")
+        self.calls.append(tool)
+        if tool == "browser_open":
+            return {"session_id": "s1", "session_type": "stealthy"}
+        self.assertEqual(words["session_id"], "s1")
+        if tool == "close_session":
+            if self.fails == "all":
+                raise RuntimeError("the browser is gone")
+            return {"session_id": "s1"}
+        if words["url"].endswith(self.fails):
+            raise RuntimeError("the page cannot be read")
+        text = self.PAGES.get(words["url"].removeprefix("https://a.example"), "")
+        where = self.LEADS.get(words["url"], words["url"])
+        return {"status": 200 if text else 404, "content": [text], "url": where}
+
+    fails = "nothing"
+
+    def test_it_follows_the_links_below_the_address_once_each(self) -> None:
+        found, left = self.crawl()
+        pages = [url.removeprefix("https://a.example/docs/") for url in found]
+        self.assertEqual(pages, ["", "one", "two", "three", "plan.png"])
+        one = "https://a.example/docs/one"
+        self.assertTrue(found[one].startswith(f"200 {one}\n[Two]"))
+        self.assertTrue(found["https://a.example/docs/plan.png"].startswith("404"))
+        self.assertEqual(left, [])
+        self.assertEqual(self.calls.count("wait 1"), 4)
+        self.assertEqual(
+            (self.calls[0], self.calls[-1]), ("browser_open", "close_session")
+        )
+
+    def test_it_says_what_it_did_not_read(self) -> None:
+        found, left = self.crawl(pages=2)
+        self.assertEqual((len(found), left), (2, ["https://a.example/docs/two"]))
+
+    def test_it_stays_below_the_address(self) -> None:
+        """Also when the address has no slash at its end."""
+        others = ("example.evil.example/p", "example@evil.example/q", "example/docs-x")
+        links = " ".join(f"[x](https://a.{other})" for other in others)
+        self.PAGES = {"/docs/": f"[One](one) {links}", "/docs/one": "the end"}
+        for below in ("https://a.example/docs", "https://a.example/docs/"):
+            found, left = self.crawl(below)
+            names = [url.removeprefix("https://a.example") for url in found]
+            self.assertEqual((names, left), (["/docs/", "/docs/one"], []))
+
+    def test_it_says_where_a_page_really_is(self) -> None:
+        self.LEADS = {"https://a.example/docs/one": "https://b.example/login"}
+        found, _ = self.crawl()
+        first = found["https://a.example/docs/one"].partition("\n")[0]
+        self.assertEqual(first, "200 https://b.example/login")
+
+    def test_an_address_that_is_none_and_a_browser_that_is_gone(self) -> None:
+        self.PAGES = {
+            "/docs/": "[x](http://[your-host]:80/) [One](one)",
+            "/docs/one": "1",
+        }
+        self.fails = "all"
+        found, left = self.crawl()
+        self.assertEqual((len(found), left), (2, []))
+        self.assertEqual(self.calls[-1], "close_session")
+
+    def test_one_page_that_fails_does_not_end_it(self) -> None:
+        self.fails = "/one"
+        self.PAGES = self.PAGES | {"/docs/": "[One](one) [Two](two)"}
+        found, left = self.crawl()
+        one, two = (found[f"https://a.example/docs/{name}"] for name in ("one", "two"))
+        self.assertEqual(one, "NOT READ: the page cannot be read")
+        self.assertTrue(two.startswith("200"))
+        self.assertEqual((left, self.calls[-1]), ([], "close_session"))
 
 
 class SearchTests(Case):

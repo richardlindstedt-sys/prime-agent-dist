@@ -39,7 +39,7 @@ import time
 import tomllib
 import unicodedata
 from collections import Counter
-from collections.abc import Generator, Iterable, Iterator, Sized
+from collections.abc import Callable, Generator, Iterable, Iterator, Sized
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -53,6 +53,7 @@ import docs_search
 import docs_sources
 import registry
 import source_items
+import update_runs
 from docs_search import say
 from source_items import LICENSE_RE, Problem, quoted
 from source_items import git as _git
@@ -308,6 +309,7 @@ class Content:
     notes: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)  # what the look was asked for
+    is_tag: bool = False  # the version that was asked for
     all_rules: bool = False  # it is called a handbook, a style guide or the like
 
     def conventions(self) -> list[str]:
@@ -467,6 +469,8 @@ def read_repository(place: Place, store: Path, project: Path) -> Content:
     _git(store, *fetch, "--depth", "1", "--filter=blob:none", "source", ref, **ssh)
     commit = _git(store, "rev-parse", "FETCH_HEAD^{commit}").strip()
     content, blobs = Content([], where=store / "texts", commit=commit), {}
+    fetched = (store / ".git/FETCH_HEAD").read_text(encoding="utf-8", errors="replace")
+    content.is_tag = "\ttag '" in fetched.partition("\n")[0]
     for mode, blob, name in source_items.rows_of(store, commit, MAX_TREE)[0]:
         kinds = {"120000": "link", "160000": "submodule"}
         if odd := kinds.get(mode) or ("" if _is_plain(name) else "unusual name"):
@@ -1556,6 +1560,7 @@ def _look_into(store: Path, place: Place, asked_for: str | None, start: Path) ->
         "project": str(project),
         "entry": entry,
         "commit": content.commit,
+        "is_tag": content.is_tag,
         "names": content.names,
         "theirs": theirs,
         "compared": sorted(texts),
@@ -1589,12 +1594,15 @@ def look(args: argparse.Namespace, start: Path) -> int:
     content, skills, points = seen.content, seen.skills, seen.points
     show_source(place, content, skills, seen.own_skills, seen.catalogs)
     show_project(content, seen.here, seen.own)
-    record, there = _record_of(seen.here.root), {}
+    record, there, names = _record_of(seen.here.root), {}, set[str]()
     for key, about in record.items.items():
         if _item_is_at(about, place, project):
+            names.add(key.partition("/")[0])
             if name := source_items.skill_of(key):
                 there[name] = about["commit"]
             say(f"  installed from it: {_describe_item(key, about)}")
+    for name in sorted(names):
+        say(f"  Did they change? `{update_words(args)(name)}`")
     say("POINTS TO COMPARE, candidates and not yet conflicts")
     about_skills = [p for p in points if "skill" in p and p["skill"] not in there]
     show_points([p for p in points if "skill" not in p])
@@ -2126,6 +2134,32 @@ def _look_again(args: argparse.Namespace) -> str:
     return command("look", *_same_words(args))
 
 
+def update_words(args: argparse.Namespace) -> Callable[..., str]:
+    """The command `update` for this project, with more words."""
+    return lambda *words: command("update", *_in_repo(args), *words)
+
+
+def _remember(
+    root: Path, items: list[tuple[source_items.Item, list[components.Brought]]]
+) -> None:
+    """Keep on this computer that the user agreed to these items, what they bring and what
+    is written, so that an update can tell the user's changes, and may use their login. It
+    comes first: a stop later changes nothing of the yes."""
+    found = {
+        item.key: {
+            **update_runs.agreement(item.about),
+            "has": [one.kept() for one in brought],
+            "wrote": {
+                path: [update_runs.text_of(item.about["commit"], file.sha256)]
+                for path, file in item.files.items()
+            },
+        }
+        for item, brought in items
+    }
+    with suppress(Problem, OSError):  # without it, an update asks once more
+        update_runs.agree(root, found)
+
+
 def _same_words(args: argparse.Namespace) -> list[str]:
     """The words that name the same source again."""
     words = [args.location, *(("--ref", args.ref) if args.ref else ())]
@@ -2506,6 +2540,14 @@ def _chosen_skill(words: str, state: dict[str, Any], again: str) -> dict[str, st
     )
 
 
+def _version_words(state: dict[str, Any]) -> dict[str, str]:
+    """The version that the user asked for, as the record says it. A tag is meant to
+    stay, so an update has to know that it was one."""
+    ref = state["entry"].get("ref")
+    kind = {"kind": "tag"} if state.get("is_tag") else {}
+    return {"ref": ref, **kind} if ref else {}
+
+
 def _read_skill(
     place: Place, state: dict[str, Any], skill: dict[str, str], project: Path
 ) -> source_items.Selection:
@@ -2620,6 +2662,8 @@ def _place_to_install_from(args: argparse.Namespace, start: Path, root: Path) ->
         raise Problem(
             "this is the home folder; nothing is installed here, only in a project"
         )
+    record, command_ = source_items.load(root), update_words(args)
+    update_runs.check_finished(root, record, command_, locked=False)
     place = find_place(args.location, args.ref, start, config_of(start)[1])
     if reason := source_items.own_reason(
         place.folder, place.entry["location"].strip(), root
@@ -2663,6 +2707,9 @@ def add_skills(args: argparse.Namespace, start: Path) -> int:
     for skill in chosen:
         selection = _read_skill(place, state, skill, project)
         item, about = _item_of(source, location, skill, selection)
+        item.about["folder"] = skill["folder"]
+        if version := _version_words(state):
+            item.about["asked"] = version
         items.append(item)
         skills.append(about)
         selections.append(selection)
@@ -2686,6 +2733,14 @@ def add_skills(args: argparse.Namespace, start: Path) -> int:
             plan = source_items.plan_install(root, items, [*decided, sides])
             if plan.digest != args.apply:
                 raise Problem("the project changed just now; make the plan again")
+            update_runs.check_finished(root, plan.before, update_words(args))
+            _remember(
+                root,
+                [
+                    (item, components.skill_brings(item.about["license"], item.files))
+                    for item in items
+                ],
+            )
             source_items.install(root, plan)
         _show_installed(items, decided, root)
         return 0
@@ -2747,23 +2802,29 @@ def _skill_points_now(
 
 def _invisible(name: str, data: bytes) -> int:
     """How many characters of a text nobody sees, such as those that hide a text."""
+    return _unseen(name, data).total()
+
+
+def _unseen(name: str, data: bytes) -> Counter[str]:
+    """Each of these characters, with its number."""
     if not source_items.is_text(data) and kind_of(name) not in (
         "document",
         "code file",
     ):
-        return 0
+        return Counter()
     text = data.decode("utf-8", "ignore").removeprefix("\ufeff")
     joined = re.sub("(?<=[^\x00-\u2000])\u200d(?=[^\x00-\u2000])", "", text)  # emoji
-    count, before = 0, ""
+    found, before = Counter[str](), ""
     for letter in joined:
         if "\ufe00" <= letter <= "\ufe0f":  # the form of the sign before it
-            count += unicodedata.category(before or " ")[0] not in "SPN"
+            hidden = unicodedata.category(before or " ")[0] not in "SPN"
         else:
-            count += bool(HIDDEN_RE.fullmatch(letter)) or (
+            hidden = bool(HIDDEN_RE.fullmatch(letter)) or (
                 unicodedata.category(letter) in ("Cf", "Co")
             )
+        found[letter] += hidden
         before = letter
-    return count
+    return +found
 
 
 def _can_run(name: str, file: source_items.File) -> bool:
@@ -3306,6 +3367,16 @@ def add_components(args: argparse.Namespace, start: Path) -> int:
                 *(about, (source_items.load(root), packages, kits)),
             )
             answers = made.answers()
+            at = code.relative_to(root).as_posix()
+            first = _version_words(state)
+            first |= {"at": at} if at != "." else {}
+            first |= {"into": into} if into is not None else {}
+            for number, part in enumerate(made.components):
+                if part.item:
+                    part.item.about["asked"] = {
+                        **first,
+                        **_words_for(part, catalog, source, args, here, number),
+                    }
             return made, source_items.plan_install(root, made.items, answers)
 
         result, plan = make()
@@ -3321,6 +3392,10 @@ def add_components(args: argparse.Namespace, start: Path) -> int:
                 result, plan = make()
                 if plan.digest != args.apply:
                     raise Problem("the project changed just now; make the plan again")
+                update_runs.check_finished(root, plan.before, update_words(args))
+                _remember(
+                    root, [(c.item, c.brought) for c in result.components if c.item]
+                )
                 source_items.install(root, plan)
             _show_copied(args, result, folder, (root, code))
             return 0
@@ -3344,6 +3419,32 @@ def add_components(args: argparse.Namespace, start: Path) -> int:
         )
     say(*components.after_plan(result, _same_command(args), plan.digest, left))
     return 0
+
+
+def _words_for(
+    part: components.Component,
+    catalog: registry.Catalog | None,
+    source: components.Source,
+    args: argparse.Namespace,
+    here: str,
+    number: int,
+) -> dict[str, Any]:
+    """The words that led to a component, for an update of it. Places count from the root."""
+    words: dict[str, Any] = {}
+    if part.entries and catalog:
+        words = {"item": [*dict.fromkeys(args.component)][number]}
+        words["catalog"] = catalog.file
+    if args.copy and number == 0:  # as `draft` takes them
+        copies = []
+        for text in args.copy:
+            start, _, goal = text.rpartition("=")
+            start = registry.inside("", start.rstrip("/"))
+            place = registry.inside(here, goal)
+            if start in source.names and goal.endswith("/"):
+                place = f"{place}/{posixpath.basename(start)}"
+            copies.append(f"{start}={place}")
+        words["copy"] = copies
+    return words
 
 
 def _license_lines(result: components.Draft, own: bool) -> list[str]:
@@ -3481,6 +3582,11 @@ def show_list(args: argparse.Namespace, start: Path) -> int:
         for key in ("problem", "hint"):
             if key in source:
                 say(f"  {key}: {source[key]}")
+    with suppress(OSError):
+        if found := update_runs.unfinished(root, record):
+            lines = update_runs.commands_for(*found, update_words(args))
+            busy = update_runs.is_busy(root)
+            say("", *([update_runs.BUSY] if busy else lines), "")
     if record.items:
         say("INSTALLED here, according to the project's record:")
     for key, about in record.items.items():
@@ -3494,6 +3600,8 @@ def show_list(args: argparse.Namespace, start: Path) -> int:
         for state in ("changed", "gone"):
             for path in states.get(state, []):
                 say(f"    {state}: {path}")
+    if record.items:
+        say(f"  Is there anything new for them? `{update_words(args)()}`")
     if unchosen := [s for s in result["sources"] if not _is_chosen(s)]:
         _next_after_list(args, unchosen)
     return int(bool(result["errors"]))
@@ -3860,12 +3968,16 @@ def _take_out(
     """Print what goes with these items, or do it with the digest of that plan."""
     keep, skills = args.keep_files, [key for key in keys if source_items.skill_of(key)]
     before = source_items.load(root)
+    update_runs.check_finished(root, before, update_words(args), locked=False)
     plan = source_items.plan_removal(root, keys, keep)
     if args.apply == plan.digest:
         with source_items.locked(root):
             plan = source_items.plan_removal(root, keys, keep)
             if plan.digest != args.apply:
                 raise Problem("the project changed just now; make the plan again")
+            # First: a stop after the record is saved leaves the entry of the source.
+            with suppress(Problem, OSError):
+                update_runs.agree(root, {}, keys)
             plan.fates |= source_items.take_out(root, plan)
         gone = sum(fate == "delete" for fate in plan.fates.values())
         say(f"Removed {listed(keys)}: {gone} files deleted")
@@ -4099,7 +4211,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_abbrev=False,
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    names = ("look", "add", "list", "remove")
+    names = ("look", "add", "list", "update", "remove")
     options = {n: commands.add_parser(n, allow_abbrev=False) for n in names}
     for option in options.values():
         option.add_argument(
@@ -4160,6 +4272,32 @@ def main(argv: list[str] | None = None) -> int:
         options[name].add_argument(
             "--all-projects", action="store_true", help="In every project of the user"
         )
+    change = options["update"]
+    change.add_argument("name", nargs="?", help="Plan the items of this source")
+    for kind in ("skill", "component"):
+        text = f"Update only this {kind} of the source"
+        change.add_argument(f"--{kind}", action="append", default=[], help=text)
+    change.add_argument("--ref", help="Branch, tag or full commit ID to follow now")
+    change.add_argument(
+        *("--file",),
+        action="append",
+        default=[],
+        metavar="PATH=ANSWER",
+        help="mine, source or merged, for a file or a folder that a plan asks about",
+    )
+    change.add_argument(
+        "--agreed",
+        action="store_true",
+        help="The user said yes to this source on this computer",
+    )
+    change.add_argument("--apply", help="The digest of an approved plan")
+    change.add_argument(
+        "--undo",
+        nargs="?",
+        const="",
+        metavar="DIGEST",
+        help="Take an update back; without a digest, list those that can be",
+    )
     args = parser.parse_args(argv)
     if args.command == "look":  # what it keeps is private
         os.umask(0o077)
@@ -4169,10 +4307,15 @@ def main(argv: list[str] | None = None) -> int:
             raise Problem(f"there is no folder {start}")
         if args.command == "list":
             return show_list(args, start)
+        if args.command == "update":
+            import update_command  # it needs this file
+
+            return update_command.update(args, start)
         run = {"look": look, "add": add, "remove": remove}[args.command]
         return run(args, start)
     except (Problem, docs_search.CopyError, docs_sources.CheckError) as exc:
-        say(f"STOPPED: {exc}")
+        first, *more = getattr(exc, "lines", [str(exc)])
+        say(f"STOPPED: {first}", *more)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         say(f"STOPPED: {type(exc).__name__}: {exc}")
     return 1

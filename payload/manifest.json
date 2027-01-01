@@ -113,7 +113,7 @@
       "derived": true,
       "path": "files/skills/project-docs/SKILL.md",
       "role": "source",
-      "sha256": "1b6adeca9e0689828ecfba2f62771bb62bc2e75bc2179193ec2c3b5bf65a5107",
+      "sha256": "1079bdbc1df31884c58c0cc591091fc8141c22d44831740355f0478691b7a5b2",
       "source": "~/.prime/agent/skills/project-docs/SKILL.md",
       "source_sha256": "6622da56b5ae28e5d74cd609f1e2a278cf619d2cc6e90e8692441346f6527565"
     },
@@ -122,7 +122,7 @@
       "derived": true,
       "path": "files/skills/project-docs/docs_sources.py",
       "role": "source",
-      "sha256": "87d6e9066cf9219eaf4692e7c0e8aa7d11c40d889bf57576097c5409b3fb0f78",
+      "sha256": "200fdc5977c499eb982b0085beee3e403d4b5f0e9295ea9e6e94a166a0b8a62d",
       "source": "~/.prime/agent/skills/project-docs/docs_sources.py",
       "source_sha256": "8ba0f1679777585e5f0a265294e535f91920bf0a3db840dfac181c95b96d5756"
     },
@@ -144,13 +144,13 @@
     {
       "path": "files/skills/project-docs/test_docs_search.py",
       "role": "source",
-      "sha256": "e4eb485b5689ff83809b73192222533bac79c393671eb6f7f203f4d0a6410df9",
+      "sha256": "58840ad6cfb2856e452b8d0bccc2ca4acacb9732254958308fd38ae8e297fbdd",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/project_sources.py",
       "role": "source",
-      "sha256": "69a62dd5794eb977bab24057f6ef4c0f4faf3a054fcc28cc3116f32d3972664a",
+      "sha256": "b2e65002a3f3c9582454a16cffc5ef42b2930de0c5fd9b6cdcb174360fb24129",
       "source": "project-authored"
     },
     {
@@ -162,13 +162,13 @@
     {
       "path": "files/skills/project-docs/source_items.py",
       "role": "source",
-      "sha256": "ca1647f815104d1d8ab2b7f9f0ba09558791c81692c44f44d881bbc1954c03c0",
+      "sha256": "92d30321180eb18417f3efaa657b6d24320556a79f2fb3bd230e58d581b5805e",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/test_source_items.py",
       "role": "source",
-      "sha256": "99457cffe57f5fdd27a6724564d311278475312efa6158ff82c3d4dbf2e34c73",
+      "sha256": "ef59a04ec13e2fcd927e95fee467aa63224499abf830aefb7bb113b580a6834f",
       "source": "project-authored"
     },
     {
@@ -186,13 +186,61 @@
     {
       "path": "files/skills/project-docs/components.py",
       "role": "source",
-      "sha256": "a9e6aa748b0e68a6a548ac40d5fad5698c72fdd10b59f9c49bb6758d32a6540c",
+      "sha256": "566b88980e331be22247e873e563e53d15c212613f9df80ed56814d304769e38",
       "source": "project-authored"
     },
     {
       "path": "files/skills/project-docs/test_components.py",
       "role": "source",
-      "sha256": "6fcecc780d016b0a15d127dfe30509b3e3ed7c918ab05036860a90844545bb18",
+      "sha256": "648fb97a4acfad6a7dc4f6048535275bbd96e4316a90937ecfb2d270c9e14d87",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/file_fates.py",
+      "role": "source",
+      "sha256": "9b8f15b37ec2232ae1df34c41bd803a8d6f58ffde9ecc7684adecba54fff2038",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_file_fates.py",
+      "role": "source",
+      "sha256": "54c88c84563c5b42ec560acc70dc6f0a259928130dbfbcdea197d3e5017cff68",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/update_runs.py",
+      "role": "source",
+      "sha256": "83b2153dbff51cecd81cd96823fe20a4e8a6979b0428d007005caa1ffb38b1ce",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_update_runs.py",
+      "role": "source",
+      "sha256": "31518f962d9d9488245c77182fc861310585e606fa2b49787977b427d315e958",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/source_versions.py",
+      "role": "source",
+      "sha256": "025e1f72b0d81bff22a77868b6b286bc6e6f397112fa6cd4d1b2e21892f3976a",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/source_updates.py",
+      "role": "source",
+      "sha256": "d360406b40b4291ea3ce9940a9a5b8b48936054504d4c33deaec1cf48b2ec8b4",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/update_command.py",
+      "role": "source",
+      "sha256": "6f330bbd84156240d2f967e7d97aefb23247b5aa72c0890c0d59868f6ae104d9",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/project-docs/test_update_command.py",
+      "role": "source",
+      "sha256": "c59ee5fa911a177acc51e1f068716d266c16a2a8291fe5c44aed504c5444aa74",
       "source": "project-authored"
     },
     {
@@ -371,7 +419,7 @@
     {
       "path": "files/prompts/sources.md",
       "role": "source",
-      "sha256": "8807f4f830a3c67955a7bf8c51befd4e2e7f79957d8573f1cbe5c9ea706bcf61",
+      "sha256": "e828977b9df17b7114cfd576edbac1ee1d0691326acf8647703499160603b163",
       "source": "project-authored"
     },
     {

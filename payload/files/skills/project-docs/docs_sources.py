@@ -30,9 +30,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import cache
 from itertools import islice, pairwise
 from pathlib import Path
@@ -91,6 +91,7 @@ MAX_LISTED = 5000
 MAX_DESCRIPTION = 300
 MAX_EXCEPTION = 200
 UNLISTED = (".git", "node_modules", ".venv")
+LOGIN = True  # whether Git may use a login of the user
 GIT_SECONDS: int = 30
 # Git's own limit, for when this program was stopped and cannot stop Git.
 GIT_STOP_SECONDS: int = 35
@@ -969,6 +970,17 @@ def resolve_sources(
     return _result("none", None, [])
 
 
+@contextmanager
+def without_login() -> Generator[None, None, None]:
+    """Let Git ask as a stranger: with no login, key or setting of the user."""
+    global LOGIN
+    before, LOGIN = LOGIN, False
+    try:
+        yield
+    finally:
+        LOGIN = before
+
+
 def _run_git(*args: str, **settings: str) -> subprocess.CompletedProcess[str]:
     """Run Git outside every repository and without a way to ask the user."""
     if not shutil.which("git"):
@@ -982,6 +994,11 @@ def _run_git(*args: str, **settings: str) -> subprocess.CompletedProcess[str]:
         LC_ALL="C",
     )
     env.update(settings)
+    if not LOGIN:  # a helper, a key, an agent, ~/.netrc, and a setting that names one
+        for name in [n for n in env if n.startswith(("GIT_CONFIG", "SSH_"))]:
+            del env[name]
+        nobody = dict.fromkeys(("HOME", "XDG_CONFIG_HOME"), "/nonexistent")
+        env.update(nobody, GIT_SSH_COMMAND="false", GIT_CONFIG_NOSYSTEM="1")
     # With `-s KILL`, the timeout of uutils stops only Git and not its helpers.
     command = ["timeout", "-k", "1", str(GIT_STOP_SECONDS)]
     command += ["git", "-c", "credential.interactive=false", *args]

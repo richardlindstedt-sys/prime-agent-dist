@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import sys
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,7 +52,7 @@ ENDS = (
     *(f"/index{end}" for end in (*SCRIPTS, ".vue", ".svelte")),
 )
 IMPORT_RE = re.compile(
-    r"""(?:\bfrom|\bimport|\b(?:require(?:\.resolve)?|import)\s*\("""
+    r"""(?:\bfrom|(?<!@)\bimport|\b(?:require(?:\.resolve)?|import)\s*\("""
     # What a test puts in the place of a file.
     r"""|\b(?:vi|jest)\.\w{0,20}(?:[Mm]ock|Actual)\w{0,20}(?:<[^()'"]{0,200}>)?\()"""
     r"""\s*(['"])([^'"\s]{1,300})\1"""
@@ -60,11 +60,27 @@ IMPORT_RE = re.compile(
 TAG_RE = re.compile(  # of Vue, with its code in another file
     r"""<(?:script|style|template)\b[^<>]{0,300}?\ssrc=(['"])([^'"\s]{1,300})\1"""
 )
-STYLE_RE = re.compile(
-    r"""@(import|plugin|config|reference|(?:use|forward)(?=\s+['"]))\s+"""
+STYLE_RE = re.compile(  # also without a space, as in a small sheet, or on two lines
+    r"""@(import|plugin|config|reference|(?:use|forward)(?=\s*['"]))"""
+    r"""(?:\s*\([\w, ]{1,60}\)(?=\s*(?:['"]|url\()))?"""  # options of Less
+    r"""(?:[ \t]+|\s*(?=['"]|url\())"""
     r"""(?:url\(\s*)?['"]?([^'")\s;]{1,300})"""
     r"""|\b(url)\(\s*['"]?([^'")\s]{1,300})"""
 )
+CSS_RE = re.compile(  # in the text of a script, where the word alone means nothing
+    r"""@(import)\s*(?:url\(\s*['"]?|['"])([^'")\s;]{1,300})"""
+)
+A_TEXT = r"""(?:"[^"\n]*"|'[^'\n]*')"""
+A_SHEET = rf"""(?:{A_TEXT}|url\(\s{{0,99}}(?:{A_TEXT}\s{{0,99}}|[^)'"\n]{{0,999}})\))"""
+DEEP = r"\([^()\n]{0,99}\)"  # brackets in brackets, as in supports(not (display: grid))
+for _ in range(2):
+    DEEP = rf"\((?:[^()\n]|{DEEP}){{0,300}}\)"
+IN_CASE = rf"(?:[ \t]{{1,99}}(?:[\w-]{{1,99}}(?:{DEEP})?|{DEEP})){{0,9}}"
+SASS_RE = re.compile(  # several with one word, and the conditions of each
+    rf"@import\s*{A_SHEET}{IN_CASE}"
+    rf"(?:\s*,\s*(?://[^\n]{{0,999}}\n\s*)?{A_SHEET}{IN_CASE})+"
+)
+SHEET_RE = re.compile(rf"(//[^\n]*)|{A_SHEET}")
 SHEETS = ("import", "use", "forward", "reference")  # what names another style sheet
 COMMENT_RE = re.compile(  # or a text, in which the same signs mean nothing
     r"""("(?:\\.|[^"\\])*+"?|'(?:\\.|[^'\\])*+'?|`(?:\\.|[^`\\])*+`?)"""
@@ -763,7 +779,7 @@ def _without_comments(text: str) -> list[str]:
             _, ends, line = line.partition("*/")
             inside = not ends
         start = line.lstrip()
-        if len(line) > 5_000 or start.startswith(("//", "* ")):
+        if start.startswith(("//", "* ")):
             line = ""
         elif "*/" in line:
             line = COMMENT_RE.sub(lambda row: " " if row[2] else row[0], line)
@@ -773,45 +789,64 @@ def _without_comments(text: str) -> list[str]:
     return found
 
 
+def _python_imports(text: str) -> list[Import]:
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not (row := PYTHON_RE.match(line)):
+            continue
+        if row[1]:
+            inner = row[1].strip(".")
+            found += [Import(number, row[1])] if inner else []
+            texts = (row[2] or "").replace("(", " ").split(",")
+            for name in [text.split()[0] for text in texts if text.split()]:
+                if name.isidentifier():
+                    dot = "." if inner else ""
+                    found.append(Import(number, f"{row[1]}{dot}{name}", "name"))
+            if not inner and not (found and found[-1].line == number):
+                found.append(Import(number, row[1]))  # the names are below
+        else:
+            for part in (row[3] or "").split(","):
+                if part.split():
+                    found.append(Import(number, part.split()[0]))
+    return found
+
+
+def _rows_of(pattern: re.Pattern[str], code: str) -> Iterator[Import]:
+    """What the last group of each match names, which can take several lines."""
+    number, at = 1, 0
+    for row in pattern.finditer(code):
+        last = row.lastindex or 0
+        number, at = number + code.count("\n", at, row.start(last)), row.start(last)
+        yield Import(number, row[last], row[last - 1])
+
+
+def _apart(row: re.Match[str]) -> str:
+    """Several style sheets of one @import as an import each, on the lines of before."""
+    words = iter([""])
+    return SHEET_RE.sub(
+        lambda one: one[0] if one[1] else next(words, ";@import ") + one[0], row[0]
+    )
+
+
 def imports_in(name: str, text: str) -> list[Import]:
     """What a file names as an import, by a text search."""
-    end = posixpath.splitext(name)[1].lower()
-    is_python, found = end in (".py", ".pyi"), []
-    lines = text.splitlines() if is_python else _without_comments(text)
-    if end in SCRIPTS or end in MARKUP:
-        code = "\n".join(lines)  # one import can take several lines
-        for pattern in (IMPORT_RE, TAG_RE) if end in MARKUP else (IMPORT_RE,):
-            number, at = 1, 0
-            for row in pattern.finditer(code):
-                number, at = number + code.count("\n", at, row.start(2)), row.start(2)
-                found.append(Import(number, row[2]))
-    for number, line in enumerate(lines, 1):
-        if len(line) > 5_000:
-            continue
-        if end in STYLES or end in (".vue", ".svelte", ".astro"):
-            if "@import" in line:  # Sass takes several with one word
-                line = re.sub(r"""(['"])\s*,\s*(?=['"])""", r"\1;@import ", line)
-            for row in STYLE_RE.finditer(line):
-                found.append(Import(number, row[2] or row[4], row[1] or row[3]))
-        if is_python and (row := PYTHON_RE.match(line)):
-            if row[1]:
-                inner = row[1].strip(".")
-                found += [Import(number, row[1])] if inner else []
-                texts = (row[2] or "").replace("(", " ").split(",")
-                for name in [text.split()[0] for text in texts if text.split()]:
-                    if name.isidentifier():
-                        dot = "." if inner else ""
-                        found.append(Import(number, f"{row[1]}{dot}{name}", "name"))
-                if not inner and not (found and found[-1].line == number):
-                    found.append(Import(number, row[1]))  # the names are below
-            else:
-                for part in (row[3] or "").split(","):
-                    if part.split():
-                        found.append(Import(number, part.split()[0]))
-    # Of what stands in the address itself, only its kind.
+    end, found = posixpath.splitext(name)[1].lower(), []
+    if end in (".py", ".pyi"):
+        found = _python_imports(text)
+    elif end in (*SCRIPTS, *MARKUP, *STYLES):
+        code = "\n".join(_without_comments(text))
+        if end not in STYLES:
+            for pattern in (IMPORT_RE, TAG_RE) if end in MARKUP else (IMPORT_RE,):
+                found += [row._replace(how="") for row in _rows_of(pattern, code)]
+        sheet = SASS_RE.sub(_apart, code)
+        pattern = STYLE_RE if end in (*STYLES, ".vue", ".svelte", ".astro") else CSS_RE
+        found += _rows_of(pattern, sheet)
+    # Of what stands in the address itself, only its kind, and no odd sign of an address.
     short = [
         row._replace(spec=re.split(r"[^\w:/+.;=-]", row.spec)[0])
         if row.spec[:5].lower() == "data:"
+        else row._replace(spec=re.split(r"[^\w@./~#\[\]+:?&=%,-]", row.spec)[0])
+        if FAR_RE.match(row.spec)
         else row
         for row in found
     ]
@@ -858,7 +893,7 @@ class Needs:
     unknown: list[tuple[str, int, str]] = field(default_factory=list)
     here: dict[str, str] = field(default_factory=dict)  # import: file of the project
     loads: list[tuple[str, int, str]] = field(default_factory=list)  # in style sheets
-    modules: set[str] = field(default_factory=set)  # of Python
+    modules: dict[str, set[str]] = field(default_factory=dict)  # of Python: files
     unread: set[str] = field(default_factory=set)  # kinds of files
     users: dict[str, set[str]] = field(default_factory=dict)  # package: files
     at: set[str] = field(default_factory=set)  # what @/ has to stand for and does not
@@ -943,12 +978,13 @@ class Imports:
 
     def _one(self, row: Import, name: str, target: str) -> None:
         needs, spec = self.needs, row.spec
-        far = FAR_RE.match(spec)
-        inside = row.how and spec[:5].lower() == "data:"  # an image in a style sheet
-        if row.how in ("plugin", "config") or (far and not inside):
-            how = f"@{row.how}".replace("@url", "url") if row.how else "import"
-            needs.loads.append((target, row.line, f"{how} {spec}"))
-        if far or spec.startswith(("#", "/")) and not ALIAS_RE.fullmatch(spec):
+        if loaded := _loaded(row):
+            needs.loads.append((target, row.line, loaded))
+        if (
+            FAR_RE.match(spec)
+            or spec.startswith(("#", "/"))
+            and not ALIAS_RE.fullmatch(spec)
+        ):
             return
         sheet = row.how in SHEETS
         plain = row.how in (*SHEETS, "url") and "/" not in spec and "." in spec
@@ -1099,7 +1135,7 @@ class Imports:
         elif not there and not here:
             top = inner.split("/")[0]
             if top and top not in sys.stdlib_module_names:
-                needs.modules.add(top)
+                needs.modules.setdefault(top, set()).add(target)
 
 
 # --- What a command is about ----------------------------------------------------------
@@ -1117,6 +1153,7 @@ class Component:
     shared: dict[str, str] = field(default_factory=dict)  # there by these items
     notes: list[str] = field(default_factory=list)
     item: source_items.Item | None = None
+    brought: list[Brought] = field(default_factory=list)  # beside its code
 
     @property
     def new(self) -> list[str]:
@@ -1132,6 +1169,8 @@ class Draft:
     needs: Needs
     missing: dict[str, str] = field(default_factory=dict)  # packages with a version
     others: list[str] = field(default_factory=list)  # items of other places
+    # A package: the versions that its items want, when they differ by more than a step.
+    clashes: dict[str, list[str]] = field(default_factory=dict)
     twins: list[str] = field(
         default_factory=list
     )  # names that shadcn and the source have
@@ -1147,8 +1186,13 @@ class Draft:
         return [c.item for c in self.components if c.item]
 
     def answers(self) -> list[Any]:
-        """What a yes covers beside the files."""
-        return [[c.name, c.kept, c.left_out] for c in self.components]
+        """What a yes covers beside the files. A folder has no commit that stands for
+        the words of its catalog, so they are here too."""
+        rows = [
+            [c.name, c.kept, c.left_out, [one.kept() for one in c.brought]]
+            for c in self.components
+        ]
+        return [*rows, self.clashes]
 
 
 def _find_entry(catalog: Catalog, source: Source, name: str) -> Entry:
@@ -1428,7 +1472,7 @@ def _compare(
             copies = re.compile(rf"{re.escape(key)}(?:-\d+)?")
             for owner in filter(copies.fullmatch, entry["owners"] if entry else ()):
                 about = record.items[owner]
-                raise Problem(source_items.installed_already(owner, about))
+                raise Problem(source_items.installed_already(root, owner, about))
             raise Problem(
                 f"the project has {quoted(there)} already{came}, and nothing is overwritten. Does it "
                 "do what the task needs? Then use it. Otherwise choose another place, with "
@@ -1597,7 +1641,7 @@ def draft(
     result.package = package if copies and not names else ""
     for component in found:
         taken = catalog.names if catalog else ()
-        _make_item(component, source, (label, location), record, taken)
+        _make_item(component, source, (label, location), record, taken, needs)
     result.asks = _asks(result, own, [kit for kit in kits if kit not in needs.packages])
     return result
 
@@ -1612,9 +1656,14 @@ def _add_declared(result: Draft, catalog: Catalog, root: Path) -> None:
         return path in planned or (root / path).is_file()
 
     copied = {c.pieces[target].item for c in result.components for target in c.new}
+    wanted: dict[str, list[str]] = {}  # a package: each version of it
     for entry in entries:
         for name, version in entry.packages.items():
             if entry.name in copied or not entry.parts or name in needs.packages:
+                some = wanted.setdefault(name, [])
+                some += [version] * (bool(version) and version not in some)
+                if version and any(is_other(one, version) for one in some):
+                    result.clashes[name] = some
                 needs.packages[name] = version or needs.packages.get(name, "")
         for text in entry.depends:
             kind, name = catalog.meaning(text)
@@ -1629,6 +1678,162 @@ def _add_declared(result: Draft, catalog: Catalog, root: Path) -> None:
                 if not any(_leads_to(place, is_here) for place in places):
                     needs.parts[name] = ""
                     result.twins += [name] * (name in catalog.items)
+
+
+PLAIN_RE = re.compile(r"[\s\d.^~<>=|*xX,v-]+(?:-[\w.]+)?|latest|next")
+
+
+def is_plain(version: str) -> bool:
+    """Whether the words for a version lead to no other place, such as `npm:other@1`."""
+    return not version or bool(PLAIN_RE.fullmatch(version))
+
+
+def major_of(version: str) -> str:
+    found = re.search(r"\d+(?:\.\d+)?", version)
+    if not found:
+        return ""
+    first, _, second = found[0].partition(".")
+    return f"0.{second}" if first == "0" else first
+
+
+def is_other(was: str, now: str) -> bool:
+    """Whether another version of a package is a question: another major one, or words
+    that lead to another place, such as `npm:other@1` or an address, or no longer do."""
+    if was == now:
+        return False
+    if not (is_plain(was) and is_plain(now)):
+        return True
+    before, after = major_of(was), major_of(now)
+    return bool(before and after) and before != after
+
+
+BROUGHT = {
+    "license": "license {}",
+    "terms": "another text of its license",
+    "package": "package {}",
+    "odd": "{}, which is no plain package",
+    "variable": "variable {}",
+    "item": "item {}",
+    "styles": "styles of {}",
+    "module": "Python module {}",
+    "load": "{}, which loads something",
+}
+
+
+class Brought(NamedTuple):
+    """Something that a skill or component has beside its own code."""
+
+    kind: str
+    text: str
+    version: str = ""  # of a package, or a mark that tells two texts apart
+
+    def words(self) -> str:
+        package = self.kind == "package" and self.version
+        return BROUGHT[self.kind].format(
+            quoted(f"{self.text}@{self.version}" if package else self.text)
+        )
+
+    def kept(self) -> list[str]:
+        """How a computer keeps it: of a long text only the hash, so that no end is lost,
+        and of a long plain version what `is_other` looks at."""
+        version = self.version
+        if len(version) > MAX_KEPT and is_plain(version):
+            version = major_of(version)
+        return [self.kind, _kept(self.text), _kept(version)]
+
+
+MAX_KEPT = 200
+
+
+def _kept(text: str) -> str:
+    data = text.encode("utf-8", "backslashreplace")  # half a pair of UTF-16 is no text
+    if len(data) <= MAX_KEPT and not text.startswith("sha256:"):
+        return data.decode()
+    return f"sha256:{source_items.hash_of(data)}"
+
+
+def covers(known: Iterable[list[str]], one: Brought) -> bool:
+    """Whether it is among these, by the same rule that decides what an update asks."""
+    kind, text, version = one.kept()
+    return any(
+        (has[0], has[1]) == (kind, text)
+        and (
+            has[2] == version or kind == "package" and not is_other(has[2], one.version)
+        )
+        for has in known
+    )
+
+
+def _terms(titles: Iterable[str], licenses: Iterable[bytes]) -> list[Brought]:
+    found = [Brought("license", title) for title in titles]
+    return found + [Brought("terms", source_items.terms_of(data)) for data in licenses]
+
+
+def brings(
+    component: Component,
+    titles: Iterable[str],
+    licenses: Iterable[bytes],
+    source: Source,
+    needs: Needs,
+) -> list[Brought]:
+    """All that a component has beside its code, as the needs of its plan name it. This
+    computer keeps it with each yes, so that a changed record can hide nothing."""
+    found = _terms(titles, licenses)
+    # Only what the plan looks at too: a file that stays out of it was never named, and
+    # one that stays as it was changed here counts with the text that it has here.
+    new = {*component.new}
+    packages = {name: "" for name, users in needs.users.items() if users & new}
+    found += [Brought("module", n) for n, users in needs.modules.items() if users & new]
+    found += [Brought("load", text) for target, _, text in needs.loads if target in new]
+    copied = {component.pieces[target].item for target in new}
+    for entry in component.entries:
+        for name, version in entry.packages.items():
+            # Without one of its files nothing uses it, and no plan names it either.
+            if entry.name in copied or not entry.parts or name in packages:
+                packages[name] = version or packages.get(name, "")
+        found += [Brought("odd", text) for text in entry.odd]
+        found += [Brought("variable", n) for n in entry.variables if is_variable(n)]
+        found += [Brought("item", text) for text in entry.depends]
+        if entry.styles:
+            found.append(Brought("styles", entry.name, mark_of(entry.styles)))
+    versions, _ = _versions_there(source, [p.source for p in component.pieces.values()])
+    # The version that the plan names, which another item can have given.
+    versions |= {name: version for name, version in needs.packages.items() if version}
+    found += [
+        Brought("package", name, version or versions.get(name, ""))
+        for name, version in packages.items()
+    ]
+    return list(dict.fromkeys(found))
+
+
+def mark_of(styles: dict[str, Any]) -> str:
+    """Two styles are the same when their texts are: 1 is not true."""
+    return source_items.hash_of(json.dumps(styles, sort_keys=True).encode())
+
+
+def skill_brings(title: str, files: dict[str, File]) -> list[Brought]:
+    """What a skill has beside its text: its license, and what that says."""
+    texts = [f.data for path, f in files.items() if source_items.is_license(path)]
+    return list(dict.fromkeys(_terms([title], texts)))
+
+
+def came_from(component: Component) -> dict[str, str]:
+    """For each file of a component the file of the source that has its text."""
+    inside = {e.name: e.file for e in component.entries}
+    return {
+        target: inside[piece.item] if piece.part.content is not None else piece.source
+        for target, piece in component.pieces.items()
+    }
+
+
+def _loaded(row: Import) -> str:
+    """The words of an import that runs something or gets it from elsewhere."""
+    far = FAR_RE.match(row.spec)
+    inside = row.how and row.spec[:5].lower() == "data:"  # an image in a style sheet
+    if row.how not in ("plugin", "config") and (not far or inside):
+        return ""
+    how = f"@{row.how}".replace("@url", "url") if row.how else "import"
+    return f"{how} {row.spec}"
 
 
 def _uses_by_itself(component: Component) -> list[str]:
@@ -1693,17 +1898,14 @@ def _make_item(
     place: tuple[str, str],
     record: source_items.Record,
     taken: Collection[str],
+    needs: Needs,
 ) -> None:
     """What the record says about a component, with its files and its license."""
     if not component.new:
         return
     files = {target: component.pieces[target].file for target in component.new}
-    readable = {e.name: e.file for e in component.entries}
-    origin = {}
-    for target in component.new:
-        piece = component.pieces[target]
-        inside = piece.part.content is not None
-        origin[target] = readable[piece.item] if inside else piece.source
+    came = came_from(component)
+    origin = {target: came[target] for target in component.new}
     titles, texts = [], {}
     for folder in sorted({posixpath.dirname(name) or "." for name in origin.values()}):
         texts |= source.licenses(folder)
@@ -1711,12 +1913,14 @@ def _make_item(
         title = source_items.license_title(data.decode("utf-8", "replace"))
         titles.append(title or f"see {posixpath.basename(path)}")
         files[source_items.license_path(place[0], data)] = File(data)
+    titles = list(dict.fromkeys(titles)) or ["none"]
+    component.brought = brings(component, titles, texts.values(), source, needs)
     commit, notes = source.commit_of(origin.values())
     component.notes += notes
     about = {
         "location": place[1],
         "commit": commit,
-        "license": ", ".join(dict.fromkeys(titles)) or "none",
+        "license": ", ".join(titles),
         "needs": _uses_by_itself(component),
         "from": origin,
     }
@@ -1750,6 +1954,14 @@ def _package_words(packages: dict[str, str]) -> list[str]:
     ]
 
 
+def clash_words(clashes: dict[str, list[str]]) -> str:
+    words = [
+        " and ".join(quoted(f"{name}@{version}") for version in some)
+        for name, some in clashes.items()
+    ]
+    return _listed(words, 20)
+
+
 def _loading(styles: dict[str, Any]) -> list[str]:
     """What the styles of an item run or load when the project is built or shown."""
     texts: list[str] = []
@@ -1775,6 +1987,8 @@ def _asks(result: Draft, own: bool, kits: list[str]) -> list[str]:
     asks = []
     if result.missing:
         asks.append(f"{len(result.missing)} new packages")
+    if result.clashes:
+        asks.append("items that want different versions of one package")
     if result.doubtful:
         asks.append("a file that stays may not fit the new ones")
     licenses = {item.about["license"] for item in result.items}
@@ -1932,6 +2146,8 @@ def _missing_lines(result: Draft) -> list[str]:
         lines.append(
             f"  MISSING packages: {_listed(_package_words(result.missing), 40)}"
         )
+    if words := clash_words(result.clashes):
+        lines.append(f"  DIFFERENT versions of one package: {words}")
     if only := [name for name in result.missing if name not in needs.users]:
         lines.append(
             f"  only the catalog names these, no copied file imports them: {_listed(only)}"
@@ -2008,9 +2224,9 @@ def after_plan(result: Draft, again: str, digest: str, folder: Path) -> list[str
     return lines
 
 
-def after_copy(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[str]:
-    """What is left to do when the files are there. `add` is the command that copies
-    something more of the same source."""
+def left_to_do(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[str]:
+    """What new files need beside themselves. `add` is the command that copies something
+    more of the same source."""
     needs, steps = result.needs, []
     if result.missing:
         some = _listed(_package_words(result.missing), 40)
@@ -2067,6 +2283,12 @@ def after_copy(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[
         ]
         steps.append("Change these imports:")
         steps += [f"     {row}" for row in rows]
+    return steps
+
+
+def after_copy(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[str]:
+    """What is left to do when the files are there."""
+    steps = left_to_do(result, folder, has_shadcn, add)
     steps.append(
         "Adapt the files to the task and to the project's rules and format: they are code of this "
         "project now, unlike an installed skill"
@@ -2076,13 +2298,19 @@ def after_copy(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[
         f"{source_items.RECORD} go into the commit of this task; say in the final answer what "
         "came from where"
     )
+    return numbered(steps)
+
+
+def numbered(steps: Iterable[str]) -> list[str]:
+    """Steps with their numbers; a line that begins with spaces belongs to the one before."""
     lines, number = [], 0
     for step in steps:
         if step.startswith("     "):
             lines.append(step)
         else:
             number += 1
-            lines.append(f"  {number}. {step}.".replace(":.", ":"))
+            end = "" if step.endswith((".", ":", "?")) else "."
+            lines.append(f"  {number}. {step}{end}")
     return lines
 
 
