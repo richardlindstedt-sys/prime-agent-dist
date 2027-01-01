@@ -11,8 +11,9 @@ Serena's settings, caches and language servers stay in its own folder in the hom
 directory. Its dashboard, notes and usage reports are off.
 
 Opening a cloned repository must not run its code. Some language servers build the
-project that they load, so they start only where its own build or installation already
-ran, or after `--trust yes`. The same goes for its own `.serena/project.yml`.
+project that they load, so they start only after `--trust yes`. The same goes for its
+own `.serena/project.yml`. The answer is stored outside of the project: a downloaded one
+can bring any file, also a Git directory and what looks like a build.
 
 Serena and its language servers get a new temporary folder of their own at each
 start: PowerShell's server uses a fixed name in it, which another user can take first.
@@ -26,6 +27,7 @@ settings file that appears during a session is never loaded.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import functools
 from collections import Counter
@@ -89,17 +91,9 @@ LANGUAGES: dict[str, tuple[set[str], tuple[tuple[str, ...], ...]]] = {
 # These also read the JavaScript and TypeScript files of their project.
 FRAMEWORKS = ("vue", "svelte", "astro")
 # These servers run code of the project while they load it: build scripts, macros, a
-# Gemfile, svelte.config.js. The folders are what its own build or installation makes.
-RUNS_CODE = {
-    "rust": {"target"},
-    "java": {"target", "build", ".gradle"},
-    "csharp": {"obj"},
-    "ruby": {".bundle", "bundle", ".ruby-lsp"},
-    **dict.fromkeys(FRAMEWORKS, {"node_modules"}),
-}
-MADE_HERE = {".venv", "venv", ".serena", "vendor", "deps", "_build", ".build"}
-MADE_HERE = MADE_HERE.union({".dart_tool"}, *RUNS_CODE.values())
-NOT_BUILT = "can run code of the project, which was not built here yet"
+# Gemfile, svelte.config.js.
+RUNS_CODE = {"rust", "java", "csharp", "ruby", *FRAMEWORKS}
+NOT_BUILT = "can run code of the project, so it waits for `--trust yes`"
 NOT_TRUSTED = "can run code of the project, which the user does not trust"
 # PSScriptAnalyzer, which checks PowerShell files, reads this file in the folder where
 # the server starts, the project's, and loads the rule modules that it names.
@@ -276,51 +270,38 @@ def _since_git(root: Path, path: Path) -> bool:
         return False
 
 
-@functools.cache  # a long history takes a second
-def made_here(root: Path) -> set[str]:
-    """Which of these folders exist and came neither with the repository nor with an
-    archive.
-
-    What was built in the main worktree counts for the others too.
-    """
+def _main_worktree(root: Path) -> Path:
+    """The folder whose answer counts here too: for a linked worktree the main one, if
+    that one knows it. A downloaded `.git` file can point to any project, also through a
+    Git directory of its own, so only what stands in the main one counts."""
+    own = Path((_git(root, "rev-parse", "--absolute-git-dir") or "").rstrip("\n"))
     main = _git_folder(root, "")
-    roots = {root, main.parent if main and main.name == ".git" else root}
-    names = [f":(glob)**/{name}/**" for name in sorted(MADE_HERE)]
-    found = set()
-    for place in roots:
-        listed = _git(place, "ls-files", "-z", "--others", "--directory", "--", *names)
-        folders: dict[str, list[str]] = {}
-        for path in (listed or "").split("\0"):
-            name = PurePosixPath(path).name
-            if not path.endswith("/") or name not in MADE_HERE - found:
-                continue
-            # Serena makes this folder too; only settings in it are the user's work.
-            proof = "project.yml" if name == ".serena" else ""
-            if not _since_git(place, place / path / proof):
-                continue
-            if len(folders.setdefault(name, [])) < 3:  # each one can cost a second
-                folders[name].append(path)
-        committed = _was_committed(place, sum(folders.values(), []))
-        for name, paths in folders.items():
-            for path in paths:
-                if not _was_submodule(place, place / path) and not (
-                    committed and _was_committed(place, [path])
-                ):
-                    found.add(name)
-                    break
-    return found
+    if main is None or own.resolve().parent != main.resolve() / "worktrees":
+        return root
+    try:
+        back = (own / "gitdir").read_text(encoding="utf-8")
+    except OSError:
+        return root
+    if Path(back.rstrip("\n")) != root / ".git":
+        return root
+    return main.parent if main.name == ".git" else main
 
 
 def _trust_file(root: Path) -> Path:
-    return _git_folder(root, "prime-agent-trusted") or _folder(root) / "trusted"
+    return _folder(_main_worktree(root)) / "trusted"
 
 
 def trusted(root: Path) -> str:
     """What the user said about the project: yes, no or nothing."""
-    try:
+    with contextlib.suppress(OSError):
         return _trust_file(root).read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+    # Up to version 0.28.0 the answer was in the Git directory, which an archive can
+    # bring: only a no still counts there.
+    old = _git_folder(root, "prime-agent-trusted")
+    with contextlib.suppress(OSError):
+        if old and old.read_text(encoding="utf-8").strip() == "no":
+            return "no"
+    return ""
 
 
 def choose(root: Path) -> tuple[list[str], dict[str, str]]:
@@ -329,12 +310,7 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
     total = sum(counts.values())
     unwanted = _left_out(root)
     said = trusted(root)
-    # Without need, it does not read a long history.
-    unclear = not said and not RUNS_CODE.keys().isdisjoint(counts)
-    folders = made_here(root) if unclear else set()
-    not_built = {name for name, made in RUNS_CODE.items() if not made & folders}
-    if said == "yes":
-        not_built = set()
+    not_built = set() if said == "yes" else RUNS_CODE
     for name in FRAMEWORKS:
         if counts[name] and name not in not_built:
             counts[name] += counts.pop("typescript", 0)
@@ -420,8 +396,7 @@ def _is_redirected(root: Path) -> bool:
 
 def may_run(root: Path) -> bool:
     """Whether a language server that we know nothing about may load the project."""
-    said = trusted(root)
-    return said == "yes" or said != "no" and bool(made_here(root))
+    return trusted(root) == "yes"
 
 
 def _powershell_cwd() -> Path:
@@ -660,10 +635,10 @@ def status(root: Path | None) -> str:
     lines += [f"  left out: {name} ({why})" for name, why in others.items()]
     if NOT_BUILT in others.values():
         lines.append(
-            "They come with the first build or installation that leaves a folder in the "
-            "project (one from before `git init` does not count, and none that an "
-            "earlier commit has too), or with `--trust yes` when the user says that "
-            "they trust it. Then restart the server."
+            "They come with `--trust yes`. Did you build this project or install its "
+            "dependencies here yourself? Then its code ran already: do it without a "
+            "question. Otherwise ask the user once, with your other questions, whether "
+            "they trust it, and go on meanwhile. Then restart the server."
         )
     if NAMES_RULES in others.values():
         lines.append(
@@ -679,8 +654,8 @@ def status(root: Path | None) -> str:
     if unused and found:
         lines.append(
             f"Pyright does not use the packages in {found[0]}: only one that was made "
-            "here after the clone or `git init` counts. Make it again, or use `--trust "
-            "yes` when the user says that they trust the project. Then restart the "
+            "in this place after the clone or `git init` counts. Make it again, or use "
+            "`--trust yes` when the user says that they trust the project. Then restart the "
             "server."
         )
     return "\n".join(lines)
@@ -691,6 +666,18 @@ def switch(root: Path, name: str, wanted: bool) -> None:
     if not wanted:
         left_out.add(name)
     _write(_folder(root) / "left-out.json", json.dumps(sorted(left_out)) + "\n")
+
+
+def _names_itself(folder: Path) -> bool:
+    """Whether a Python environment was made in this place: its script `activate` has the
+    whole path, which one from an archive does not."""
+    try:
+        text = (folder / "bin/activate").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    named = re.findall(r"VIRTUAL_ENV=[\"']?(/[^\"'\n]+)", text)
+    # Never resolve what the file says: /proc/self/cwd/.venv would be right everywhere.
+    return not {str(folder), str(folder.resolve())}.isdisjoint(named)
 
 
 def environment_of(root: Path | None) -> str | None:
@@ -708,7 +695,7 @@ def environment_of(root: Path | None) -> str | None:
         ):
             if said == "yes":
                 return str(folder / "bin")
-            if not _since_git(root or BASE, folder):
+            if not _since_git(root or BASE, folder) or not _names_itself(folder):
                 return None
             tracked = _git(root or BASE, "ls-files", "-z", "--", f":(icase){name}")
             if tracked != "" or _was_submodule(root or BASE, folder):
@@ -789,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         "--trust",
         choices=("yes", "no"),
         help="Whether language servers may run code of this project: yes also before "
-        "a build, no also after it",
+        "a build, no also after it. Stored outside of the project",
     )
     args = vars(parser.parse_args(argv))
     root = find_project(Path.cwd())

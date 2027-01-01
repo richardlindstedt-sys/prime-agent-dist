@@ -1105,6 +1105,28 @@ def _keep_for_amend(
     return lines
 
 
+def _unseen_by_amend(
+    root: Path, head: str | None, records: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Refuse an approval of only what is staged when nobody reviewed the code of the
+    commit that the amend replaces."""
+    only_staged = [
+        label
+        for label, record in records.items()
+        if record.get("reviews") and record.get("amends") != head
+    ]
+    if not head or not only_staged or head in checked_commits(root):
+        return []
+    if _code_in(root, head, {}) is None:
+        return []
+    return [
+        f"nobody reviewed the code of {_short(head)}, which the amend replaces, and the "
+        f"{label!r} approval is only about what is staged: run `record {label} --amend` "
+        "and give the reviewer the diff that it names"
+        for label in only_staged
+    ]
+
+
 def _follow_ups(records: Iterable[dict[str, Any]]) -> list[str]:
     """What reviewers noted without blocking."""
     noted = (text for record in records for text in record.get("follow_ups", []))
@@ -1188,10 +1210,15 @@ def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], lis
     return data, lines
 
 
-def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
+def cmd_record(
+    root: Path, label: str, worktree: bool = False, amend: bool = False
+) -> Result:
     validate_label(label)
     _refuse_unmerged(root)
     head = head_commit(root)
+    if amend and head is None:
+        raise GuardError("--amend needs an existing commit")
+    base = first_parent(root, "HEAD") if amend else head
     record: dict[str, Any] = {
         "version": VERSION,
         "label": label,
@@ -1207,7 +1234,9 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
             warnings = _uncovered(root, temp)
     else:
         tree = index_tree(root)
-        snapshot = _snapshot(root, head, None)
+        snapshot = _snapshot(root, base, None)
+    if amend:
+        record["amends"] = head
     record["index_tree"] = tree
     kind = "files as they are, tree" if worktree else "index tree"
     lines = [f"Recorded {label!r}: {kind} {tree} (HEAD {_short(head)})."]
@@ -1247,6 +1276,12 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
             )
         lines.append(
             f"Change nothing until `finish {label}`; after a change, record again."
+        )
+    elif amend and not reviewed:
+        lines.append(
+            f"The reviewer must confirm reviewing exactly tree {tree} (`git diff "
+            f"{base or _empty_tree(root)} {tree}`): all code of the commit that the amend "
+            "replaces, and what is staged now."
         )
     elif not reviewed:
         other = f", or `git diff HEAD {tree}`" if head else ""
@@ -1310,7 +1345,10 @@ def _take_over(
         lines.append(
             f"Replaced the previous {label!r} record (tree {previous['index_tree']})."
         )
-    if previous["index_tree"] == tree and same_head and previous.get("reviews"):
+    same = previous["index_tree"] == tree and same_head
+    # A review of only what was staged did not see the commit that an amend replaces.
+    same = same and record.get("amends") in (None, previous.get("amends"))
+    if same and previous.get("reviews"):
         record["reviews"] = previous["reviews"]
         lines.append("Same snapshot: its verdicts still apply.")
     elif approved and _approval_holds(root, label, approved, snapshot):
@@ -1793,6 +1831,7 @@ def cmd_verify(
 
     if current is not None:
         if amend is not None:
+            errors += _unseen_by_amend(root, head, records)
             lines += _keep_for_amend(root, parent, records)
         same = records_of(root, current)
         others = {name: r for name, r in same.items() if r["head"] == head}
@@ -2109,11 +2148,18 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument(
         "label", nargs="?", default="reviewed", help="'reviewed' (default) or 'qa'"
     )
-    record.add_argument(
+    which = record.add_mutually_exclusive_group()
+    which.add_argument(
         "--worktree",
         action="store_true",
         help="Record the files as they are instead of the staged snapshot, for work "
         "that stays uncommitted",
+    )
+    which.add_argument(
+        "--amend",
+        action="store_true",
+        help="For a user-authorized `git commit --amend`: the review also covers the "
+        "commit that it replaces",
     )
     tree = sub.add_parser(
         "tree",
@@ -2210,7 +2256,7 @@ def _parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> Result:
     root = repo_root(getattr(args, "repo", None))
     if args.command == "record":
-        return cmd_record(root, args.label, args.worktree)
+        return cmd_record(root, args.label, args.worktree, args.amend)
     if args.command == "tree":
         return cmd_tree(root, args.label)
     if args.command == "review":

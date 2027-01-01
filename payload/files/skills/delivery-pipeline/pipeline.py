@@ -3159,7 +3159,7 @@ def _text_mistakes(check: str) -> list[list[Mistake]]:
             f"the check needs `{command} links`, which `pipeline.py setup` writes",
         ),
     ]
-    if re.search(SCAN["SCANS"]["secret scan"], _code(check)):
+    if re.search(SCAN["SCANS"]["secret scan"], _code(check), re.I):
         # Built here, so that no file of this setup has one.
         letters = string.ascii_letters + string.digits
         token = "ghp_" + "".join(secrets.choice(letters) for _ in range(36))

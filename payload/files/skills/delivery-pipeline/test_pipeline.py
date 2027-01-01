@@ -3305,7 +3305,7 @@ class SetupTest(PipelineTest):
         self.assertIn("not wanted   whitespace check\n", text)
         self.assertIn("not wanted   link check\n", text)
         # One of them, and a secret scan that the user does not want either.
-        self.write({"scripts/check.sh": check.replace("cd ", ": gitleaks\ncd ", 1)})
+        self.write({"scripts/check.sh": check.replace("cd ", ": gitleaks git\ncd ", 1)})
         self.write({"ENVIRONMENT.md": "Not wanted: link check, secret scan\n"})
         text = self.setup_text()
         self.assertIn("- whitespace: `python3 scripts/check_text.py whitespace`", text)

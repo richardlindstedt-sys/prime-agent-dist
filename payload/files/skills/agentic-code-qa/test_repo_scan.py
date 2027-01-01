@@ -1387,7 +1387,9 @@ class TakeoverTests(Base):
                 before = path.read_text() if path.exists() else None
                 write(path, text)
                 gaps = self.gaps()
-                self.assertEqual(list(gaps), [gap] if gap else [])
+                # An empty script is no secret scan either.
+                more = ["secret scan"] if name == scan else []
+                self.assertEqual(list(gaps), [gap, *more] if gap else [])
                 self.assertIn(said, gaps.get(gap, ""))
                 if before is None:
                     path.unlink()
@@ -2199,7 +2201,7 @@ class BasicCheckTests(Base):
                 {types, secrets, packages},
             ),
             ("scripts/check", "ruff check\nty check\n", {linter, types}),
-            ("scripts/supply_chain.py", "", {secrets, packages}),
+            ("scripts/supply_chain.py", "KNOWN_BAD = {}\n", {secrets, packages}),
             (".git/hooks/pre-push", "gitleaks git\n", {secrets}),
             ("requirements/dev.in", "pylint\nmypy\n", {linter, types}),
             ("pyrightconfig.json", "", {types}),
@@ -2229,6 +2231,11 @@ class BasicCheckTests(Base):
             ("supply_chain/stock.py", ""),
             ("supply_chain/stock.csv", ""),
             ("shop/supply_chain.py", ""),
+            ("scripts/supply_chain.py", "def stock(): ...\n"),
+            ("gitleaks-report.json", "[]"),
+            ("scripts/NOTES.txt", "Run `gitleaks git`, mypy, ruff and pip-audit.\n"),
+            ("scripts/README", "Run `gitleaks git`, mypy, ruff and pip-audit.\n"),
+            ("docs/requirements.html", "gitleaks git, mypy, ruff, pip-audit"),
             ("Makefile", "check:\n\tpython3 -m supply_chain\n"),
             ("src/gitleaks.go", ""),
             ("src/trivy/main.py", ""),
@@ -2265,6 +2272,44 @@ class BasicCheckTests(Base):
                 path = write(self.repo / name, text)
                 self.assertNotIn(found, self.missing())
                 path.unlink()
+
+    def test_only_a_command_that_runs_it_is_a_secret_scan(self):
+        write(self.repo / "a.js", "")
+        secrets = self.ALL[3]
+        setup = "- uses: aquasecurity/setup-trivy@v0.2\n- run: "
+        for text, found in (
+            ("- run: gitleaks git", True),
+            ("- run: gitleaks -v --config x.toml detect", True),
+            ('- run: python -c \'run(["gitleaks", "--no-banner", "dir"])\'', True),
+            ("- run: docker run ghcr.io/gitleaks/gitleaks:v8 detect", True),
+            ("- run: docker run zricethezav/gitleaks:${GITLEAKS_VERSION} detect", True),
+            ("- run: docker run zricethezav/gitleaks:${{ env.V }} detect", True),
+            ("- run: docker run zricethezav/gitleaks@sha256:0123abcd dir", True),
+            ("- run: go run github.com/gitleaks/gitleaks/v8@latest git", True),
+            ("- run: $(GITLEAKS) git", True),
+            ("- run: trufflehog filesystem .", True),
+            ("- run: git secrets --scan", True),
+            ("- run: git ls-files | xargs detect-secrets-hook --baseline x", True),
+            ("- uses: gitleaks/gitleaks-action@v2", True),
+            ("- uses: trufflesecurity/trufflehog@main", True),
+            ("- run: apt-get install gitleaks && gitleaks git", True),
+            (f"{setup}trivy fs .", True),
+            (f"{setup}trivy config .", False),
+            (f"{setup}trivy config -o trivy-results.sarif .", False),
+            ("- run: apt-get install -y trivy\n- run: trivy config .", False),
+            ("- run: apt-get install -y gitleaks git", False),
+            ("- run: git secrets --install", False),
+            ('- name: "gitleaks: scan"', False),
+            ("gitleaks: github:gitleaks/gitleaks", False),
+            ("- run: docker pull zricethezav/gitleaks:v8; git status", False),
+            ("- run: gitleaks --version", False),
+            ("- name: gitleaks\n  with:\n    path: gitleaks-report.json", False),
+            ("- run: cd supply_chain && go test ./...", False),
+            ("- run: pytest tests/test_supply_chain.py", False),
+        ):
+            with self.subTest(text=text):
+                write(self.repo / ".github/workflows/scan.yml", f"{text}\n")
+                self.assertEqual(secrets not in self.missing(), found)
 
     def test_trivy_finds_secrets_only_where_it_looks_for_them(self):
         write(self.repo / "package.json", '{"dependencies": {"a": "1"}}')
@@ -2304,6 +2349,11 @@ class BasicCheckTests(Base):
             "trivy" + " --ab" * 5000,
             "trivy-action " * 5000,
             "trivy\n" * 9000,
+            "gitleaks" + " --ab" * 5000,
+            "gitleaks " * 9000,
+            '{id:1,name:"n1"},' * 9000,
+            "gitleaks:" + "${{ a }}" * 9000,
+            "gitleaks:x;" * 9000,
         ):
             write(self.repo / ".github/workflows/scan.yml", text)
             begin = time.monotonic()
@@ -2518,7 +2568,7 @@ class BasicCheckTests(Base):
         write(self.repo / "App/Program.cs", "")
         tests, *scans = self.ALL[2:]
         self.assertEqual(self.missing(), [tests, "whitespace check", *scans])
-        write(self.repo / "scripts/supply_chain.py", "import os\n")
+        write(self.repo / "scripts/supply_chain.py", "KNOWN_BAD = {}\n")
         self.assertEqual(self.missing(), ["tests", "whitespace check"])
         write(self.repo / "App.Tests/App.Tests.csproj", "<Project />")
         self.assertEqual(self.missing(), ["whitespace check"])

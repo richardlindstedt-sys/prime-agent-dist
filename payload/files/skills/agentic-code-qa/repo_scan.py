@@ -508,29 +508,52 @@ SET_AUTHOR = (
 TEST_FILE_RE = re.compile(
     r"tests?\.\w+|test_.+|.+_test\.\w+|.+[.-](?:test|spec|cy)\.\w+|.+_spec\.\w+|.+Tests?\.\w+|.+\.bats"
 )
+# What stands between the words of a command, also in a list such as ["gitleaks", "git"],
+# and the options before its subcommand.
+_GAP = r"(?:[\"']?[ \t]+[\"']?|[\"'],\s*[\"'])"
+_OPTIONS = rf"(?:{_GAP}-[\w-]+(?:(?:=|{_GAP})[^-\s\"',][^\s\"',]*)?){{,50}}"
+# The version of a program or an image, also from a variable.
+_TAG = r"(?:[:@](?:[^\s\"',;&|$]|\$(?!\{\{)|\$\{\{[^}\n]{,200}\}\}){1,200})?"
 # Trivy also checks only settings, or looks only for what its options name. Its action has
 # them in the lines up to the next step.
 _TRIVY_STEP = r"-action(?:(?!\n[ \t]*-\s)[\s\S]){,2000}?\b"
-_TRIVY_CONFIG = (
-    r"(?:[:@][\w.@:-]+)?(?:[\s\"',]+-[\w-]+(?:[= ][^-\s\"',][^\s\"',]*)?){,50}"
-    r"[\s\"',]+conf(?:ig)?"
-    rf"(?![\w./-])|{_TRIVY_STEP}scan-type:\s*[\"']?config"
-)
 _TRIVY = (
-    rf"(?<!terraform_)trivy(?!{_TRIVY_CONFIG}"
-    r"|[^\n;&|]{,2000}--(?:scanners|security-checks)[= ](?!\S*WHAT)"
+    r"(?<!terraform_)trivy"
+    r"(?![^\n;&|]{,2000}--(?:scanners|security-checks)[= ](?!\S*WHAT))"
+    rf"(?:[:@][\w.@:-]+)?{_OPTIONS}{_GAP}"
+    r"(?:fs|filesystem|repo|repository|rootfs|image|vm)"
+    rf"|trivy(?=-action)(?!{_TRIVY_STEP}scan-type:\s*[\"']?config"
     rf"|{_TRIVY_STEP}(?:scanners|security-checks):(?!.*WHAT))"
 )
+_LEAK_FINDERS = (
+    r"betterleaks|gitleaks|trufflehog|detect-secrets|git-secrets|ggshield|talisman"
+)
+_LEAK_FINDER = rf"(?:{_LEAK_FINDERS}|detect-secrets-hook|git secrets)"
 SCANS = {
-    "secret scan": r"supply_chain|betterleaks|gitleaks|trufflehog|detect-secrets"
-    r"|git-secrets|ggshield|(?<!flask-)talisman|secret-detection"
+    # Only what runs one: a hook or an action, or a command with what it has to do.
+    "secret scan": r"(?<![\w-])supply_chain\.py"
+    rf"|(?:id|uses):\s*[\"']?(?!\S{{,200}}(?:setup|install)-)\S{{,200}}?{_LEAK_FINDER}"
+    rf"|-[ \t]+{_LEAK_FINDER}@[\w.-]+"
+    rf"|{_LEAK_FINDER}[)}}]?(?:/v\d+)?{_TAG}{_OPTIONS}{_GAP}(?:git|dir|directory|detect"
+    r"|protect"
+    r"|stdin|scan|filesystem|secret|github|gitlab|docker"
+    r"|--(?!version|help|install|register)[\w-]+)"
+    r"|secret-detection(?:[\w.]*\.gitlab-ci\.yml|[/@]\S*)"
     rf"|{_TRIVY.replace('WHAT', 'secret')}",
-    "vulnerability scan": rf"supply_chain|osv-scanner|{_TRIVY.replace('WHAT', 'vuln')}"
+    "vulnerability scan": r"(?<![\w-])supply_chain\.py|osv-scanner"
+    rf"|{_TRIVY.replace('WHAT', 'vuln')}|trivy sbom"
     r"|grype|snyk|dependabot"
     r"|renovate(?:rc)?|(?:npm|pnpm|yarn|bun|uv|composer|bundle|deps)[ .:]audit|npm-audit"
     r"|audit-ci|pip-audit|safety (?:check|scan)|cargo[ -](?:audit|deny)|audit-check"
     r"|govulncheck|bundler-audit|mix_audit|dependency-?check|dependency-(?:review|scanning)|package --vulnerable",
 }
+# The settings of a tool that looks for secrets, not its reports.
+FINDER_SETTINGS_RE = re.compile(
+    rf"\.(?:{_LEAK_FINDERS})(?:rc|ignore)?(?:\.(?:toml|ya?ml))?"
+    rf"|(?:{_LEAK_FINDERS})(?:\.toml|[.-]config\.(?:toml|ya?ml))",
+    re.I,
+)
+INSTALLS_RE = re.compile(r"\b(?:install|add)\b[^\n;&|]*")
 # Checks of the text of all files. Only what a command runs counts for them: they have
 # no settings file, and setup puts check_text.py into every project.
 TEXT_CHECKS = {
@@ -3018,10 +3041,26 @@ def _has_tests(root: Path, own: list[PurePosixPath]) -> bool:
 
 def _is_security_script(root: Path, name: PurePosixPath) -> bool:
     """Whether this is the script of this setup, and not a file about supply chains."""
-    if name.name != PurePosixPath(CHAIN).name:
-        return False
-    return name.parts[-2:-1] == ("scripts",) or "KNOWN_BAD" in (
-        _read(root / name) or ""
+    ours = name.name == PurePosixPath(CHAIN).name
+    return ours and "KNOWN_BAD" in (_read(root / name) or "")
+
+
+def runs_secret_scan(root: Path, text: str) -> bool:
+    """Whether one of these commands looks for secrets, and does not only install such a
+    tool or name it."""
+    if not _is_security_script(root, PurePosixPath(CHAIN)):
+        text = text.replace("supply_chain", "")
+    return bool(_regex(SCANS["secret scan"]).search(INSTALLS_RE.sub("", text)))
+
+
+def _is_text(name: PurePosixPath) -> bool:
+    """Whether people read this file, such as scripts/NOTES.txt: it runs no check."""
+    if name.suffix == ".txt":  # lists of packages and CMakeLists.txt are no such texts
+        return not re.search("requirement|constraint|CMakeLists", name.as_posix())
+    return name.suffix in {*DOCUMENTS, ".html", ".htm"} or bool(
+        re.fullmatch(
+            "readme|notes?|todo|changelog|license|contributing", name.name, re.I
+        )
     )
 
 
@@ -3095,18 +3134,17 @@ def missing_checks(
         name.as_posix()
         for name in own
         if CHECK_FILE_RE.fullmatch(name.name) or CHECK_DIRS & set(name.parts[:-1])
-        if name.suffix not in DOCUMENTS
+        if not _is_text(name)
     ]
     # The texts of our own scripts name many checks; only a call of them runs one.
     places = [p for p in dict.fromkeys(places) if p not in (CHAIN, TEXT_CHECK)]
     places = places[:MAX_CHECK_FILES]
     if not_run.get("browser test") and _tests_a_browser(root, own, places):
         not_run["browser test"] = False
-    # Most of these tools have a settings file with their name; those of the text not. The
-    # one of Trivy does not say what it looks for, but the command does.
+    # Most of these tools have a settings file with their name; those of the text not.
     shown = {name.name for name in own if _names_a_tool(name)}
     shown |= {part for name in own for part in name.parts[:-1] if part[0] == "."}
-    text = "\n".join(name for name in sorted(shown) if "trivy" not in name)
+    text = "\n".join(sorted(shown))
     ours = any(_is_security_script(root, name) for name in own)
     text += "\nsupply_chain.py" if ours else ""
     missing = {
@@ -3114,13 +3152,20 @@ def missing_checks(
         for n, regex in missing.items()
         if n in TEXT_CHECKS or not regex.search(text)
     }
+    if any(map(FINDER_SETTINGS_RE.fullmatch, shown)):
+        missing.pop("secret scan", None)
     for place in places:
         if not missing:
             break
         text = commands(root / place)
         if not ours:  # a hook can call a script that is gone
             text = text.replace("supply_chain", "")
-        missing = {n: regex for n, regex in missing.items() if not regex.search(text)}
+        runs = INSTALLS_RE.sub("", text)
+        missing = {
+            n: regex
+            for n, regex in missing.items()
+            if not regex.search(runs if n == "secret scan" else text)
+        }
     if "terminal test" in missing and _tests_a_screen(root, own):
         del missing["terminal test"]
     if "browser test" in missing and _tests_a_browser(root, own, places):

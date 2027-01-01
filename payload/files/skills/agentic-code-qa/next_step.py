@@ -2480,34 +2480,19 @@ def _broken_check(root: Path) -> str:
     return str(SCAN["check_command"](root)[1]) if here else ""
 
 
-# Trivy looks for secrets in files and images, unless an option names other scanners.
-TRIVY_RE = re.compile(
-    r"\btrivy\b(?:.*--(?:scanners|security-checks)[= ]\S*secret"
-    r"|(?!.*--(?:scanners|security-checks))(?:\s+-\S+)*"
-    r"\s+(?:fs|filesystem|repo|repository|rootfs|image)\b)"
-)
-
-
-def _commands(path: Path) -> str:
-    """What a script runs, without its remarks and messages, and without other uses of
-    a program that can also look for secrets."""
-    lines = SCAN["commands"](path).splitlines()
-    return "\n".join(x for x in lines if "trivy" not in x or TRIVY_RE.search(x))
-
-
 def _looks_for_secrets(root: Path, path: str, check: str) -> bool:
     """Whether this hook, or the check that runs now, has a scan. In doubt it has none:
     a second scan costs little."""
-    text = _commands(root / path)
+    text = SCAN["commands"](root / path)
     if "/_/" in path:  # husky
-        text += _commands(root / path.replace("/_/", "/"))
+        text += SCAN["commands"](root / path.replace("/_/", "/"))
     called = re.search(r"scripts/check[\w.]*(?=\s|$|['\";])(.*)", text)
     if not check and called:
         # The scan can be in the part that only runs with the option for all checks.
         options = _full_check(root).partition(" --")[2]
         if options in called[1]:
-            text += _commands(root / called[0].removesuffix(called[1]))
-    return re.search(SCAN["SCANS"]["secret scan"], text, re.I) is not None
+            text += SCAN["commands"](root / called[0].removesuffix(called[1]))
+    return bool(SCAN["runs_secret_scan"](root, text))
 
 
 def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:

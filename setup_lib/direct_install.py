@@ -4,8 +4,10 @@ This is not a transaction: a failure can leave some selected targets updated.
 Other Prime Agent processes and configuration writers should be stopped.
 """
 
+import codecs
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -94,6 +96,7 @@ STATE = "harness/harness_state.json"
 CLEANUP_TARGET = ".local/bin/prime-agent-clean"
 RULES = "AGENTS.md"
 RULES_START = b"# Global Prime Agent context"  # of every released version
+RULES_HEADING = re.compile(rb"^%b[ \t\r]*$" % RULES_START, re.M)
 OWN_RULES = "APPEND_SYSTEM.md"  # Prime Agent reads it in addition to AGENTS.md
 ENTRY_FIELDS = (
     "id",
@@ -176,11 +179,12 @@ def _retired(root, entries):
 
 
 def _own_rules(root):
-    """New content of OWN_RULES when AGENTS.md is the user's own, else None."""
+    """New content of OWN_RULES when AGENTS.md has text of the user, else None: all of
+    it, or what stands above our rules."""
     rules = core._read_target(root, RULES) if root is not None else None
-    if rules is None or rules[0].startswith(RULES_START):
+    if rules is None:
         return None
-    own = rules[0].strip()
+    own = RULES_HEADING.split(rules[0].removeprefix(codecs.BOM_UTF8), 1)[0].strip()
     item = core._read_target(root, OWN_RULES)
     kept = item[0].rstrip() if item else b""
     # Only as whole paragraphs: inside a sentence, the same words can say another thing.

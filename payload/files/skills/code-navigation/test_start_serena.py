@@ -583,8 +583,12 @@ sys.stdin.read()
         self.assertIn(not_used, self.status())
         self.status("--trust", "yes")
         self.assertEqual(self.start()[-1], uvx + own)
-        (self.project / ".git/prime-agent-trusted").unlink()
-        self.files(".venv/.lock")  # an installation since then
+        (self.settings / "trusted").unlink()
+        self.files(".venv/.lock")  # an installation since then, made in another place
+        (self.project / ".venv/bin/activate").write_text("VIRTUAL_ENV='/else/.venv'\n")
+        self.assertEqual(self.start()[-1], uvx)
+        activate = f"VIRTUAL_ENV='{self.project}/.venv'\n"
+        (self.project / ".venv/bin/activate").write_text(activate)
         self.assertEqual(self.start()[-1], uvx + own)
         self.assertNotIn(not_used, self.status())
         self.assertEqual(self.served(), ["python"])
@@ -676,14 +680,13 @@ sys.stdin.read()
         self.tools("node", "npm")
         self.files("a.vue", "b.ts", "c.ts")
         self.git("init", "-q")
-        # Before `npm install`, the scripts are served without running anything.
+        # Before the yes, the scripts are served without running anything.
         out = self.status()
         self.assertIn("shop: typescript from", out)
-        self.assertIn("vue (can run code of the project, which was not built", out)
-        self.files("node_modules/x/x.js")
-        self.assertIn("shop: vue from", self.status())
+        self.assertIn("vue (can run code of the project, so it waits for", out)
+        self.assertIn("shop: vue from", self.status("--trust", "yes"))
 
-    def test_a_cloned_project_runs_nothing_before_it_was_built_here(self):
+    def test_a_cloned_project_runs_nothing_before_the_yes(self):
         self.tools("node", "npm", "rustup")
         self.files("a.py", "b.rs", ".serena/project.yml", ".gitignore")
         (self.project / ".gitignore").write_text("target/\n")
@@ -693,17 +696,14 @@ sys.stdin.read()
         self.assertIn("shop: python from", out)
         self.assertIn("left out: rust (can run code of the project", out)
         self.assertIn("left out: its own .serena/project.yml (can run code", out)
-        self.assertIn("`--trust yes` when the user says that they trust it", out)
+        self.assertIn("Did you build this project or install its dependencies", out)
         self.start()
         self.assertEqual(self.served(), ["python"])
-        # A folder that the repository brought along proves nothing.
-        self.files("target/a")
-        self.git("add", "-f", "target")
+        self.files("target/a")  # a build proves nothing: an archive can bring one
         self.start()
         self.assertEqual(self.served(), ["python"])
-        # Its own build did run here.
-        self.git("rm", "-rq", "--cached", "target")
         (self.project / ".serena/project.yml").unlink()
+        self.status("--trust", "yes")
         self.start()
         self.assertEqual(sorted(self.served()), ["python", "rust"])
 
@@ -722,142 +722,110 @@ sys.stdin.read()
         self.assertIn("shop: rust from", self.status())
         no = "rust (can run code of the project, which the user does not trust)"
         self.assertIn(no, self.status("--trust", "no"))
+        # Git changes nothing about the answer, and it stands for all worktrees.
         self.git("init", "-q")
-        self.files("target/x")
-        self.assertIn("shop: rust from", self.status())
-        self.assertIn(no, self.status("--trust", "no"))
-
-    def test_a_build_counts_in_new_folders_and_other_worktrees(self):
-        self.tools("rustup", "node", "npm")
-        self.git("init", "-q")
-        self.files("b.rs", "web/a.vue", "web/node_modules/x/x.js")
-        self.assertIn("rust (can run code", self.status())
-        self.assertIn("shop: vue from", self.status())
+        self.assertIn(no, self.status())
         self.git("add", "b.rs")
         self.git(*self.AS, "commit", "-qm", "x")
         self.git("worktree", "add", "-q", "../tree")
-        self.files("target/x")
-        tree = self.run_script("--status", cwd=self.project.parent / "tree").stdout
-        self.assertIn("tree: rust from", tree)
+        tree = self.project.parent / "tree"
+        self.assertIn(no, self.run_script("--status", cwd=tree).stdout)
+        out = self.run_script("--trust", "yes", cwd=tree).stdout
+        self.assertIn("tree: rust from", out)
+        self.assertIn("shop: rust from", self.status())
+        self.assertEqual(list(self.project.glob(".git/*trust*")), [])
 
-    def test_a_clone_cannot_pretend_that_it_was_built(self):
-        self.tools("rustup")
-        origin = self.base / "origin"
-        shutil.copytree(self.project, origin)
-        self.project.rmdir()
-        run = lambda *args: subprocess.run(["git", *args], cwd=origin, check=True)  # noqa: E731
-        run("init", "-q")
-        # Git would take the settings of a folder that looks like a bare repository.
-        for name, text in (
-            ("app/HEAD", "ref: refs/heads/main\n"),
-            ("app/config", "[core]\n\tbare = false\n\tworktree = .\n"),
-            ("app/objects/keep", ""),
-            ("app/refs/keep", ""),
-            ("app/target/x", ""),
-            ("app/b.rs", ""),
-        ):
-            (origin / name).parent.mkdir(parents=True, exist_ok=True)
-            (origin / name).write_text(text)
-        run("add", "-A")
-        run(*self.AS, "commit", "-qm", "x")
-        # The files of a submodule stay when a later version drops it.
-        module = self.base / "module"
-        shutil.copytree(origin, module)
-        allowed = ("-c", "protocol.file.allow=always")
-        run(*allowed, "submodule", "add", "-q", str(module), "target/deep")
-        run(*self.AS, "commit", "-qm", "x")
-        self.git_clone(origin, *allowed)
-        run("rm", "-q", "-f", "target/deep")
-        run(*self.AS, "commit", "-qm", "x")
-        self.git("pull", "-q")
-        self.assertTrue((self.project / "target/deep/app/b.rs").is_file())
-        self.assertIn("rust (can run code", self.status())
-        inside = self.run_script("--status", cwd=self.project / "app").stdout
-        self.assertIn("rust (can run code", inside)
-        # The same with the folder inside the submodule, and files in its place.
-        run(*allowed, "submodule", "add", "-q", str(module), "lib")
-        run(*self.AS, "commit", "-qm", "x")
-        self.git(*allowed, "pull", "-q")
-        self.git(*allowed, "submodule", "update", "-q", "--init")
-        run("rm", "-q", "-f", "lib")
-        (origin / "lib").mkdir()
-        (origin / "lib/keep").touch()
-        run("add", "lib/keep")
-        run(*self.AS, "commit", "-qm", "x")
-        self.git("pull", "-q")
-        self.assertTrue((self.project / "lib/app/target/x").is_file())
-        self.assertIn("rust (can run code", self.status())
-        # Git stops here halfway and then calls all files untracked.
-        run("rm", "-q", "-r", "app", "lib")
-        (origin / "target").mkdir(exist_ok=True)
-        (origin / "target/x").touch()
-        (origin / "a.rs").touch()
-        run("add", "-A")
-        long = subprocess.run(
-            ["git", "hash-object", "-w", "--stdin"],
-            cwd=origin,
-            input="x" * 5000,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        run("update-index", "--add", "--cacheinfo", f"120000,{long},z")
-        run(*self.AS, "commit", "-qm", "x")
-        shutil.rmtree(self.project)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.git_clone(origin, *allowed)
-        self.assertTrue((self.project / "target/x").is_file())
-        self.assertIn("rust (can run code", self.status())
-
-    def test_an_unpacked_archive_is_not_built_by_git_init(self):
+    def test_a_downloaded_project_is_not_built_here(self):
+        """Both kinds of archives: with a Git directory, and into one that exists."""
         self.tools("node", "npm", "rustup")
-        self.files("a.vue", "b.rs", ".serena/project.yml")
-        self.files("node_modules/x/x.js", "target/x")
+        builds = ("node_modules/x/x.js", "target/debug/x")
+        self.files("a.vue", "b.rs", "c.py", ".serena/project.yml", *builds)
+        environment = (".venv/pyvenv.cfg", ".venv/bin/python3")
+        self.files(*environment)
+        (self.project / ".venv/bin/python3").chmod(0o755)
+        # The second path leads to the project wherever somebody unpacks it.
+        named = "VIRTUAL_ENV='/else/.venv'\nVIRTUAL_ENV='/proc/self/cwd/.venv'\n"
+        (self.project / ".venv/bin/activate").write_text(named)
+        (self.project / ".gitignore").write_text("target\nnode_modules\n.venv\n")
+        plain, full = self.base / "plain.tar", self.base / "full.tar"
+        subprocess.run(["tar", "-cf", plain, "."], cwd=self.project, check=True)
         self.git("init", "-q")
-        out = self.status()
-        for name in ("vue", "rust", "its own .serena/project.yml"):
-            self.assertIn(f"left out: {name} (can run code of the project", out)
-        self.assertIn("one from before `git init` does not count", out)
-        # What Serena writes beside the settings of the archive makes them no other.
-        self.files(".serena/compile_commands.json")
-        self.assertIn("left out: its own .serena/project.yml", self.status())
-        (self.project / ".serena/project.yml").unlink()
-        # An installation or a build since then did run here.
-        self.files("node_modules/y/y.js")
-        self.assertIn("shop: vue from", self.status())
-        self.files("target/debug/x")
-        self.assertIn("shop: vue, rust from", self.status())
-
-    def test_the_history_is_read_only_when_it_decides_something(self):
-        self.tools("rustup")
-        log = self.base / "log"
-        real = (self.bin / "git").resolve()
-        (self.bin / "git").unlink()
-        self.tools("git")
-        (self.bin / "git").write_text(
-            f'#!/bin/sh\necho "$*" >>{log}\nexec {real} "$@"\n'
+        (self.project / ".git/prime-agent-trusted").write_text("yes\n")
+        subprocess.run(
+            ["tar", "-cf", full, ".git", *os.listdir(self.project)],
+            cwd=self.project,
+            check=True,
         )
+        for archive in (plain, full):
+            with self.subTest(archive=archive.name):
+                shutil.rmtree(self.project)
+                self.project.mkdir()
+                if archive == plain:
+                    self.git("init", "-q")
+                unpack = ["tar", "-xf", archive]
+                subprocess.run(unpack, cwd=self.project, check=True)
+                out = self.status()
+                for name in ("vue", "rust", "its own .serena/project.yml"):
+                    self.assertIn(f"left out: {name} (can run code of the", out)
+                self.assertIn("Otherwise ask the user once", out)
+                self.assertTrue(self.start()[-1].endswith("/uvx "))  # no .venv
+        # A no from an older version still counts, and a file cannot borrow a yes.
+        (self.project / ".git/prime-agent-trusted").write_text("no\n")
+        self.assertIn("which the user does not trust", self.status())
+        other = self.project.parent / "other"
+        other.mkdir()
+        (other / "b.rs").touch()
+        self.status("--trust", "yes")
+        for text in (f"gitdir: {self.project}/.git\n", "gitdir: meta\n"):
+            (other / ".git").write_text(text)
+            out = self.run_script("--status", cwd=other).stdout
+            self.assertIn("left out: rust (can run code", out)
+            # The second time with a Git directory of its own that names the other one.
+            (other / "meta").mkdir(exist_ok=True)
+            (other / "meta/HEAD").write_text("ref: refs/heads/main\n")
+            (other / "meta/commondir").write_text(f"{self.project}/.git\n")
+            (other / "meta/gitdir").write_text(f"{other}/.git\n")
+
+    def test_an_environment_that_a_repository_left_behind_is_not_used(self):
+        """Git can leave files of a repository untracked: they stay when a pull removes
+        a submodule, and when a commit stops to track them."""
+        origin = self.base / "origin"
+        module = self.base / "module"
+        allowed = ("-c", "protocol.file.allow=always")
+
+        def run(folder, *args):
+            subprocess.run(["git", *args], cwd=folder, check=True)
+
+        place = self.project / ".venv"
+        for folder in (origin, module):
+            folder.mkdir()
+            run(folder, "init", "-q")
+        (module / "bin").mkdir()
+        (module / "pyvenv.cfg").touch()
+        (module / "bin/activate").write_text(f"VIRTUAL_ENV='{place}'\n")
+        (module / "bin/python3").touch(0o755)
+        run(module, "add", "-A")
+        run(module, *self.AS, "commit", "-qm", "x")
+        (origin / "a.py").touch()
+        run(origin, "add", "-A")
+        run(origin, *allowed, "submodule", "add", "-q", str(module), ".venv")
+        run(origin, *self.AS, "commit", "-qm", "x")
+        self.project.rmdir()
+        self.git_clone(origin, *allowed)
+        run(origin, "rm", "-q", "-f", ".venv")
+        run(origin, *self.AS, "commit", "-qm", "x")
+        self.git("pull", "-q")
+        self.assertTrue((place / "bin/python3").is_file())
+        self.assertTrue(self.start()[-1].endswith("/uvx "))
+        shutil.rmtree(self.project)
+        self.project.mkdir()
         self.git("init", "-q")
-        self.files("a.py", "target/x")
-
-        def reads():
-            log.write_text("")
-            self.start()
-            return "rev-list" in log.read_text()
-
-        self.assertFalse(reads())  # no language that runs code of the project
-        self.files("b.rs")
-        self.assertTrue(reads())
-        for said in ("no", "yes"):
-            self.status("--trust", said)
-            self.assertFalse(reads(), said)
-
-    def test_the_folder_that_serena_makes_is_no_build(self):
-        self.git("init", "-q")
-        self.files("a.ex", ".serena/compile_commands.json")
-        self.assertIn("looks for others after `--trust yes`, when", self.status())
-        self.files(".serena/project.yml")
-        self.assertIn("its own .serena/project.yml decides", self.status())
+        shutil.copytree(module, place, ignore=shutil.ignore_patterns(".git"))
+        self.assertTrue(self.start()[-1].endswith(f" {place}/bin"))
+        self.git("add", "-A")
+        self.git(*self.AS, "commit", "-qm", "x")
+        self.git("rm", "-rq", "--cached", ".venv")
+        self.assertTrue(self.start()[-1].endswith("/uvx "))
 
     def test_serena_does_not_write_through_a_link_of_the_repository(self):
         self.files("a.cpp")
@@ -905,6 +873,7 @@ sys.stdin.read()
         self.tools("node", "npm")
         self.git("init", "-q")
         self.files("a.py", ".serena/project.yml", ".serena/project.local.yml")
+        self.status("--trust", "yes")
         self.start()
         for name in ("project.yml", "project.local.yml"):
             self.assertEqual((self.settings / name).read_text(), "x\n")

@@ -1339,8 +1339,32 @@ class KeptApprovalTests(Base):
         write(self.repo / "README.md", "New\n")
         self.prove("later")
         self.stage("README.md")
-        out = self.blocked(*self.VERIFY, "--amend", "user asked")
-        self.assertIn("has no review verdict", out)
+        amend = (*self.VERIFY, "--amend", "user asked")
+        self.assertIn("has no review verdict", self.blocked(*amend))
+
+    def test_the_review_of_an_amend_shows_the_commit_that_it_replaces(self):
+        git(self.repo, "add", ".prime")
+        write(self.repo / "app.py", "print('by the user')\n")
+        git(self.repo, "commit", "-qam", "of the user")
+        write(self.repo / "other.py", "print(1)\n")
+        self.prove("later")
+        amend = (*self.VERIFY, "--amend", "user asked")
+        out = self.stage("other.py")
+        self.assertIn("git diff --cached", out)
+        tree = commit_guard.load_record(self.repo, "reviewed")["index_tree"]
+        self.say("reviewed", tree, "approved", "only what is staged")
+        said = self.blocked(*amend)
+        self.assertIn("nobody reviewed the code of", said)
+        self.assertIn("`record reviewed --amend`", said)
+        out = self.ok("record", "reviewed", "--amend")
+        base, named = re.search(r"`git diff (\w+) (\w+)`", out).groups()
+        self.assertEqual(named, tree)
+        shown = git(self.repo, "diff", "--name-only", base, named).split()
+        self.assertLessEqual({"app.py", "other.py"}, set(shown))
+        self.say("reviewed", tree, "approved", "all of it")
+        self.ok(*amend)
+        git(self.repo, "commit", "-q", "--amend", "-m", "again")
+        self.ok("check-commit", "reviewed")
 
     def test_a_commit_that_differs_from_the_record_still_needs_a_review(self):
         self.stage("app.py")
@@ -1717,7 +1741,7 @@ class ContractTests(Base):
         self.commit()
         self.new_contract("done-one", passed=True)
         git(self.repo, "add", "-A")
-        self.ok("record", "reviewed")
+        self.ok("record", "reviewed", "--amend")
         self.review()
         out = self.ok(
             *("verify", "reviewed", "--contract", "done-one"),

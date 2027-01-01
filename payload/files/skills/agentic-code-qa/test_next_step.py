@@ -3841,6 +3841,8 @@ class PushTests(StepBase):
             "trivy fs --scanners vuln .",
             "trivy fs \\\n  --scanners vuln \\\n  --exit-code 1 .",
             "trivy config .",
+            "cd supply_chain && go test ./...",
+            "python3 -m pytest tests/test_supply_chain.py",
             "make lint || { echo 'gitleaks runs in CI'; exit 1; }",
         ):
             with self.subTest(text=text):
@@ -3857,6 +3859,14 @@ class PushTests(StepBase):
                 self.hook(f"#!/bin/sh\nmake lint\n{text}\n")
                 said = self.step("--contract", "task")["do"][-1]
                 self.assertEqual(said, "`git push up main`")
+        # The script of this setup counts when the project has it.
+        own_scan = "#!/bin/sh\npython3 scripts/supply_chain.py --worktree\n"
+        self.write("hook", own_scan)
+        for text, found in (("def stock(): ...\n", False), ("KNOWN_BAD = {}\n", True)):
+            self.write("scripts/supply_chain.py", text)
+            self.assertEqual(next_step._looks_for_secrets(self.repo, "hook", ""), found)
+        (self.repo / "scripts/supply_chain.py").unlink()
+        (self.repo / "hook").unlink()
         # A hook that only looks for secrets checks no code, but it is a scan.
         self.add_check()
         self.hook("#!/bin/sh\ngitleaks git\n")
