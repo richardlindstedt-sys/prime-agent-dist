@@ -7,6 +7,8 @@ installer, concurrent hostile filesystem changes are not supported.
 
 import argparse
 import ctypes
+import functools
+import grp
 import gzip
 import hashlib
 import importlib.util
@@ -14,6 +16,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
@@ -60,8 +63,38 @@ def _absolute(path):
 
 
 def _attributes(fd):
-    if os.listxattr(fd):
-        raise DistributionError("extended attributes or ACLs are not supported")
+    # SELinux puts its label on every file.
+    if any(name != "security.selinux" for name in os.listxattr(fd)):
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        raise DistributionError(
+            f"extended attributes or ACLs are not supported: {path}"
+        )
+
+
+@functools.cache
+def _private_group(gid):
+    """Tell whether only this user is in a group, as with Ubuntu's own groups."""
+    try:
+        user, group = pwd.getpwuid(os.geteuid()), grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return (
+        group.gr_name == user.pw_name
+        and set(group.gr_mem) <= {user.pw_name}
+        and all(
+            item.pw_uid == user.pw_uid for item in pwd.getpwall() if item.pw_gid == gid
+        )
+    )
+
+
+def _writable_by_others(info):
+    """The rule of setup_lib/version.py, which is loaded only after these checks.
+
+    Group write is harmless only for the user's own private group. Callers also
+    refuse ACLs, which can hide behind it.
+    """
+    mode = info.st_mode
+    return bool(mode & 0o002 or mode & 0o020 and not _private_group(info.st_gid))
 
 
 def _mount_id(fd):
@@ -94,12 +127,16 @@ def _directory(path):
             info = os.fstat(fd)
             if info.st_uid not in (0, os.geteuid()):
                 raise DistributionError("untrusted directory owner")
-            if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-                raise DistributionError("unsafe writable directory")
+            if _writable_by_others(info) and not info.st_mode & stat.S_ISVTX:
+                raise DistributionError(
+                    f"unsafe writable directory: /{'/'.join(parts[:index])}; "
+                    "remove the write access of others (chmod go-w) or use another "
+                    "folder"
+                )
             _attributes(fd)
             if index == len(parts):
-                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                    raise DistributionError("unsafe selected directory")
+                if info.st_uid != os.geteuid() or _writable_by_others(info):
+                    raise DistributionError(f"unsafe selected directory: {path}")
                 _mount_id(fd)
                 return fd
             child = os.open(parts[index], DIR_FLAGS, dir_fd=fd)
@@ -114,8 +151,10 @@ def _child_dir(parent, name):
     fd = os.open(name, DIR_FLAGS, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise DistributionError("unsafe directory ownership or permissions")
+        if info.st_uid != os.geteuid() or _writable_by_others(info):
+            raise DistributionError(
+                f"unsafe directory ownership or permissions: {name}"
+            )
         _attributes(fd)
         if _mount_id(parent) != _mount_id(fd):
             raise DistributionError("filesystem mount boundary in checked path")
@@ -134,11 +173,12 @@ def _bootstrap_read(parent, name):
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
             or info.st_uid != os.geteuid()
-            or info.st_mode & 0o7022
+            or info.st_mode & 0o7000
+            or _writable_by_others(info)
             or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)
             or info.st_size > MAX_FILE
         ):
-            raise DistributionError("unsafe validation module")
+            raise DistributionError(f"unsafe validation module: {name}")
         _attributes(fd)
         if _mount_id(parent) != _mount_id(fd):
             raise DistributionError("filesystem mount boundary in validation modules")

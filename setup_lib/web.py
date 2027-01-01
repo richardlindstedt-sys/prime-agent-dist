@@ -235,9 +235,7 @@ def install(home):
     home = Path(home)
     warnings = []
 
-    def works(folder):
-        if not _browser_ready(folder):
-            return False
+    def loads(folder):
         python = str(folder / "venv/bin/python")
         try:
             serena.run(
@@ -248,6 +246,17 @@ def install(home):
         except core.SetupError:
             return False
         return True
+
+    def works(folder):
+        return _browser_ready(folder) and loads(folder)
+
+    def usable(folder):
+        try:
+            for name in TOOLS:
+                _check_server(name, home, folder)
+        except core.SetupError:
+            return False
+        return loads(folder)
 
     def finish(folder):
         program = _install_browser(folder)
@@ -265,6 +274,7 @@ def install(home):
         pins=[SOURCE / name for name in FILES],
         sync=("--only-binary", ":all:", "--compile-bytecode"),
         works=works,
+        usable=usable,
         finish=finish,
     )
     return status, (warnings[0] if warnings else None)

@@ -9,13 +9,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,7 @@ SKILL_DIR = Path(__file__).resolve().parent
 if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
+import docs_search  # noqa: E402
 import docs_sources  # noqa: E402
 import project_sources  # noqa: E402
 
@@ -126,6 +128,22 @@ class Case(unittest.TestCase):
         self.assertIn("STOPPED: ", output)
         return output
 
+    def follow(self, output: str, words: str = "") -> str:
+        """Run the only command of this script that a text prints with these words."""
+        found = re.findall(r"`python3 \S+/project_sources\.py ([^`]*)`", output)
+        found = [command for command in found if words in command]
+        self.assertEqual(len(found), 1, output)
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            code = project_sources.main(shlex.split(found[0]))
+        self.assertEqual(code, 0, printed.getvalue())
+        return printed.getvalue()
+
+    def configure(self, folder: Path, *entries: dict[str, object]) -> Path:
+        """Write a file with entries, as somebody else or an older version left it."""
+        self.write(folder, {str(docs_sources.CONFIG): json.dumps({"sources": entries})})
+        return folder / docs_sources.CONFIG
+
     def entries(self, folder: Path | None = None) -> list[dict]:
         file = (folder or self.project) / docs_sources.CONFIG
         if not file.exists():
@@ -134,6 +152,9 @@ class Case(unittest.TestCase):
 
     def points(self, output: str) -> str:
         return output.partition("POINTS TO COMPARE")[2].partition("NEXT STEP")[0]
+
+
+OTHER_SKILL = "---\nname: other\ndescription: Does other\n---\nText\n"
 
 
 class LookTests(Case):
@@ -403,6 +424,88 @@ class LookTests(Case):
         self.assertFalse([x for x in output.splitlines() if x.startswith("  1. `rm")])
 
 
+class KeptLookTests(Case):
+    """Two looks at the same source, one of which does not end well."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.address = self.remote("other/kit", {"README.md": "# Kit\n", "a.md": "x"})
+        self.ok("look", self.address)
+
+    def looks(self) -> dict[Path, str]:
+        folder = self.home / ".cache/prime-agent-docs"
+        files = {store: store / ".git/look.json" for store in folder.iterdir()}
+        return {s: f.read_text() if f.exists() else "" for s, f in files.items()}
+
+    def test_a_look_that_fails_keeps_the_last_good_one(self) -> None:
+        good = self.looks()
+        self.assertEqual(len(good), 1)
+        away = self.server / "away"
+        (self.server / "other").rename(away)
+        # It could be a website now, which does not answer or lets nobody in.
+        for answer, said in (
+            ("no answer", "neither a repository nor a website was found"),
+            ("HTTP 403", "it cannot be copied: 'HTTP 403'. The last look"),
+        ):
+            error = project_sources.docs_search.CopyError(answer)
+            with mock.patch.object(
+                project_sources.docs_search, "copy_website", side_effect=error
+            ):
+                self.assertIn(said, self.refused("look", self.address))
+                self.assertEqual(self.looks(), good)
+                if answer == "no answer":
+                    continue
+                # Without a look that `add` would take, the new one counts.
+                later = time.time() + project_sources.LOOK_HOURS * 3600 + 1
+                with mock.patch.object(project_sources.time, "time", lambda: later):
+                    self.ok("look", self.address)
+                self.assertNotEqual(self.looks(), good)
+        away.rename(self.server / "other")
+        self.ok("look", self.address)
+        good = self.looks()
+        for error in (KeyboardInterrupt, project_sources.Problem("no")):
+            with (
+                mock.patch.object(project_sources, "compare", side_effect=error),
+                suppress(KeyboardInterrupt),
+            ):
+                self.run_it("look", self.address)
+            self.assertEqual(self.looks(), good)
+        # What `add` needs is still there.
+        self.ok("add", self.address, "--use", "reference", "--description", "x")
+
+    def test_a_new_look_takes_the_place_of_the_old_one(self) -> None:
+        (store,) = good = self.looks()
+        # A stop that nobody could catch left a part of a look.
+        new = Path(docs_sources.copy_folder(self.home, "new look", store.name))
+        self.write(new, {"old.md": "x", ".git/look.json": "{}", "dir/old.md": "x"})
+        (new / "link").symlink_to(self.project)
+        self.repository(self.server / "other/kit", {"b.md": "# New\n"})
+        output = self.ok("look", self.address)
+        self.assertEqual(list(self.looks()), [store])
+        self.assertNotEqual(self.looks(), good)
+        self.assertIn('"b.md"', self.looks()[store])
+        self.assertFalse((store / "old.md").exists() or (store / "link").exists())
+        self.assertTrue((self.project / "app.py").exists())
+        # The folder that it names is the one that stays.
+        folder = re.findall(r"its texts are in (\S+?)\. They", output)
+        self.assertTrue(Path(*folder, "b.md").is_file(), output)
+
+    def test_a_second_look_at_the_same_time_has_to_wait(self) -> None:
+        real, second = project_sources.read_source, []
+
+        def read(*args: object) -> project_sources.Content:
+            if not second:
+                second.append("")
+                second[0] = self.refused("look", self.address)
+            return real(*args)
+
+        with mock.patch.object(project_sources, "read_source", read):
+            self.ok("look", self.address)
+        self.assertIn("another session looks at this source just now", second[0])
+        self.assertEqual(len(self.looks()), 1)
+        self.assertIn('"a.md"', *self.looks().values())
+
+
 class PointTests(Case):
     def test_planted_conflicts(self) -> None:
         about = "Builds validated react forms from a schema"
@@ -458,6 +561,27 @@ class PointTests(Case):
         self.write(team, {"STYLE.md": HANDBOOK})
         self.assertIn("none found", self.points(self.ok("look", str(team))))
 
+    def test_none_found_names_the_texts_that_were_not_compared(self) -> None:
+        about = "# Forms\n\n## Indentation\n\nAlways use four spaces. Never use tabs.\n"
+        kit = self.remote("other/kit", {"README.md": "# Kit\n", "docs/a.md": about})
+        skill = SKILL.format(name="forms", about="Builds forms")
+        only = {"README.md": "# Skills\n", "skills/forms/SKILL.md": skill}
+        skills = self.remote("other/skills", only)
+        nothing = ", candidates and not yet conflicts\n  none found\n\n"
+        # A project without rules has nothing to compare them with.
+        self.assertEqual(self.points(self.ok("look", kit)), nothing)
+        self.write(self.project, {"AGENTS.md": "Use tabs.\n"})
+        output = self.ok("look", kit)
+        said = "none found. Not compared, because they do not sound like rules: "
+        self.assertIn(f"{said}'docs/a.md'. Should they become rules? ", output)
+        again = self.points(self.follow(output, " --paths ."))
+        self.assertIn("[rules] indentation", again)
+        self.assertIn("source: docs/a.md:5 'Always use four spaces.", again)
+        # After that look there is no such text, and the README of skills is none.
+        self.write(self.project, {"AGENTS.md": "Say what you changed.\n"})
+        for words in ((kit, "--paths", "."), (skills,)):
+            self.assertEqual(self.points(self.ok("look", *words)), nothing)
+
     def test_each_package_of_a_repository_has_its_rules(self) -> None:
         tabs = "- Always indent with tabs.\n"
         settings = '{"formatter": {"indentStyle": "tab"}}'
@@ -511,7 +635,7 @@ class PointTests(Case):
         self.assertFalse(project_sources._session_skills(self.project)[1])
 
 
-class AddTests(Case):
+class KitCase(Case):
     def setUp(self) -> None:
         super().setUp()
         self.write(self.project, {"AGENTS.md": "Indent with tabs.\n"})
@@ -519,6 +643,27 @@ class AddTests(Case):
             "other/kit", {"docs/a.md": "# A\n", "STYLE.md": HANDBOOK}
         )
 
+    def counts(self, repo: Path | None = None) -> list[tuple[str, ...]]:
+        """What the agent gets to see in a project: use, version and exceptions."""
+        found = docs_sources.resolve_sources(repo or self.project)
+        self.assertEqual(found["errors"], [])
+        return [
+            (docs_sources.use_of(s), s.get("ref", ""), *s.get("exceptions", []))
+            for s in found["sources"]
+        ]
+
+    def versions(self, *entries: dict[str, object], home: bool = True) -> None:
+        """Write entries of the kit, which has the branches v1 and v2."""
+        if "v1" not in self.git(self.server / "other/kit", "branch"):
+            for name in ("v1", "v2"):
+                self.git(self.server / "other/kit", "branch", name)
+        kit = {"type": "git", "location": self.kit, "description": "x"}
+        config = json.dumps({"sources": [{**kit, **entry} for entry in entries]})
+        folder = self.home if home else self.project
+        self.write(folder, {str(docs_sources.CONFIG): config})
+
+
+class AddTests(KitCase):
     def test_nothing_is_added_without_a_look(self) -> None:
         output = self.refused(
             "add", self.kit, "--use", "reference", "--description", "x"
@@ -755,15 +900,6 @@ class AddTests(Case):
         uses = [entry.get("use") for entry in self.entries(self.home)]
         self.assertEqual(uses, [None, "design"])
 
-    def counts(self, repo: Path | None = None) -> list[tuple[str, ...]]:
-        """What the agent gets to see in a project: use, version and exceptions."""
-        found = docs_sources.resolve_sources(repo or self.project)
-        self.assertEqual(found["errors"], [])
-        return [
-            (docs_sources.use_of(s), s.get("ref", ""), *s.get("exceptions", []))
-            for s in found["sources"]
-        ]
-
     def test_the_choice_counts_for_each_way_to_write_an_entry(self) -> None:
         """Exactly one entry is left that counts, here and nowhere else."""
         other = self.home / "work/other"
@@ -866,21 +1002,11 @@ class AddTests(Case):
         output = self.ok("add", self.kit, "--use", "examples=docs")
         self.assertNotIn("which wins here", output)
 
-    def versions(self, *entries: dict[str, object], home: bool = True) -> None:
-        """Write entries of the kit, which has the branches v1 and v2."""
-        if "v1" not in self.git(self.server / "other/kit", "branch"):
-            for name in ("v1", "v2"):
-                self.git(self.server / "other/kit", "branch", name)
-        kit = {"type": "git", "location": self.kit, "description": "x"}
-        config = json.dumps({"sources": [{**kit, **entry} for entry in entries]})
-        folder = self.home if home else self.project
-        self.write(folder, {str(docs_sources.CONFIG): config})
-
     def test_one_version_is_removed_and_the_others_stay(self) -> None:
         self.versions({"name": "kit1", "ref": "v1"}, {"name": "kit2", "ref": "v2"})
         self.refused("remove", "kit1")
         output = self.ok("remove", "kit1", "--all-projects")
-        self.assertNotIn("kit2", output)
+        self.assertNotIn('"ref": "v2"', output)
         self.assertEqual(self.counts(), [("rules", "v2")])
 
     def test_a_version_of_this_project_alone_goes_without_a_question(self) -> None:
@@ -900,7 +1026,7 @@ class AddTests(Case):
                 both = [("reference", "v2"), ("rules", "v1")]
                 self.assertEqual(sorted(self.counts()), both)
                 output = self.ok("remove", "kit2")
-                self.assertNotIn("kit1", output)
+                self.assertNotIn('"ref": "v1"', output)
                 self.assertEqual(self.counts(), [("rules", "v1")])
                 self.assertEqual(self.counts(other), [("rules", "v1")])
 
@@ -910,7 +1036,7 @@ class AddTests(Case):
             {"name": "kit2", "ref": "v2", "projects": [str(self.project)]},
         )
         self.assertEqual(self.counts(), [("rules", "v2")])
-        self.refused("remove", "kit2")
+        self.assertNotIn("--ref, one of", self.refused("remove", "kit2"))
         self.assertEqual(self.counts(), [("rules", "v2")])
         self.ok("remove", "kit2", "--all-projects")
         self.assertEqual(self.entries(self.home), [])
@@ -964,7 +1090,7 @@ class AddTests(Case):
                 self.ok("look", self.kit, "--ref", "v2", "--paths", ".")
                 add = ("add", self.kit, "--ref", "v2", "--use", "rules=.")
                 output = self.ok(*add, "--point", "1=replace", "--point", "2=none")
-                self.assertIn("Two versions are one now, with the", output)
+                self.assertIn("Two entries of it are one now, with the", output)
                 self.assertEqual(self.counts(), [("rules", "v2", "a: b", "c: d")])
 
     def test_one_of_three_versions_goes_without_a_question(self) -> None:
@@ -997,6 +1123,13 @@ class AddTests(Case):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.counts(), [("rules", "", exception[1])])
         output = self.ok("add", self.kit, "--name", "Kit", "--all-projects")
+        self.assertNotIn("does not have", output)
+
+    def test_an_exception_with_a_backtick_that_counts_here_is_not_missing(self) -> None:
+        text = "imports:  `@/` is ours"
+        mine = {"name": "Kit", "projects": [str(self.project)], "exceptions": [text]}
+        self.versions({"name": "Kit"}, mine)
+        output = self.ok("add", self.kit, "--exception", text, "--all-projects")
         self.assertNotIn("does not have", output)
 
     def test_a_folder_with_a_slash_and_a_part_beside_the_whole(self) -> None:
@@ -1233,6 +1366,448 @@ class AddTests(Case):
         self.assertEqual(self.entries()[0], old)
 
 
+class SameSourceTests(KitCase):
+    """One source in two files, at two versions or under two addresses."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.server / "other/kit.git").symlink_to("kit")
+
+    def test_an_address_with_and_without_git_is_one_source(self) -> None:
+        twice = f"{self.kit}.git"
+        self.ok("look", self.kit)
+        about = ("--description", "x")
+        self.ok("add", self.kit, "--use", "reference=.", *about)
+        self.ok("look", twice)
+        self.ok("add", twice, "--use", "design=.")
+        self.assertEqual(self.counts(), [("design", "")])
+        for name in ("v1", "v2"):
+            self.git(self.server / "other/kit", "branch", name)
+        output = self.ok("look", twice, "--ref", "v1")
+        self.assertIn("there already at another version", self.points(output))
+
+    def test_its_rules_do_not_contradict_themselves_under_the_other_address(
+        self,
+    ) -> None:
+        kit = {"type": "git", "location": self.kit, "use": "rules"}
+        self.configure(self.project, kit)
+        (source,) = docs_sources.resolve_sources(self.project)["sources"]
+        docs_sources.add_fetch_command(source, self.project, self.home)
+        subprocess.run(["sh", "-c", source["fetch_command"]], check=True)
+        output = self.points(self.ok("look", f"{self.kit}.git"))
+        self.assertIn("AGENTS.md:1", output)
+        self.assertNotIn("kit: STYLE.md", output)
+        self.assertNotIn("source 1: STYLE.md", output)
+
+    def test_two_entries_of_one_repository_become_one(self) -> None:
+        """Version 0.22.0 saved a second entry for the other address."""
+        kit = {"type": "git", "location": self.kit, "use": "rules"}
+        self.configure(self.project, kit, {**kit, "location": f"{self.kit}.git"})
+        self.ok("look", self.kit)
+        output = self.ok("add", self.kit, "--use", "reference")
+        self.assertIn("Two entries of it are one now", output)
+        self.assertEqual(self.counts(), [("reference", "")])
+        self.ok("remove", self.kit)
+        self.assertEqual(self.entries(), [])
+
+    def test_a_second_entry_from_before_it_was_a_repository(self) -> None:
+        entry = {"location": self.kit, "use": "rules", "name": "Kit"}
+        both = [
+            {**entry, "type": "url", "exceptions": ["a"]},
+            {**entry, "type": "git", "exceptions": ["b"]},
+        ]
+        self.configure(self.project, *both)
+        self.ok("look", self.kit)
+        output = self.ok("add", self.kit, "--use", "reference")
+        self.assertIn("Two entries of it are one now", output)
+        self.assertEqual(self.counts(), [("reference", "", "a", "b")])
+        self.assertEqual(self.entries()[0]["type"], "git")
+
+    def test_folders_named_kit_and_kit_git_are_two_sources(self) -> None:
+        for name in ("kit", "kit.git"):
+            self.write(self.home / "work" / name, {"a.md": "# A\n"})
+            self.ok("look", f"../{name}")
+            about = ("--description", "x", "--name", name)
+            self.ok("add", f"../{name}", "--use", "reference", *about)
+        self.ok("remove", "../kit.git")
+        (left,) = self.entries(self.home)
+        self.assertEqual(left["location"], "~/work/kit")
+        same = project_sources._same_address
+        self.assertFalse(same("/work/kit", "/work/kit.git"))
+        self.assertFalse(same("../kit", "../kit.git"))
+        self.assertTrue(same("https://x.y/kit", "https://x.y/kit.git/"))
+        self.assertTrue(same("git@x.y:kit.git", "git@x.y:kit"))
+        self.assertFalse(same("file:///work/kit", "file:///work/kit.git"))
+
+    def test_the_entry_for_all_projects_under_the_other_address(self) -> None:
+        """The one of this project goes before it, as under the same address."""
+        mine = {"projects": [str(self.project)], "use": "rules"}
+        kit = {"type": "git", "location": self.kit, "use": "rules"}
+        self.configure(self.home, kit, {**kit, "location": f"{self.kit}.git", **mine})
+        self.ok("add", self.kit, "--use", "reference")
+        self.assertEqual(self.counts(), [("reference", "")])
+        self.assertEqual(self.counts(self.home / "work"), [("rules", "")])
+
+    def test_the_users_own_entry_under_the_other_address(self) -> None:
+        """No rule of it stays behind when the use changes for this project."""
+        kit = {"type": "git", "location": self.kit, "use": "rules", "name": "book"}
+        self.configure(self.home, kit)
+        self.ok("look", self.kit)
+        output = self.refused("remove", "book")
+        team = {**kit, "location": f"{self.kit}.git", "name": "kit"}
+        self.configure(self.project, team)
+        self.assertEqual(self.counts(), [("rules", "")])
+        self.follow(output, "add ")
+        self.assertEqual(self.counts(), [("reference", "")])
+        self.assertIn("counts in all projects", self.refused("remove", "kit"))
+        self.ok("remove", "kit", "--all-projects")
+        self.assertEqual(self.counts(), [])
+
+    def test_an_entry_saved_as_a_website_becomes_the_repository(self) -> None:
+        self.configure(
+            self.project,
+            {"type": "url", "location": self.kit, "name": "Kit", "use": "reference"},
+        )
+        self.ok("look", self.kit)
+        self.ok("add", self.kit, "--use", "design")
+        (entry,) = self.entries()
+        self.assertEqual((entry["type"], entry["use"]), ("git", "design"))
+
+    def test_remove_with_a_version_takes_only_that_entry(self) -> None:
+        kit = {"name": "Kit", "use": "reference"}
+        self.versions({**kit, "ref": "v1"}, {**kit, "ref": "v2"}, kit, home=False)
+        output = self.refused("remove", "Kit", "--ref", "v3")
+        said = "no entry of 'Kit' has the version 'v3'; there is: HEAD, v1, v2"
+        self.assertIn(said, output)
+        self.assertEqual(len(self.entries()), 3)
+        output = self.ok("remove", "Kit", "--ref", "v1")
+        self.assertEqual(output.count("Removed: "), 1)
+        self.assertIn("Still there: Kit (v2) at v2, reference, in ", output)
+        self.assertEqual(self.counts(), [("reference", "v2"), ("reference", "")])
+        self.ok("remove", "Kit", "--ref", "HEAD")
+        self.assertEqual(self.counts(), [("reference", "v2")])
+        self.assertIn(
+            "--ref names an entry",
+            self.refused("remove", "Kit", "--ref", "v2", "--skill", "forms"),
+        )
+
+    def test_the_command_for_an_entry_says_what_goes_with_it(self) -> None:
+        kit = {"name": "Kit", "use": "reference"}
+        part = {**kit, "paths": ["docs"]}
+        self.versions(
+            {**kit, "ref": "v1"}, kit, part, {**part, "ref": "v2"}, home=False
+        )
+        output = self.ok("remove", "Kit", "--ref", "v1")
+        lines = [line for line in output.splitlines() if "Still there" in line]
+        self.assertEqual(len(lines), 3)
+        self.assertRegex(
+            lines[0], r"^Still there: Kit, reference, .*with the other part"
+        )
+        for line in lines[1:]:  # their labels name one entry
+            self.assertNotIn("with the other parts", line)
+            self.assertNotIn("--ref", line)
+        self.follow(lines[1])
+        self.assertEqual(len(self.entries()), 2)
+        self.follow(lines[0])
+        self.assertEqual([e.get("ref") for e in self.entries()], ["v2"])
+
+    def test_an_entry_of_one_file_goes_and_that_of_the_other_is_named(self) -> None:
+        kit = {"name": "Kit", "use": "reference"}
+        self.versions({**kit, "ref": "v2"})
+        self.versions({**kit, "ref": "v1"}, home=False)
+        said = "take out only one version (--ref, one of v1, v2), or keep it here"
+        self.assertIn(said, self.refused("remove", "Kit"))
+        output = self.ok("remove", "Kit", "--ref", "v1")
+        self.assertEqual(self.entries(), [])
+        self.assertIn("Still there: Kit at v2, reference, in ", output)
+        self.follow(output, "--all-projects")
+        self.assertEqual(self.counts(), [])
+
+    def test_a_replaced_version_that_still_counts_from_the_other_file(self) -> None:
+        kit = {"name": "Kit", "use": "reference", "ref": "v1"}
+        self.versions(kit)
+        self.versions(kit, home=False)
+        self.assertEqual(self.counts(), [("reference", "v1")])
+        self.ok("look", self.kit, "--ref", "v2")
+        words = ("add", self.kit, "--ref", "v2", "--use", "design=.", "--point")
+        output = self.ok(*words, "1=replace")
+        self.assertIn("Another version of it still counts here", output)
+        self.assertEqual(self.counts(), [("design", "v2"), ("reference", "v1")])
+        self.follow(output, "remove")
+        self.assertEqual(self.counts(), [("design", "v2")])
+
+    def test_parts_of_one_source_stay_parts_when_the_version_changes(self) -> None:
+        kit = {"ref": "v1", "use": "reference"}
+        self.versions({**kit, "paths": ["docs"]}, {**kit, "paths": ["STYLE.md"]})
+        self.ok("look", self.kit, "--ref", "v2")
+        words = ("--ref", "v2", "--use", "design=docs", "--point", "1=replace")
+        output = self.ok("add", self.kit, *words, "--all-projects")
+        self.assertNotIn("are one now", output)
+        both = [("design", "v2"), ("reference", "v2")]
+        self.assertEqual(sorted(self.counts()), both)
+
+    def test_a_line_about_a_merge_shows_what_was_in_the_file(self) -> None:
+        kit = {"name": "Kit", "use": "reference"}
+        self.versions({**kit, "ref": "v1"}, {**kit, "ref": "v2"}, home=False)
+        self.ok("look", self.kit)
+        words = ("--use", "design=.", "--point", "1=replace")
+        output = self.ok("add", self.kit, *words)
+        self.assertRegex(output, r'Removed: \{.*"ref": "v2"')
+        self.assertEqual(self.counts(), [("design", "")])
+
+    def test_a_name_or_an_exception_for_one_version_or_part(self) -> None:
+        address = "https://github.com/a/kit"
+        kit = {"type": "git", "location": address, "name": "Kit", "use": "rules"}
+        entries = [
+            {**kit, "ref": "v1", "paths": ["docs"]},
+            {**kit, "ref": "v1"},
+            {**kit, "ref": "feature/x"},
+        ]
+        for words, changed in (
+            ((address,), [0, 1, 2]),
+            ((address, "--ref", "v1"), [0, 1]),
+            ((f"{address}/tree/v1/docs",), [0]),
+            ((f"{address}/tree/v1",), [0, 1]),
+            ((f"{address}/tree/feature/x",), [2]),
+        ):
+            for more in (("--name", "New"), ("--exception", "a: b")):
+                with self.subTest(words=words, more=more):
+                    self.configure(self.project, *entries)
+                    self.ok("add", *words, *more)
+                    found = [
+                        number
+                        for number, entry in enumerate(self.entries())
+                        if entry not in entries
+                    ]
+                    self.assertEqual(found, changed)
+        self.configure(self.project, *entries)
+        output = self.refused("add", f"{address}/tree/v3/docs", "--name", "New")
+        self.assertIn("but not with this version and folder", output)
+        self.assertEqual(self.entries(), entries)
+
+    def test_an_exception_goes_to_the_file_with_the_rules(self) -> None:
+        """The project's own file has another part, which is only to look things up."""
+        text = "tabs: `ours` here"
+        kit = {"type": "git", "location": self.kit, "name": "Kit"}
+        part = {**kit, "paths": ["docs"], "use": "reference"}
+        mine = {**kit, "use": "rules", "projects": [str(self.project)]}
+        self.configure(self.project, part)
+        self.configure(self.home, {**kit, "use": "rules"}, mine)
+        words = ("add", self.kit, "--exception", text)
+        output = self.ok(*words, "--all-projects")
+        self.assertIn(f"does not have: {text}", output)
+        found = re.findall(r"here\? `python3 \S+ (add .*?)`\n", output)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(project_sources.main(shlex.split(found[0])), 0)
+        self.assertEqual(self.entries(), [part])
+        self.assertIn(("rules", "", text.replace("`", "'")), self.counts())
+        # Now this project has it too, whatever the signs are that a list changes.
+        self.assertNotIn("does not have", self.ok(*words, "--all-projects"))
+
+    def test_a_new_part_of_a_website_keeps_its_sign_in(self) -> None:
+        site = {"type": "url", "location": "https://docs.example.com/a", "name": "W"}
+        site |= {"use": "reference", "description": "x"}
+        self.configure(self.home, {**site, "auth_env": "TOKEN"})
+        self.configure(self.project, {**site, "paths": ["x"]})
+        self.ok("add", site["location"], "--use", "design=.")
+        self.assertEqual(self.entries()[1]["auth_env"], "TOKEN")
+        self.assertNotIn("auth_env", self.entries()[0])
+
+    def test_two_sources_with_one_name_need_an_address(self) -> None:
+        other = self.remote("more/kit", {"a.md": "# A\n"})
+        entry = {"type": "git", "location": self.kit, "name": "Kit"}
+        self.configure(self.project, entry)
+        self.configure(self.home, {**entry, "location": other})
+        output = self.refused("remove", "Kit", "--all-projects")
+        self.assertIn("2 sources have the name 'Kit'. Name the address", output)
+        self.ok("remove", other, "--all-projects")
+        self.assertEqual(self.entries(), [entry])
+
+    def test_a_removal_by_name_takes_no_skill_of_another_source(self) -> None:
+        other = self.remote("more/kit", {"s/SKILL.md": OTHER_SKILL})
+        self.ok("look", other)
+        plan = self.ok("add", other, "--skill", "other")
+        digest = re.findall(r"--apply ([0-9a-f]{32})", plan)[-1]
+        self.ok("add", other, "--skill", "other", "--apply", digest)
+        self.configure(
+            self.project, {"type": "git", "location": self.kit, "name": "kit"}
+        )
+        output = self.refused("remove", "kit")
+        self.assertIn("2 sources have the name 'kit'", output)
+        self.assertIn(other, output)
+        self.assertIn("PLAN: remove", self.ok("remove", "kit", "--skill", "other"))
+        self.assertIn("Removed: ", self.ok("remove", self.kit))
+
+    def test_names_that_differ_only_in_case(self) -> None:
+        other = self.remote("more/kit", {"a.md": "# A\n"})
+        entry = {"type": "git", "location": self.kit, "name": "kit", "use": "design"}
+        self.configure(self.project, entry)
+        self.ok("look", other)
+        words = ("add", other, "--use", "design", "--description", "x")
+        output = self.refused(*words, "--name", "Kit")
+        self.assertIn("the name 'kit' belongs to", output)
+        # An older version allowed them: each can still be changed and removed.
+        self.configure(self.project, entry, {**entry, "location": other, "name": "Kit"})
+        self.ok(*words)
+        self.ok("remove", "Kit")
+        self.assertEqual(self.entries(), [entry])
+        self.ok("remove", "KIT")
+        self.assertEqual(self.entries(), [])
+
+    def test_what_remove_leaves_in_other_projects_is_named(self) -> None:
+        other = self.home / "work/other"
+        self.repository(other, {"a": ""})
+        theirs = {"ref": "v2", "name": "kit2", "projects": [str(other)]}
+        self.versions({"name": "kit1", "ref": "v1"}, theirs)
+        output = self.ok("remove", "kit1", "--all-projects")
+        self.assertRegex(output, r'Still there for other projects, in .*"ref": "v2"')
+        self.assertEqual(self.counts(other), [("rules", "v2")])
+        # Something else is no matter of this command.
+        unrelated = {
+            "location": "https://git.example.com/a/b",
+            "projects": [str(other)],
+        }
+        self.versions({"name": "kit1", "ref": "v1"}, unrelated)
+        self.assertNotIn("Still there", self.ok("remove", "kit1", "--all-projects"))
+
+    def test_what_counts_after_the_last_entry_of_a_worktree_is_named(self) -> None:
+        """Without a file of its own, a worktree follows that of the main checkout."""
+        tree = self.home / "work/tree"
+        self.git(self.project, "worktree", "add", "-q", str(tree))
+        kit = {"type": "git", "location": self.kit, "name": "Kit", "use": "rules"}
+        self.configure(self.project, kit)
+        self.configure(tree, {**kit, "use": "reference"})
+        output = self.ok("remove", "Kit", repo=tree)
+        self.assertEqual(output.count("Removed: "), 1)
+        shown = f"Still there: Kit, rules, in {self.project / docs_sources.CONFIG}"
+        self.assertIn(shown, output)
+        self.assertEqual(self.entries(), [kit])
+        other = {**kit, "location": "https://git.example.com/a/b", "name": "B"}
+        self.configure(self.project, other)
+        self.configure(tree, kit)
+        output = self.ok("remove", "Kit", repo=tree)
+        self.assertIn("Counts here now, and did not before: B, rules, in ", output)
+
+    def test_a_removal_writes_only_where_an_entry_goes(self) -> None:
+        kit = {"type": "git", "location": self.kit, "name": "Kit", "use": "reference"}
+        other = self.home / "work/other"
+        self.repository(other, {"a": ""})
+        both = {"projects": [str(self.project), str(other)], "use": "rules"}
+        shared = {
+            "type": "url",
+            "location": "https://example.com/",
+            "name": "X",
+            **both,
+        }
+        file = self.configure(self.home, shared)  # in one line, as nobody would save it
+        before = file.read_bytes(), file.stat().st_ino
+        self.configure(self.project, kit)
+        self.ok("remove", "Kit")
+        self.assertEqual((file.read_bytes(), file.stat().st_ino), before)
+        # Nor is an entry split that the command is not about.
+        self.configure(self.home, shared, {**kit, **both})
+        self.ok("remove", "Kit")
+        kept = {**kit, **both, "projects": [str(other)]}
+        self.assertEqual(self.entries(self.home), [shared, kept])
+        self.ok("add", "https://example.com/", "--use", "design=.")
+        self.assertEqual(self.entries(self.home)[1], kept)
+
+    def test_all_projects_leaves_an_unrelated_entry_that_is_hidden_here(self) -> None:
+        other = {"type": "git", "location": "https://git.example.com/a/b", "name": "B"}
+        mine = {**other, "ref": "v9", "projects": [str(self.project)]}
+        kit = {"type": "git", "location": self.kit, "name": "Kit"}
+        self.configure(self.home, kit, other, mine)
+        self.ok("remove", "Kit", "--all-projects")
+        self.assertEqual(self.entries(self.home), [other, mine])
+
+    def test_a_folder_is_removed_by_its_path_alone(self) -> None:
+        for name in ("one", "two"):
+            self.write(self.home / "work" / name, {"a.md": "# A\n"})
+        entries = [
+            {"type": "path", "location": f"../{name}", "name": name}
+            for name in ("one", "two")
+        ]
+        self.configure(self.project, *entries)
+        self.ok("remove", str(self.home / "work/two"))
+        self.assertEqual(self.entries(), entries[:1])
+
+
+class FileTests(KitCase):
+    """The file with the entries, and the version of a local folder."""
+
+    def test_a_link_in_its_place_is_not_written_through(self) -> None:
+        self.ok("look", self.kit)
+        outside = self.write(self.home / "elsewhere", {"x.json": '{"sources": []}'})
+        place = self.project / docs_sources.CONFIG
+        place.parent.mkdir(parents=True)
+        place.symlink_to(outside / "x.json")
+        words = ("--use", "design", "--description", "x")
+        output = self.refused("add", self.kit, *words)
+        self.assertIn("a link stands on the way", output)
+        self.assertEqual((outside / "x.json").read_text(), '{"sources": []}')
+        self.assertTrue(place.is_symlink())
+
+    def test_what_a_stopped_run_left_goes_with_the_next_one(self) -> None:
+        self.ok("look", self.kit)
+        left = ".prime/agent/.docs-source-abc123"
+        self.write(self.project, {left: "{"})
+        self.ok("add", self.kit, "--use", "design", "--description", "x")
+        folder = self.project / ".prime/agent"
+        self.assertEqual(os.listdir(folder), ["docs-source.json"])
+
+    def test_it_is_on_the_disk_before_it_takes_its_place(self) -> None:
+        self.ok("look", self.kit)
+        steps: list[str] = []
+        replace, sync = os.replace, os.fsync
+
+        def note(name: str, run: object) -> object:
+            def done(*args: object) -> None:
+                steps.append(name)
+                run(*args)  # type: ignore[operator]
+
+            return done
+
+        with (
+            mock.patch.object(os, "fsync", note("sync", sync)),
+            mock.patch.object(os, "replace", note("replace", replace)),
+        ):
+            self.ok("add", self.kit, "--use", "design", "--description", "x")
+        self.assertEqual(steps, ["sync", "replace"])
+
+    def test_another_version_in_a_folder_since_the_look(self) -> None:
+        folder = self.home / "work/local"
+        self.repository(folder, {"a.md": "# A\n"})
+        self.git(folder, "branch", "v1")
+        self.ok("look", "../local", "--ref", "v1")
+        self.write(folder, {"b.md": "# B\n"})
+        self.git(folder, "add", "-A")
+        self.git(folder, "commit", "-q", "-m", "y")
+        words = ("add", "../local", "--ref", "v1", "--use", "reference")
+        output = self.refused(*words, "--description", "x")
+        self.assertIn("v1 is not checked out in ", output)
+        self.assertEqual(self.entries(), [])
+
+    def test_a_folder_without_git_has_no_versions(self) -> None:
+        self.write(self.home / "work/notes", {"a.md": "# A\n"})
+        for name in ("../notes", "../notes/a.md"):
+            output = self.refused("look", name, "--ref", "v1")
+            self.assertIn("v1 is not checked out in ", output)
+
+    def test_what_git_does_not_have(self) -> None:
+        """Settings and marks that hide a file from `git status`."""
+        names = ("a/committed.ts", "a/new.ts", "a/marked.ts", "b/c/new.ts", "a/off.ts")
+        for setting in ("no", "normal", "all"):
+            with self.subTest(setting=setting):
+                root = self.home / f"work/{setting}"
+                self.repository(root, {names[0]: "1", names[2]: "1", names[4]: "1"})
+                self.git(root, "config", "status.showUntrackedFiles", setting)
+                self.git(root, "update-index", "--skip-worktree", names[2])
+                self.git(root, "update-index", "--assume-unchanged", names[4])
+                self.write(root, dict.fromkeys(names[1:], "2"))
+                found = project_sources._not_in_git(root, [*names])
+                self.assertEqual(found, [*names[1:]])
+
+
 class RemoveTests(Case):
     def test_it_takes_the_entries_and_the_copy(self) -> None:
         address = self.remote("other/kit", {"docs/a.md": "# A\n", "b.md": "# B\n"})
@@ -1270,6 +1845,34 @@ class RemoveTests(Case):
         self.assertIn("there is no source 'kit'", self.refused("remove", "kit"))
 
 
+class CopyTests(Case):
+    def test_a_stop_while_a_copy_goes_leaves_nothing_in_the_way(self) -> None:
+        cache = self.home / ".cache/prime-agent-docs"
+        folder = cache / "one"
+        docs_search.prepare(folder, "look:a", self.project)
+        with (
+            mock.patch.object(shutil, "rmtree", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            docs_search.delete(folder)
+        self.assertEqual(os.listdir(cache), [".prime-deleting-one"])
+        docs_search.prepare(folder, "look:a", self.project)
+        docs_search.delete(folder)
+        self.assertEqual(os.listdir(cache), [])
+
+    def test_a_copy_that_lost_a_part_of_its_repository(self) -> None:
+        folder = self.home / ".cache/prime-agent-docs/one"
+        docs_search.prepare(folder, "look:a", self.project)
+        (folder / "texts").mkdir()
+        for name in ("HEAD", "objects", "refs"):
+            with self.subTest(name):
+                part = folder / ".git" / name
+                shutil.rmtree(part) if part.is_dir() else part.unlink()
+                docs_search.prepare(folder, "look:a", self.project)
+                self.assertTrue(part.exists())
+                self.assertTrue((folder / "texts").is_dir())
+
+
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - the name that the server calls
         page = "https://github.com/team/site/edit/main/x.md"
@@ -1304,6 +1907,38 @@ class WebsiteTests(Case):
         output = self.ok("add", address, "--use", "reference", "--description", "x")
         self.assertIn("in the background", output)
         self.assertEqual(self.entries(self.home)[0]["type"], "url")
+
+    def test_an_address_where_nothing_answers_is_no_website(self) -> None:
+        """A repository that cannot be reached was saved as a website."""
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        address = f"http://127.0.0.1:{server.server_port}/team/kit"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            output = self.refused("look", address, "--own-address")
+        finally:
+            server.shutdown()
+            server.server_close()
+        said = "neither a repository nor a website was found there: "
+        self.assertIn(f"{said}'HTTP 404'", output)
+        output = self.refused("look", address, "--own-address")
+        self.assertIn(f"{said}'no answer: ", output)
+        words = ("--use", "reference", "--description", "x")
+        self.assertIn("look at the source first", self.refused("add", address, *words))
+
+    def test_a_website_with_a_sign_in_can_be_saved(self) -> None:
+        """Its pages can be read in other ways than with a copy."""
+        said = (
+            "HTTP 403; it needs a sign-in or refuses programs. Read its pages directly"
+        )
+        broken = project_sources.docs_search.CopyError(said)
+        with (
+            mock.patch.object(project_sources, "is_repository", return_value=False),
+            mock.patch.object(
+                project_sources.docs_search, "copy_website", side_effect=broken
+            ),
+        ):
+            output = self.ok("look", "https://docs.example.com/a")
+        self.assertIn("note: it cannot be copied: 'HTTP 403", output)
 
 
 if __name__ == "__main__":

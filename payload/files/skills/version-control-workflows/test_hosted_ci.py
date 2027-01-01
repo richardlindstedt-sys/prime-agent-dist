@@ -516,6 +516,16 @@ class HostedCiTest(unittest.TestCase):
         git(self.repo, "config", "branch.main.pushRemote", "hub")
         self.assertEqual(self.cli("check")[0], 1)
 
+    def test_hosted_ci_sees_every_address_that_a_push_goes_to(self):
+        add = ("remote", "set-url", "--add", "--push", "origin")
+        git(self.repo, *add, "https://gitlab.com/owner/project.git")
+        code, out = self.cli("check")
+        self.assertEqual((code, "not on GitHub" in out), (0, True), out)
+        git(self.repo, *add, GITHUB)
+        code, out = self.cli("check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("ask the user once before this push", out)
+
     def test_hosted_ci_could_not_run(self):
         outside = self.tmp / "outside"
         outside.mkdir()

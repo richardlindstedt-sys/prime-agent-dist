@@ -96,11 +96,17 @@ install_packages() {
 }
 
 # Succeeds when there is a browser that programs can control; one in a snap is not.
-# So chromium-browser does not count: in Ubuntu it only starts the snap.
+# In Ubuntu, chromium-browser is only a script that starts the snap. browser.py of the
+# skill ui-testing decides in the same way.
 has_browser() {
-    local name path
-    for name in google-chrome google-chrome-stable chromium; do
-        path=$(type -P -- "$name") && [[ $path != */snap/bin/* ]] && return
+    local name path head
+    for name in google-chrome google-chrome-stable chromium chromium-browser; do
+        path=$(type -P -- "$name") || continue
+        [[ $path == */snap/bin/* || $path -ef /usr/bin/snap ]] && continue
+        # Of a program that is no script, this reads only up to the first zero byte.
+        head=
+        IFS= read -r -d '' -n 4096 head 2>/dev/null <"$path"
+        [[ $head == '#!'*/snap/bin/* ]] || return 0
     done
     return 1
 }

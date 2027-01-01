@@ -663,6 +663,29 @@ class ProveTest(PipelineTest):
         self.git("config", "core.worktree", str(self.root))  # as in a submodule
         self.assertEqual(self.prove()[0], 0)
 
+    def test_it_works_in_a_submodule(self) -> None:
+        part, place = self.temp / "part", self.root / "part \u00fc"
+        top = 'cd "$(dirname "$0")/.."\n[ "$(git rev-parse --show-toplevel)" = "$PWD" ]'
+        check = f"#!/bin/sh\n{top} || exit 1\n" + sign_check({})
+        self.write({"README.md": "# Part\n", "scripts/check": check}, part)
+        self.git("init", "-q", root=part)
+        self.git("add", "-A", root=part)
+        self.git("commit", "-qm", "base", root=part)
+        self.git("init", "-q")
+        local = ("-c", "protocol.file.allow=always")
+        self.git(*local, "submodule", "--quiet", "add", str(part), place.name)
+        # Git names the folder of a submodule in its settings, from where they are. A
+        # sparse checkout moves that into a second file.
+        for sparse in (False, True):
+            with self.subTest(sparse=sparse):
+                if sparse:
+                    self.git("sparse-checkout", "set", "scripts", root=place)
+                before = state(self.root)
+                code, text = self.prove(root=place)
+                self.assertEqual(code, 0, text)
+                self.assertIn("stops 2 of 2 mistakes", text)
+                self.assertEqual(state(self.root), before)
+
     def test_prove_new_languages_each_mistake_is_stopped(self) -> None:
         for language, files in OTHER_PROJECTS.items():
             with self.subTest(language=language):
@@ -1073,6 +1096,15 @@ class RunnerTest(PipelineTest):
                 self.write({"node_modules/.bin/gofmt": fake})
                 self.assertEqual(self.check('"format", "gofmt -l .", FAST')[0], code)
 
+    def test_a_computer_without_the_program_git(self) -> None:
+        tools = self.temp / "tools"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        self.write({"a.sh": ""})
+        with mock.patch.dict(os.environ, {"PATH": str(tools)}):
+            code, text = self.check('"all", "quiet {*.sh}", FAST', "--full")
+        self.assertEqual((code, text), (0, "ok      all\n"))
+
     def test_a_table_without_a_fast_check(self) -> None:
         for table in ("", '"one", "good", FULL'):
             for args in ((), ("--full",)):
@@ -1133,6 +1165,7 @@ class RunnerTest(PipelineTest):
     def test_setup_new_languages_file_lists_without_a_shell(self) -> None:
         self.write({"node_modules/.bin/names": '#!/bin/sh\necho "$*"; exit 1\n'})
         self.write({"a.sh": "", "b.bash": "", "c.sh": "", "gone.sh": "", "d/e.sh": ""})
+        self.write({"node_modules/x/install.sh": "", "web/node_modules/y.sh": ""})
         self.write({".gitignore": "node_modules/\nc.sh\n"})
         self.git("init", "-q")
         self.git("add", "a.sh", "gone.sh")
@@ -1149,9 +1182,12 @@ class RunnerTest(PipelineTest):
         )
         self.assertIn("FAILED  some: names {*.sh,*.bash,!b.*}\na.sh d/e.sh\n", text)
         self.assertIn("ok      none: no files for it\n", text)
-        shutil.rmtree(
-            self.root / ".git"
-        )  # without Git: the files outside hidden folders
+        # A name can have any bytes.
+        (self.root / os.fsdecode(b"gr\xfcn.sh")).write_bytes(b"")
+        self.assertIn(" d/e.sh gr", self.check(table)[1])
+        (self.root / os.fsdecode(b"gr\xfcn.sh")).unlink()
+        # Without Git: the files outside hidden folders and packages.
+        shutil.rmtree(self.root / ".git")
         self.assertIn("\n-x a.sh b.bash c.sh d/e.sh\n", self.check(table)[1])
 
     def test_remembered_pass_for_the_same_files(self) -> None:
@@ -2008,6 +2044,51 @@ class SetupTest(PipelineTest):
             text.index('add to package.json: "engines"'), text.index("--worktree")
         )
 
+    def test_old_code_with_any_name_is_old(self) -> None:
+        self.write({"gr\u00f6\u00dfe.py": "B = 1\n", "a b/api.py": "B = 1\n"})
+        # As on an old computer, whose names are no UTF-8.
+        (self.root / os.fsdecode(b"z\xe4hler.py")).write_bytes(b"B = 1\n")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        names = "'gr\u00f6\u00dfe.py', 'z\\udce4hler.py', 'a b'"
+        command = [sys.executable, "-B", pipeline.__file__, "setup"]
+        env = {**os.environ, "LC_ALL": "en_US.UTF-8", "PYTHONUTF8": "0"}
+        done = subprocess.run(
+            command, cwd=self.root, env=env, capture_output=True, text=True
+        )
+        text = done.stdout
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"for each of: {names}, then `git worktree remove", text)
+        self.assertIn("Do old files fail a new check?", text)
+
+    def test_the_comparison_of_old_code_runs_as_it_is_printed(self) -> None:
+        place = "my $(x) it's"
+        manifest = '[project]\nname = "a"\n'
+        self.write({f"{place}/pyproject.toml": manifest, f"{place}/src/a.py": "A=1\n"})
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        [line] = [x for x in self.setup_text().splitlines() if "format the old" in x]
+        # Ruff stands here as a script that puts spaces around "=".
+        fake = "#!/bin/sh\nfor last; do :; done\n"
+        fake += "find \"$last\" -name '*.py' -exec sed -i 's/=/ = /' {} +\n"
+        self.write({f"{place}/.venv/bin/ruff": fake})
+        again, compare = re.findall(r"`(git (?:worktree add|diff) .*?)`[ ,]", line)
+        [name] = re.findall(r"for each of: (.*), then `git worktree remove", line)
+        copy = str(self.temp / "copy")
+        fix = re.findall(r"before other changes: `(.*?)`, with", line)
+        compare = compare.replace("<folder>", name)
+        for command in (*fix, again, compare):
+            command = command.replace("<tmp>", copy)
+            done = subprocess.run(
+                ["sh", "-c", command], cwd=self.root, capture_output=True, text=True
+            )
+            self.assertEqual(done.returncode, 0, f"{command}\n{done.stderr}")
+        self.assertEqual(self.read(f"{place}/src/a.py"), "A = 1\n")
+        copied = self.temp / "copy" / place / "src/a.py"
+        self.assertEqual(copied.read_text(encoding="utf-8"), "A = 1\n")
+
     def test_install_scripts_are_decided_after_an_install_without_them(self) -> None:
         packages = {"": {}, "node_modules/esbuild": {"hasInstallScript": True}}
         lock = json.dumps({"packages": packages})
@@ -2646,6 +2727,60 @@ class SetupTest(PipelineTest):
         (self.root / "scripts/supply_chain.py").mkdir()
         self.assertIn("1. correct what it says above, then python3 ", run())
 
+    def test_a_project_that_does_not_want_git(self) -> None:
+        files = {"README.md": "# Shop\n", "package.json": '{"name": "shop"}'}
+        self.write(files | {"src/a.js": "export const a = 1;\n"})
+        self.assertIn("1. git init\n2. python3 ", self.setup_text())
+        self.write({"ENVIRONMENT.md": "Not wanted: Git\n"})
+        text = self.setup_text().partition("Left to do")[2]
+        # No step that needs a repository, such as the scan and its hook.
+        self.assertNotRegex(text, r"\bgit (?:init|config)\b|hooksPath|supply_chain")
+        self.assertIn("./scripts/check --full, and correct", text)
+
+    def test_the_checks_of_the_text_pass_without_git(self) -> None:
+        files = {"README.md": "# Shop\n\n[a](docs/a.md)\n", "docs/a.md": "# A\n"}
+        self.write(files | {"ENVIRONMENT.md": "Not wanted: Git\n"})
+        self.setup_text()
+        self.assertEqual(self.table(), TEXT_ROWS)
+        code, text = self.call("prove")
+        self.assertEqual(code, 0, text)
+        self.assertIn("stops 2 of 2 mistakes", text)
+
+    def test_the_steps_name_the_root_when_setup_runs_in_an_inner_folder(self) -> None:
+        self.root = self.temp / "my shop"
+        self.write(PROJECTS[PYTHON])
+        self.git("init", "-q")
+        begin = "\nLeft to do, in this order:\n"
+        self.assertIn(begin, self.setup_text())
+        code, text = self.call("setup", root=self.root / "src/shop")
+        self.assertEqual(code, 0, text)
+        there = f"\nLeft to do, in this order, after `cd '{self.root}'`:\n"
+        self.assertIn(there, text)
+        self.assertNotIn(begin, text)
+
+    def test_setup_writes_nothing_outside_of_the_project(self) -> None:
+        outside = self.temp / "shared"
+        outside.mkdir()
+        self.write({"app.py": "ONE = 1\n"})
+        for name in ("scripts", ".gitignore"):
+            with self.subTest(name=name):
+                link, target = self.root / name, outside / name
+                if name == "scripts":
+                    target.mkdir()
+                link.symlink_to(target)
+                code, text = self.call("setup")
+                self.assertEqual(code, 2, text)
+                self.assertIn("was not written: a link leads out of this project", text)
+                self.assertEqual([x for x in outside.rglob("*") if x.is_file()], [])
+                link.unlink()
+                if name == "scripts":  # before anything was written
+                    self.assertEqual([x.name for x in self.root.iterdir()], ["app.py"])
+        # A link to another folder of the project is no problem.
+        (self.root / "scripts").rename(self.root / "tools")
+        (self.root / "scripts").symlink_to("tools")
+        self.setup_text()
+        self.assertTrue((self.root / "tools/check").is_file())
+
     def test_setup_new_languages_in_a_new_repository(self) -> None:
         pssa = (
             'pwsh -NoProfile -NonInteractive -Command "Invoke-ScriptAnalyzer -Path . '
@@ -2875,6 +3010,59 @@ class SetupTest(PipelineTest):
         )
         self.assertEqual(check("other")[0], 2)
 
+    def test_text_checks_without_git(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT, "README.md": "# Shop\n"})
+
+        def check(job: str) -> tuple[int, str]:
+            command = [sys.executable, "-B", "scripts/check_text.py", job]
+            done = subprocess.run(
+                command, cwd=self.root, capture_output=True, text=True
+            )
+            return done.returncode, done.stdout + done.stderr
+
+        clean = ((0, "no trailing whitespace\n"), (0, "no broken links\n"))
+        # What Git would not have: packages, builds and the folders in .gitignore.
+        left_out = (".venv", "node_modules", "web/dist", "logs", "web/out", "a/deep")
+        bad = "[gone](gone.md)  \n\n"
+        self.write({f"{folder}/x/bad.md": bad for folder in left_out})
+        self.write({".gitignore": "logs/\n/web/out/\na/deep/\n"})
+        (self.root / "image.bin").write_bytes(b"\0 \n\n")
+        (self.root / "windows.txt").write_bytes(b"one\r\ntwo\x0c\r\n")
+        (self.root / "link.txt").symlink_to("node_modules/x/bad.md")
+        self.write({"empty.txt": "", "line.txt": "no line end"})
+        self.assertEqual((check("whitespace"), check("links")), clean)
+        self.write({"web/b.md": "a \nb\t\r\nc\n", "web/out.md": "fine\n\n\n"})
+        self.write({"out/c.md": "[gone](gone.md)\n", "last.txt": "no line end "})
+        code, text = check("whitespace")
+        self.assertEqual(code, 1, text)
+        expected = [
+            "last.txt:1: trailing whitespace.",
+            "web/b.md:1: trailing whitespace.",
+            "web/b.md:2: trailing whitespace.",
+            "web/out.md:2: new blank line at EOF.",
+        ]
+        self.assertEqual(text.splitlines(), expected)
+        # With Git, the same places.
+        self.git("init", "-q")
+        self.git("add", "web/b.md", "web/out.md", "last.txt")
+        with_git = [x for x in check("whitespace")[1].splitlines() if x[0] != "+"]
+        self.assertEqual(with_git, expected)
+        shutil.rmtree(self.root / ".git")
+        code, text = check("links")
+        self.assertEqual(
+            (code, text), (1, "out/c.md:1: gone.md is not there\n1 broken links\n")
+        )
+        # The exception that the check names works too.
+        keep = "/web/* -whitespace\n*.txt text -whitespace\n"
+        self.write({".gitattributes": keep})
+        self.assertEqual(check("whitespace"), clean[0])
+        # The files of a skill from elsewhere stay as they are.
+        self.install({"SKILL.md": bad})
+        self.assertEqual(check("whitespace"), clean[0])
+        # A repository that Git cannot read is no folder without Git.
+        self.write({".git": "gitdir: gone\n"})
+        self.assertEqual((check("whitespace")[0], check("links")[0]), (1, 1))
+
     def test_declined_text_checks(self) -> None:
         check = sign_check(OTHER_SIGNS["Shell"]).replace(
             TEXT_SIGNS["whitespace check"], "in no file"
@@ -2949,6 +3137,25 @@ class SetupTest(PipelineTest):
         done = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("windows.txt:1: trailing whitespace.", done.stdout)
+
+    def test_text_checks_name_a_file_that_is_no_utf_8(self) -> None:
+        self.write({"scripts/check_text.py": pipeline.TEXT})
+        name = os.fsdecode(b"gr\xfcn.md")
+        (self.root / name).write_bytes(b"gr\xfcn [gone](gone.md) \n")
+        env = {**os.environ, "LC_ALL": "en_US.UTF-8", "PYTHONUTF8": "0"}
+        for git in (False, True):
+            if git:
+                self.git("init", "-q")
+                self.git("add", "-A")
+            for job, said in (("whitespace", "trailing"), ("links", "gone.md is not")):
+                with self.subTest(git=git, job=job):
+                    command = [sys.executable, "-B", "scripts/check_text.py", job]
+                    done = subprocess.run(
+                        command, cwd=self.root, env=env, capture_output=True
+                    )
+                    text = (done.stdout + done.stderr).decode()
+                    self.assertEqual(done.returncode, 1, text)
+                    self.assertRegex(text, rf"(?m)^\S*gr\S+\.md\S*:1: {said}")
 
     def test_the_tools_leave_out_the_skills_from_elsewhere(self) -> None:
         packages = dict.fromkeys(["eslint", "prettier", "jest"], "1")

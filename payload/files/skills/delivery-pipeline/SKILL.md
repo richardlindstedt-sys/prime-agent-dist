@@ -1,14 +1,14 @@
 ---
 name: delivery-pipeline
-description: Write and prove the checks of a project. Use at the start of every new project, in a takeover, after a yes to missing checks, and when the user asks for QA, local CI, a check gate, a pipeline, a release or a deployment.
+description: Write and prove the checks of a project. Use at the start of every new project, in a takeover, after a yes to missing checks, and when the user asks to set up or improve QA, local CI, a check gate or a pipeline, or for a release or a deployment.
 ---
 
 # QA and delivery pipelines
 
 Use when a project starts, in a takeover, after a yes to missing checks, and when
 a user asks to set up, improve or verify QA, local CI, a delivery pipeline or a
-repository check gate. Follow global `AGENTS.md`, `project-docs`,
-`agentic-code-qa`, project instructions and the user's explicit scope. A
+repository check gate. To start a project, the next section is enough. Follow
+global `AGENTS.md`, project instructions and the user's explicit scope. A
 read-only review stays read-only. Do not assume a language, Git host, model,
 cloud provider, container or hosted CI. Is the request to use Prime Agent in an
 existing project, or to align or convert one? Then follow
@@ -62,14 +62,14 @@ work, so do not write these files by hand:
    "file": "<path>", "replace": "...", "with": "..."}]}`, or `"text"` for a new file;
    `"failed_line"` (default `^FAILED  {check}: `) says how the check names a failed row.
    Each counts only when its own row fails and no other. Without them prove says that no
-   product bug was planted. Copies run one after another, with one run of the check at a
-   time. Repair what lets one through and repeat it, also after a later change of
-   `scripts/check`, of the settings or of `mistakes.json`.
+   product bug was planted. The mistakes are planted one after another in one copy, with
+   one run of the check at a time. Repair what lets one through and repeat it, also after
+   a later change of `scripts/check`, of the settings or of `mistakes.json`.
    Is a port fixed in the tests, or a container name or host port in a compose file? Then
    stop your own server or containers first. A database outside the project, such as one
    that `.env` names, is used by each run of prove too, and so is a Docker volume with a
    fixed `name:`, which the copy shares by that name. At the end prove removes only the
-   containers, networks and volumes of its own copy.
+   containers, networks, volumes and images of its own copy.
 
 `contract.py report` of a new project or a takeover stays open until both are done.
 
@@ -136,8 +136,9 @@ work, so do not write these files by hand:
      Then only known bad packages stop the push: malware in any package, and a
      vulnerability that the packages of the remote did not have yet. A known
      vulnerability of an old package, a missing lock file or a missing setting must not
-     stop the push of other work. `Not wanted: vulnerability scan` in `ENVIRONMENT.md`
-     leaves the vulnerabilities out, not the malware. `setup --hook` writes such a hook.
+     stop the push of other work. `Not wanted: vulnerability scan` in `ENVIRONMENT.md` is
+     for a user who wants only the secret scan: of the packages, then only malware stops
+     a push or the full check. `setup --hook` writes such a hook.
      Found the full check in an older hook? Change it to this, once the CI or the command
      that releases or deploys stops on a vulnerability; ask first, because it changes
      what stops a release;

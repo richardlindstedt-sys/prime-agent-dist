@@ -53,6 +53,7 @@ MAX_ITEMS = 20
 MAX_MANIFESTS = 60
 MAX_FILES = 50_000
 MAX_READ = 1_000_000
+MAX_RECORD = 5 << 20  # as project_sources.py, which refuses a larger one
 HOOK_LINES = 5
 LINE_MAX = 160
 GIT = ("git", "--no-pager", "-c", "core.fsmonitor=false")
@@ -117,8 +118,15 @@ CI_DIRS = (
     ".gitea/workflows",
     ".woodpecker",
     ".buildkite",
+    ".azuredevops",
+    ".azure-pipelines",
+    ".ci",
 )
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "e2e", "testing"}
+DOCUMENTS = {".md", ".mdx", ".rst", ".adoc"}
+# With the name of a test, such as test.yml or openapi.spec.json, these are none.
+SETTINGS = {".yml", ".yaml", ".json", ".jsonc", ".json5", ".toml", ".ini", ".cfg"}
+SETTINGS |= {".conf", ".xml", ".properties", ".env", ".txt", ".csv", ".lock"}
 AGENT_FILES = ("AGENTS.md", "CLAUDE.md")
 ENVIRONMENT_FILE = "ENVIRONMENT.md"
 ARRIVAL_FILE = (
@@ -127,7 +135,7 @@ ARRIVAL_FILE = (
 SHORT_ABOUT = 100  # what a server is for; its command and needs matter more
 LONG_NEED = 2000  # the user must see the whole command that they agree to
 USER_SETTINGS = Path(".prime/agent/settings.json")  # in the home folder
-SERVER_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SERVER_RE = re.compile(r"`?([A-Za-z0-9_-]{1,64})`?")
 VARIABLE_RE = re.compile(r"(?<=`)[A-Z][A-Z0-9_]+(?=`)|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b")
 OPTIONAL_RE = re.compile(r"(`?)\b[A-Z][A-Z0-9_]+\1 *\(if set\)", re.I)
 ONCE_RE = re.compile(
@@ -310,7 +318,15 @@ HOME_BINS = (".local/bin", "bin")
 PIN_FILES = {".nvmrc": "node", ".node-version": "node", ".ruby-version": "ruby"}
 PIN_FILES |= {".java-version": "java", ".go-version": "go"}
 PROJECT_BINS = ("node_modules/.bin", ".venv/bin", "venv/bin", "vendor/bin", "bin")
-TOOL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
+# The first cell of a row, where the last group is the tool: its name alone, or a command
+# line with it, such as `docker compose`. Without backticks that can be any text, so only
+# known commands count there. Two tools are no command line.
+_NAME = r"[A-Za-z0-9_][A-Za-z0-9_.+-]*"
+_KNOWN = {name for group in NEEDS.values() for each in group for name in each}
+TOOL_RE = re.compile(
+    rf"`?({_NAME})`?|`({_NAME}) (?!and |or )[^`,/]+`"
+    rf"|({'|'.join(sorted({*_KNOWN, *VERSION_OF}))}) (?!and |or )[\w.:= -]+"
+)
 NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
 PLAIN_VERSION_RE = re.compile(r"[<>=~^ ]*v?\d+(?:\.(?:\d+|x|\*))*\+?")
 # For each language: its files, and what shows that the project has a linter for it.
@@ -347,14 +363,50 @@ LINTERS = {
 }
 # Source files too, but no linter for them is known here.
 OTHER_LANGUAGES = {
+    "Clojure": "clj cljs cljc",
+    "Erlang": "erl",
+    "GDScript": "gd",
+    "Groovy": "groovy",
     "Haskell": "hs",
+    "Julia": "jl",
     "Lua": "lua",
+    "Nim": "nim",
+    "OCaml": "ml mli",
     "Perl": "pl pm",
     "R": "r R",
     "Scala": "scala",
+    "Solidity": "sol",
     "Terraform": "tf",
     "Zig": "zig",
 }
+# What `flutter create`, `rails new`, `dotnet new mvc` and the template of React Native
+# write in other languages than that of the project, and the most bytes of such a file:
+# a larger one has code of the project. The second row has files that are long and that
+# hardly anybody changes, the last one those that the tools write again at each build.
+_REGISTRANT = "generated_plugin_registrant|GeneratedPluginRegistrant"
+STARTERS = (
+    (
+        r"android/app/src/main/(?:kotlin|java)/.+/Main(?:Activity|Application)\.(?:kt|java)"
+        r"|ios/[^/]+/(?:(?:App|Scene)Delegate\.swift|[^/]+-Bridging-Header\.h)"
+        r"|macos/Runner/(?:AppDelegate|MainFlutterWindow)\.swift"
+        r"|(?:ios|macos)/RunnerTests/RunnerTests\.swift"
+        r"|app/javascript/(?:application|channels/(?:consumer|index)"
+        r"|controllers/(?:application|index|hello_controller))\.js"
+        r"|app/assets/config/manifest\.js|wwwroot/js/site\.js"
+        r"|linux/(?:runner/)?main\.cc",
+        2000,
+    ),
+    (
+        r"linux/(?:runner/)?my_application\.(?:cc|h)"
+        r"|windows/runner/(?:flutter_window|main|resource|utils|win32_window)\.(?:cpp|h)",
+        10_000,
+    ),
+    (rf"(?:ios|linux|macos|windows)/\w+/(?:{_REGISTRANT})\.\w+", MAX_READ),
+)
+STARTERS_RE = [(re.compile(rf"(?:.*/)?(?:{path})"), most) for path, most in STARTERS]
+# Code of others that a page of the project loads.
+LIBRARY_RE = re.compile(r"(?:.*/)?wwwroot/lib/.+")
+MINIFIED_RE = re.compile(r".+[.-](?:min|bundle)\.\w+")
 LANGUAGE_OF = {
     f".{suffix}": language
     for language, suffixes in (
@@ -443,10 +495,25 @@ SET_AUTHOR = (
 TEST_FILE_RE = re.compile(
     r"tests?\.\w+|test_.+|.+_test\.\w+|.+[.-](?:test|spec|cy)\.\w+|.+_spec\.\w+|.+Tests?\.\w+|.+\.bats"
 )
+# Trivy also checks only settings, or looks only for what its options name. Its action has
+# them in the lines up to the next step.
+_TRIVY_STEP = r"-action(?:(?!\n[ \t]*-\s)[\s\S]){,2000}?\b"
+_TRIVY_CONFIG = (
+    r"(?:[:@][\w.@:-]+)?(?:[\s\"',]+-[\w-]+(?:[= ][^-\s\"',][^\s\"',]*)?){,50}"
+    r"[\s\"',]+conf(?:ig)?"
+    rf"(?![\w./-])|{_TRIVY_STEP}scan-type:\s*[\"']?config"
+)
+_TRIVY = (
+    rf"(?<!terraform_)trivy(?!{_TRIVY_CONFIG}"
+    r"|[^\n;&|]{,2000}--(?:scanners|security-checks)[= ](?!\S*WHAT)"
+    rf"|{_TRIVY_STEP}(?:scanners|security-checks):(?!.*WHAT))"
+)
 SCANS = {
     "secret scan": r"supply_chain|betterleaks|gitleaks|trufflehog|detect-secrets"
-    r"|git-secrets|ggshield|(?<!flask-)talisman|trivy|secret-detection",
-    "vulnerability scan": r"supply_chain|osv-scanner|trivy|grype|snyk|dependabot"
+    r"|git-secrets|ggshield|(?<!flask-)talisman|secret-detection"
+    rf"|{_TRIVY.replace('WHAT', 'secret')}",
+    "vulnerability scan": rf"supply_chain|osv-scanner|{_TRIVY.replace('WHAT', 'vuln')}"
+    r"|grype|snyk|dependabot"
     r"|renovate(?:rc)?|(?:npm|pnpm|yarn|bun|uv|composer|bundle|deps)[ .:]audit|npm-audit"
     r"|audit-ci|pip-audit|safety (?:check|scan)|cargo[ -](?:audit|deny)|audit-check"
     r"|govulncheck|bundler-audit|mix_audit|dependency-?check|dependency-(?:review|scanning)|package --vulnerable",
@@ -482,7 +549,10 @@ CHECK_SETTING_RE = re.compile(
     re.I,
 )
 CHECK_DIRS = {".github", ".gitlab", ".husky", ".circleci", "ci", "script", "scripts"}
+CHECK_DIRS |= {".azuredevops", ".azure-pipelines", ".ci", ".trunk"}
 CHECK_DIRS |= {"bin", "tools", "hack", "buildSrc", "requirements"}
+# In a code file only such a name is one of settings, as in eslint.config.js.
+SETTINGS_NAME_RE = re.compile(r"\..+|.+[.-]conf(?:ig)?\.\w+")
 MAX_CHECK_FILES = 1000
 MAX_SAME_NAME = 20  # files of one name that a check command can mean by it
 # What a script only says, and comments that are longer than a line.
@@ -800,11 +870,11 @@ def _cap(
     return items[:limit]
 
 
-def _read(path: Path) -> str | None:
+def _read(path: Path, limit: int = MAX_READ) -> str | None:
     """Text of a regular, non-symlink file under the size limit."""
     try:
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_READ:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             return None
         return path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):  # a name that no file can have
@@ -956,17 +1026,8 @@ def installed_files(root: Path) -> set[str]:
     """The files of skills from elsewhere, with their licenses, that nobody changed here.
     They say nothing about the project, and its checks do not correct them; a changed one
     is its own."""
-    try:
-        files = json.loads(_read(root / RECORD) or "{}").get("files", {})
-        names = {
-            name: about["sha256"]
-            for name, about in files.items()
-            if INSTALLED_RE.fullmatch(name) and ".." not in PurePosixPath(name).parts
-        }
-    except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
-        return set()  # project_sources.py says that it is damaged
     same = set()
-    for name, sha256 in names.items():
+    for name, sha256 in _recorded(_read(root / RECORD, MAX_RECORD)).items():
         file = root / name
         with suppress(OSError, ValueError):
             if file.is_file() and not _has_link(root, name):
@@ -975,6 +1036,26 @@ def installed_files(root: Path) -> set[str]:
                 if hashlib.sha256(data).hexdigest() == sha256:
                     same.add(name)
     return same
+
+
+def removed_files(root: Path, commit: str = "HEAD") -> set[str]:
+    """The files of skills from elsewhere that this commit has and that are gone now. That
+    they go says as little about the project as that they came."""
+    if not (known := _git_out(root, "show", f"{commit}:{RECORD}")):
+        return set()
+    return {name for name in _recorded(known) if not os.path.lexists(root / name)}
+
+
+def _recorded(text: str | None) -> dict[str, str]:
+    """The files of skills from elsewhere in a record, with their hashes."""
+    try:
+        return {
+            name: about["sha256"]
+            for name, about in json.loads(text or "{}").get("files", {}).items()
+            if INSTALLED_RE.fullmatch(name) and ".." not in PurePosixPath(name).parts
+        }
+    except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+        return {}  # project_sources.py says that it is damaged
 
 
 def _has_link(root: Path, name: str) -> bool:
@@ -998,7 +1079,7 @@ def left_out_by_ruff(root: Path) -> set[str]:
     """What the settings of Ruff leave out, in whichever of its files."""
     found: set[str] = set()
     for name in ("ruff.toml", ".ruff.toml", "pyproject.toml"):
-        with suppress(tomllib.TOMLDecodeError, RecursionError, AttributeError):
+        with suppress(ValueError, RecursionError, AttributeError):
             data = tomllib.loads(_read(root / name) or "")
             if name == "pyproject.toml":
                 data = data.get("tool", {}).get("ruff", {})
@@ -1033,7 +1114,7 @@ def list_files(root: Path, is_git: bool) -> tuple[list[PurePosixPath], list[str]
                 skipped.add(name.rstrip("/") + "/")
             if not folder or (root / name).is_symlink():  # a link is a file of Git
                 found.add(name)
-        if foreign := found & installed_files(root):
+        if foreign := found & (installed_files(root) | removed_files(root)):
             found -= foreign
             said = r"\1\2/ (installed from elsewhere)"
             skipped |= {INSTALLED_RE.sub(said, name) for name in foreign}
@@ -1041,7 +1122,8 @@ def list_files(root: Path, is_git: bool) -> tuple[list[PurePosixPath], list[str]
         for directory, children, names in os.walk(root, followlinks=False):
             base = Path(directory).relative_to(root)
             for child in list(children):
-                if child in SKIP_DIRS or child.startswith("."):
+                hidden = child.startswith(".") and child not in CHECK_DIRS
+                if child in SKIP_DIRS or hidden:
                     children.remove(child)
                     if child != ".git":
                         skipped.add((base / child).as_posix() + "/")
@@ -1058,7 +1140,7 @@ def _manifest_details(path: Path, kind: str) -> dict[str, Any]:
         text = _read(path)
         try:
             data = json.loads(text) if text else {}
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # also nested too deep for the parser
             return {"error": "invalid JSON"}
         scripts = data.get("scripts") if isinstance(data, dict) else None
         return (
@@ -1070,7 +1152,7 @@ def _manifest_details(path: Path, kind: str) -> dict[str, Any]:
         text = _read(path)
         try:
             data = tomllib.loads(text) if text else {}
-        except tomllib.TOMLDecodeError:
+        except (ValueError, RecursionError):
             return {"error": "invalid TOML"}
         details: dict[str, Any] = {}
         build = data.get("build-system")
@@ -1147,7 +1229,7 @@ def ci_files(root: Path) -> list[str]:
             found += sorted(
                 p.relative_to(root).as_posix()
                 for p in directory.iterdir()
-                if p.is_file()
+                if p.is_file() and p.suffix not in DOCUMENTS
             )
     return found
 
@@ -1163,10 +1245,21 @@ def test_dirs(files: list[PurePosixPath]) -> list[str]:
     return sorted(found, key=lambda path: (found[path], path))
 
 
+def _named_as_test(name: PurePosixPath) -> bool:
+    """Whether a file is in a folder for tests, and no document there, or has the name of
+    a test, and is no settings file such as config/environments/test.rb."""
+    if not TEST_DIRS.isdisjoint(name.parts[:-1]):
+        return name.suffix not in DOCUMENTS and not name.name.startswith(".")
+    setting = name.suffix in DOCUMENTS | SETTINGS or (
+        name.stem in ("test", "tests") and "config" in name.parts[:-1]
+    )
+    return not setting and TEST_FILE_RE.fullmatch(name.name) is not None
+
+
 def tests_of(files: list[PurePosixPath]) -> list[str]:
     """Where the tests are: their directories, or the files when there is none."""
-    single = (name for name in files if TEST_FILE_RE.fullmatch(name.name))
-    return test_dirs(files) or sorted(name.as_posix() for name in single)
+    tests = [name for name in files if _named_as_test(name)]
+    return test_dirs(tests) or sorted(name.as_posix() for name in tests)
 
 
 def scripts(root: Path) -> list[str]:
@@ -1438,6 +1531,13 @@ def older_copies(root: Path, here: set[str]) -> dict[str, str]:
         command = hook.removeprefix(head).partition(between)[0]
         if hook != chain["HOOK"].replace("CHECK", command):
             found[PUSH_HOOK] = f"it is an older version of this setup's hook; {renew}"
+    elif hook and "supply_chain.py" in (runs := commands(root / PUSH_HOOK)):
+        if "--outgoing" not in runs:  # the guides before v0.9.0, without a hook of ours
+            found[PUSH_HOOK] = (
+                "it runs the whole security scan at each push, as older versions of this "
+                f"setup advised: remove the file, and `{PIPELINE_SETUP}` writes one that "
+                "looks only at the commits that go out. Add lines of the project again"
+            )
     kept = kept_as_it_is(root)
     return {
         name: text
@@ -1460,7 +1560,7 @@ def _hook_installers(root: Path, files: list[PurePosixPath]) -> dict[str, str]:
                 **data.get("dependencies", {}),
                 **data.get("devDependencies", {}),
             }
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
             continue
         folder = name.parent.as_posix()
         cd = "" if folder == "." else f"cd {folder} && "
@@ -1552,7 +1652,7 @@ def environment(root: Path, is_git: bool) -> dict[str, Any]:
     """The project's environment file and what was committed after it."""
     if not (root / ENVIRONMENT_FILE).is_file():
         return {"file": None, "changed_after": []}
-    changed = None
+    last = changed = None
     if is_git:
         last = _git_out(root, "rev-list", "-1", "HEAD", "--", ENVIRONMENT_FILE)
         if last:
@@ -1560,7 +1660,9 @@ def environment(root: Path, is_git: bool) -> dict[str, Any]:
                 root, "diff-tree", "-r", "-z", "--name-only", last, "HEAD"
             )
     names = [n for n in (changed or "").split("\0") if is_environment_file(n)]
-    foreign = installed_files(root) if names else set()
+    foreign = set()
+    if last and names:
+        foreign = installed_files(root) | removed_files(root, last)
     return {
         "file": ENVIRONMENT_FILE,
         "changed_after": [name for name in names if name not in foreign],
@@ -1578,9 +1680,17 @@ def _plain(text: str) -> str:
     return " ".join(shown.split())
 
 
-def _rows(section: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
-    """The rows of a table; None when there is no table or none of it can be read."""
-    rows, empty, strange = [], False, False
+def _rows(
+    section: str, name_re: re.Pattern[str]
+) -> tuple[list[list[str]] | None, list[str]]:
+    """The rows of a table, or None when there is no table or none of it can be read, and
+    the first cells of those that cannot."""
+    rows, strange = [], []
+    # The names of the columns, above the first line of dashes, can be any.
+    section, heads = re.subn(
+        r"(?m)(?<!\|\n)^[ \t]*\|.*\n(?=[ \t]*\|[ \t:]*-[ \t|:-]*$)", "", section
+    )
+    empty = heads > 0
     for line in section.splitlines():
         if not line.lstrip().startswith("|"):
             continue
@@ -1588,27 +1698,29 @@ def _rows(section: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
         cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
         cells = [_plain(cell).replace("\\|", "|") for cell in cells]
         link = re.fullmatch(r"\[(.+)\]\(.*\)", cells[0].strip("*"))
-        name = (link[1] if link else cells[0]).strip("`*")
-        if name.lower() in ("tool", "command", "server", "name", "none"):
+        name = (link[1] if link else cells[0]).strip("*")
+        if name.strip("`").lower() in ("tool", "command", "server", "name", "none"):
             empty = True
-        elif name_re.fullmatch(name) and name.strip("-"):
-            rows.append([name, *cells[1:], "", "", ""])
-        elif name.strip("-: "):
-            strange = True
-    return rows if rows or (empty and not strange) else None
+        elif name.strip("-") and (match := name_re.fullmatch(name)):
+            rows.append([match[match.lastindex or 0], *cells[1:], "", "", ""])
+        elif name.strip("-: ") and not (cells[1:] and cells[1].lower() == "n/a"):
+            strange.append(name.replace("`", ""))
+    return (rows if rows or (empty and not strange) else None), strange
 
 
-def _table(root: Path, title: str, name_re: re.Pattern[str]) -> list[list[str]] | None:
-    """The rows of the table below a heading in ENVIRONMENT.md; None without one."""
+def _table(
+    root: Path, title: str, name_re: re.Pattern[str]
+) -> tuple[list[list[str]] | None, list[str]]:
+    """What `_rows` finds below a heading in ENVIRONMENT.md."""
     text = _environment_text(root)
     head = rf"^#+ +{title}\b.*\n((?:(?!#+ ).*\n?)*)"
     tables = (_rows(m[1], name_re) for m in re.finditer(head, text, re.M | re.I))
-    return next((rows for rows in tables if rows is not None), None)
+    return next((found for found in tables if found[0] is not None), (None, []))
 
 
 def listed_tools(root: Path) -> list[dict[str, str]] | None:
     """The rows of the table below "Tools" in ENVIRONMENT.md; None without one."""
-    rows = _table(root, "Tools", TOOL_RE)
+    rows, _ = _table(root, "Tools", TOOL_RE)
     if rows is None:
         return None
     return [{"tool": r[0], "version": r[1], "install": r[2]} for r in rows]
@@ -1626,7 +1738,7 @@ def mcp_servers(root: Path) -> list[dict[str, Any]]:
     Of the user's settings only the names of the servers are used: the rest can hold
     secrets.
     """
-    rows = _table(root, "MCP servers", SERVER_RE)
+    rows, _ = _table(root, "MCP servers", SERVER_RE)
     if not rows:
         return []
     try:
@@ -1660,7 +1772,7 @@ def hook_off(root: Path, files: list[PurePosixPath], found: dict[str, Any]) -> s
         if (name.parts[0] in HOOK_FOLDERS or name.as_posix() in HOOK_FILES)
         and (root / name).is_file()
     }
-    copied = {hook["name"] for hook in found["enabled"]}
+    same_name = {hook["name"]: hook["path"] for hook in found["enabled"]}
     # Without it in the manifest, nothing turns such a hook on.
     husky = "husky" in (_read(root / "package.json") or "")
     enabled = " ".join(line for hook in found["enabled"] for line in hook["invokes"])
@@ -1669,8 +1781,16 @@ def hook_off(root: Path, files: list[PurePosixPath], found: dict[str, Any]) -> s
         if name.as_posix() not in names or (folder == ".husky" and not husky):
             continue
         if folder in HOOK_FOLDERS and name.name in HOOK_NAMES and len(name.parts) == 2:
-            if folder not in enabled and name.name not in copied:
-                return f"{name}: {HOOK_FOLDERS[folder]}{instead}"
+            # Git runs this hook, or a copy of it. Another program can have its own
+            # hook of that name there, such as Git LFS.
+            there = same_name.get(name.name, "")
+            if folder in enabled or (
+                there and _read(root / there) == _read(root / name)
+            ):
+                continue
+            if there:
+                instead = f" (in this clone instead of {there}, which is another hook)"
+            return f"{name}: {HOOK_FOLDERS[folder]}{instead}"
     for file, (word, command) in HOOK_FILES.items():
         if file in names and word not in enabled:
             return f"{file}: {command}{instead}"
@@ -1737,22 +1857,39 @@ def _languages(files: list[PurePosixPath]) -> Counter[str]:
     )
 
 
-def _code(files: list[PurePosixPath]) -> list[PurePosixPath]:
+def _is_starter(root: Path, name: PurePosixPath) -> bool:
+    """Whether the command that began the project wrote this file, and nobody put more
+    into it since."""
+    path = name.as_posix()
+    for starter, most in STARTERS_RE:
+        if starter.fullmatch(path):
+            with suppress(OSError):
+                return (root / name).lstat().st_size <= most
+    return False
+
+
+def _code(root: Path, files: list[PurePosixPath]) -> list[PurePosixPath]:
     """The files of the project itself that make the shares of its languages. A
-    Dockerfile is the setting of an image, not a share of the code."""
+    Dockerfile is the setting of an image, not a share of the code. Without a project
+    file of F#, a file that ends with .fs is a shader."""
+    sharp = any(name.suffix == ".fsproj" for name in files)
     return [
         name
         for name in files
-        if not _is_sample(name) and language_of(name) != "Dockerfile"
+        if not _is_sample(name)
+        and language_of(name) != "Dockerfile"
+        and (sharp or name.suffix != ".fs")
+        and not MINIFIED_RE.fullmatch(name.name)
+        and not _is_starter(root, name)
     ]
 
 
-def _source_counts(files: list[PurePosixPath]) -> Counter[str]:
+def _source_counts(root: Path, files: list[PurePosixPath]) -> Counter[str]:
     """How many source files of the project itself each language has.
 
     Files that only help with the work on a project do not count beside its own code.
     """
-    own = _code(files)
+    own = _code(root, files)
     product = [name for name in own if DEV_DIRS.isdisjoint(name.parts[:-1])]
     return _languages(product) or _languages(own)
 
@@ -1763,7 +1900,7 @@ def _helper_counts(root: Path, files: list[PurePosixPath]) -> Counter[str]:
     return _languages(
         [
             name
-            for name in _code(files)
+            for name in _code(root, files)
             if not DEV_DIRS.isdisjoint(name.parts[:-1])
             and ".github" not in name.parts[:-1]
             and language_of(name)
@@ -1786,10 +1923,10 @@ def _main_languages(
     A language of the folders that only help, such as scripts/, also counts with a real
     share of all own source files, and a Dockerfile whenever the project has one.
     """
-    sources = _source_counts(files) if sources is None else sources
+    sources = _source_counts(root, files) if sources is None else sources
     least = max(1, sources.total() * MAIN_SHARE)
     helpers = _helper_counts(root, files)
-    every = max(HELPER_FILES, _languages(_code(files)).total() * MAIN_SHARE)
+    every = max(HELPER_FILES, _languages(_code(root, files)).total() * MAIN_SHARE)
     image = any(
         language_of(name) == "Dockerfile" for name in files if not _is_sample(name)
     )
@@ -1911,14 +2048,14 @@ def _pinned_versions(root: Path) -> dict[str, tuple[str, str]]:
     try:
         engines = json.loads(_read(root / "package.json") or "{}").get("engines")
         wanted = engines.get("node") if isinstance(engines, dict) else None
-    except (json.JSONDecodeError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         wanted = None
     if isinstance(wanted, str) and _numbers(wanted) and "||" not in wanted:
         pins.setdefault("node", (wanted[:LINE_MAX], "package.json"))
     try:
         project = tomllib.loads(_read(root / "pyproject.toml") or "").get("project")
         wanted = project.get("requires-python") if isinstance(project, dict) else None
-    except tomllib.TOMLDecodeError:
+    except (ValueError, RecursionError):
         wanted = None
     # uv brings the Python version that the project asks for.
     if isinstance(wanted, str) and wanted.strip().startswith((">=", "~=", "==")):
@@ -2133,6 +2270,7 @@ def tools(
         "older": older,
         "twice": _twice(root, wanted_of),
         "unlisted": unlisted,
+        "unread": _table(root, "Tools", TOOL_RE)[1],
     }
 
 
@@ -2149,8 +2287,11 @@ def _decision_lines(text: str, words: str) -> list[tuple[str, str]]:
     found = []
     for line in re.finditer(rf"^[^\w\n]*({words})\b(.*{more})", text, re.M | re.I):
         below = re.match(lines, text[line.end() :], re.I)
-        if re.search(r"\w", line[2]) or not below:
+        bare = not re.search(r"\w", _without_reasons(line[2]))
+        if not bare or not below:
             found.append((line[1], line[2]))
+        # Such as "Not wanted, as the user said:" above a list.
+        if not below or not (bare or line[2].rstrip("*_ \t").endswith(":")):
             continue
         for item in below[1].splitlines():
             item = re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*", "", item)
@@ -2167,21 +2308,86 @@ def decisions(text: str) -> list[str]:
 def _decisions(root: Path, words: str) -> list[str]:
     """What stands after these words in the decisions of ENVIRONMENT.md. What is in
     parentheses is a reason and left out."""
-    found = [rest for _, rest in _decision_lines(_environment_text(root), words)]
-    # A name in backticks can have parentheses of its own, such as `app/(shop)/x`.
-    reason = re.compile(r"(`[^`\n]*`)|\([^()]*\)")
-    for number, part in enumerate(found):
-        while (shorter := reason.sub(lambda m: m[1] or "", part)) != part:
-            part = shorter
-        found[number] = part
-    return found
+    found = _decision_lines(_environment_text(root), words)
+    return [_without_reasons(rest) for _, rest in found]
+
+
+def _without_reasons(text: str) -> str:
+    """The text without parentheses and what is in them. A name in backticks can have
+    some of its own, such as `app/(shop)/x`."""
+    kept: list[str] = []
+    opened: list[int] = []
+    outside = re.compile(r"`[^`\n]*`|[()`]|[^()`]+")
+    inside = re.compile(r"[()]|[^()]+")
+    at = 0
+    while match := (inside if opened else outside).match(text, at):
+        at = match.end()
+        if match[0] == ")" and opened:
+            del kept[opened.pop() :]
+            continue
+        if match[0] == "(":
+            opened.append(len(kept))
+        kept.append(match[0])
+    return "".join(kept)
 
 
 # In a "Not wanted:" line: "browser tests" are not all "tests", and "types" is the word of
-# pipeline.py for the type checker.
-SEVERAL_RE = re.compile(r"\b(browser test|terminal test|interface check)s\b", re.I)
+# pipeline.py for the type checker. A no in other words is one too.
 TYPES_RE = re.compile(r"(?<!strict )(?<!\w)types(?= for | and |[ .]*(?:$|[,;]))", re.I)
+_LANGUAGE_WORDS = {
+    "JavaScript/TypeScript": r"JavaScript/TypeScript|JavaScript|TypeScript|JS|TS",
+    ".NET": r"\.NET|C#|F#",
+    "C/C++": r"C/C\+\+|C\+\+|C",
+    "Shell": r"Shell scripts|Shell|Bash",
+    "Dockerfile": r"Dockerfiles?|Docker",
+    "Go": r"Golang|Go",
+}
+_LANGUAGE_WORDS = {k: re.escape(k) for k in LINTERS if "/" not in k} | _LANGUAGE_WORDS
+_ONE = rf"(?:{'|'.join(_LANGUAGE_WORDS.values())})(?![\w/#+-])"
+_KIND = r"(?:linter|type checker|types|format)"
+# The words end there: "lint rules" and "lint:fix" are no linter.
+_END = r"(?=[ .*_`]*(?:$|[,;]|:(?!\w))| (?:-|for|and|or|because|until|yet)(?!\w))"
+SAME_WORDS = [
+    (re.compile(rf"(?<![\w/.:-]){words}", re.I), word)
+    for words, word in (
+        (r"(browser test|terminal test|interface check)s\b", r"\1"),
+        (rf"lint(?:ers|ing|s)?{_END}", "linter"),
+        (rf"type[ -]check(?:s|ers?|ing)?{_END}", "type checker"),
+        (rf"security scan(?:s|ning)?{_END}", "secret scan, vulnerability scan"),
+        (rf"(secret|vulnerability) scan(?:s|ners?|ning){_END}", r"\1 scan"),
+        (rf"(browser|terminal) testing{_END}", r"\1 test"),
+        (rf"(whitespace|link|interface) check(?:s|ers?|ing){_END}", r"\1 check"),
+        (rf"format(?:ters?|ting){_END}", "format"),
+    )
+]
+# "linter for Python and Go", and "Python linter"
+SEVERAL_RE = re.compile(
+    rf"(?<![\w/-])({_KIND}) for ({_ONE}(?:(?:, and | and |, ?| or ){_ONE})+)", re.I
+)
+BEFORE_RE = re.compile(rf"(?<![\w/-])({_ONE}) ({_KIND})(?![\w/-])", re.I)
 FOLDER_RE = re.compile(r"(.+? for .+?) in (.+)")  # <kind> for <language> in <folder>
+
+
+def _our_words(text: str) -> str:
+    """This text of a "Not wanted:" line with our words for checks and languages."""
+    parts = re.split(r"(`[^`]*`)", text)
+    for pattern, word in SAME_WORDS:
+        for number, part in enumerate(parts):
+            # A command in backticks, such as `npm run lint`, stays one.
+            if number % 2 == 0 or pattern.match(part, 1):
+                parts[number] = pattern.sub(word, part)
+    text = BEFORE_RE.sub(r"\2 for \1", "".join(parts))
+
+    def each(match: re.Match[str]) -> str:
+        return ", ".join(
+            f"{match[1]} for {one}" for one in re.findall(_ONE, match[2], re.I)
+        )
+
+    text = SEVERAL_RE.sub(each, text)
+    for language, words in _LANGUAGE_WORDS.items():
+        name = re.compile(rf"(?<= for )(?:{words})(?![\w/#+-])", re.I)
+        text = name.sub(lambda _, language=language: language, text)
+    return TYPES_RE.sub("type checker", text)
 
 
 def is_declined(root: Path, name: str) -> bool:
@@ -2191,21 +2397,18 @@ def is_declined(root: Path, name: str) -> bool:
     checker there are no strict types either. A name with a folder is also declined by
     the name without it, but not the other way round.
     """
-
-    def plain(text: str) -> str:
-        return TYPES_RE.sub("type checker", SEVERAL_RE.sub(r"\1", text))
-
     found = _decisions(root, "not wanted")
-    declined = "; ".join(plain(" ".join(text.split())) for text in found)
+    declined = "; ".join(_our_words(" ".join(text.split())) for text in found)
     whole = FOLDER_RE.fullmatch(name)
     patterns = []
     for each in {name, whole[1]} if whole else {name}:
-        for one in {plain(each), plain(each.removeprefix("strict "))}:
+        for one in {_our_words(each), _our_words(each.removeprefix("strict "))}:
             kind = re.escape(one.partition(" for ")[0])
             # The name ends there: "tests for the generated client" are not all tests.
+            # Another check can follow: "linter for Python and tests".
             patterns += [
-                rf"{re.escape(one)}(?![\w/-]| +\w)",
-                rf"{kind}(?!\w| for | in )",
+                rf"{re.escape(one)}(?![\w/-]| +(?!(?:and|or)\b)\w)",
+                rf"{kind}(?!\w| for | in | of )",
             ]
     return bool(re.search(rf"(?<!\w)(?:{'|'.join(patterns)})", declined, re.I))
 
@@ -2230,7 +2433,12 @@ def _folders(name: PurePosixPath) -> tuple[str, ...]:
 
 
 def _is_sample(name: PurePosixPath) -> bool:
-    return not (SAMPLE_DIRS | FOREIGN_DIRS).isdisjoint(_folders(name))
+    """Whether a file is an example, or a library of others in the project."""
+    folders = _folders(name)
+    return (
+        not (SAMPLE_DIRS | FOREIGN_DIRS).isdisjoint(folders)
+        or LIBRARY_RE.fullmatch(name.as_posix()) is not None
+    )
 
 
 def _is_unseen(name: PurePosixPath) -> bool:
@@ -2549,7 +2757,7 @@ def _scripts_of(path: Path) -> dict[str, str]:
     """The scripts of a package.json or composer.json that run something."""
     try:
         found = json.loads(_read(path) or "{}")["scripts"].items()
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return {}
     texts = [
         (n, " && ".join(map(str, v)) if isinstance(v, list) else str(v))
@@ -2752,11 +2960,7 @@ def _is_own_document(name: PurePosixPath) -> bool:
 def _has_tests(root: Path, own: list[PurePosixPath]) -> bool:
     """Whether a file has the name of a test or is in a test folder. A Python file counts
     only with a test in it; Rust, Blood and C# show their tests in the source files."""
-    named = [
-        n
-        for n in own
-        if TEST_FILE_RE.fullmatch(n.name) or not TEST_DIRS.isdisjoint(n.parts[:-1])
-    ]
+    named = [name for name in own if _named_as_test(name)]
     if any(name.suffix != ".py" for name in named):
         return True
     inside = {".py": PYTHON_TEST_RE, ".rs": RUST_TEST_RE, ".blood": BLOOD_TEST_RE}
@@ -2765,6 +2969,23 @@ def _has_tests(root: Path, own: list[PurePosixPath]) -> bool:
     return any(
         inside[name.suffix].search(_read(root / name) or "")
         for name in files[:MAX_CHECK_FILES]
+    )
+
+
+def _is_security_script(root: Path, name: PurePosixPath) -> bool:
+    """Whether this is the script of this setup, and not a file about supply chains."""
+    if name.name != PurePosixPath(CHAIN).name:
+        return False
+    return name.parts[-2:-1] == ("scripts",) or "KNOWN_BAD" in (
+        _read(root / name) or ""
+    )
+
+
+def _names_a_tool(name: PurePosixPath) -> bool:
+    """Whether the name of a file can show that the project uses a tool: it is no source
+    code, such as gitleaks.go, and no document."""
+    return name.suffix not in DOCUMENTS and (
+        language_of(name) is None or SETTINGS_NAME_RE.fullmatch(name.name) is not None
     )
 
 
@@ -2791,8 +3012,10 @@ def missing_checks(
     """
     own = [name for name in files if not _is_sample(name)]
     names = {name.as_posix() for name in own}
-    basenames = {name.name for name in own}
     main = _main_languages(own, LINTERS, sources, root=root)
+    # Terraform has only settings, of which the code of a project can have many.
+    others = [name for name in OTHER_LANGUAGES if name != "Terraform"]
+    code = bool(main or _main_languages(own, others, sources, root=root))
     manifests = [item for item in found if item["path"] in names]
     packages = any(item["kind"] in PACKAGE_KINDS for item in manifests)
     wanted = {
@@ -2802,12 +3025,13 @@ def missing_checks(
     for language, pattern in TYPE_CHECKERS.items():
         if language in main:
             wanted[f"type checker for {language}"] = pattern
+    # In other languages nobody knows here what a test looks like.
     if not NO_TESTS.issuperset(main) and not _has_tests(root, own):
         wanted["tests"] = r"(?!)"
     wanted |= dict(INTERFACE_TESTS[kind] for kind in seen)
     # A repository of documents gets them too.
     documents = any(map(_is_own_document, own))
-    if main or packages or documents:
+    if code or packages or documents:
         wanted["whitespace check"] = TEXT_CHECKS["whitespace check"]
     if documents:
         wanted["link check"] = TEXT_CHECKS["link check"]
@@ -2827,14 +3051,20 @@ def missing_checks(
         name.as_posix()
         for name in own
         if CHECK_FILE_RE.fullmatch(name.name) or CHECK_DIRS & set(name.parts[:-1])
+        if name.suffix not in DOCUMENTS
     ]
     # The texts of our own scripts name many checks; only a call of them runs one.
     places = [p for p in dict.fromkeys(places) if p not in (CHAIN, TEXT_CHECK)]
     places = places[:MAX_CHECK_FILES]
     if not_run.get("browser test") and _tests_a_browser(root, own, places):
         not_run["browser test"] = False
-    # Most of these tools have a settings file with their name; those of the text not.
-    text = "\n".join(sorted(names))
+    # Most of these tools have a settings file with their name; those of the text not. The
+    # one of Trivy does not say what it looks for, but the command does.
+    shown = {name.name for name in own if _names_a_tool(name)}
+    shown |= {part for name in own for part in name.parts[:-1] if part[0] == "."}
+    text = "\n".join(name for name in sorted(shown) if "trivy" not in name)
+    ours = any(_is_security_script(root, name) for name in own)
+    text += "\nsupply_chain.py" if ours else ""
     missing = {
         n: regex
         for n, regex in missing.items()
@@ -2844,13 +3074,15 @@ def missing_checks(
         if not missing:
             break
         text = commands(root / place)
-        if "supply_chain.py" not in basenames:  # a hook can call a script that is gone
+        if not ours:  # a hook can call a script that is gone
             text = text.replace("supply_chain", "")
         missing = {n: regex for n, regex in missing.items() if not regex.search(text)}
     if "terminal test" in missing and _tests_a_screen(root, own):
         del missing["terminal test"]
+    if "browser test" in missing and _tests_a_browser(root, own, places):
+        del missing["browser test"]
     no_secret_scan = "secret scan" in missing
-    if not main and not packages:
+    if not code and not packages:
         missing.pop("secret scan", None)
     return [n for n in regexes if n in missing or not_run.get(n)], no_secret_scan
 
@@ -3237,7 +3469,7 @@ def scan(
     git = git_info(root) if is_git else None
     ci = ci_files(root)
     hooks = [hook["path"] for hook in git["hooks"]["enabled"]] if git else []
-    sources = _source_counts(files)
+    sources = _source_counts(root, files)
     main = _main_languages(files, LANGUAGE_TOOLS, sources, root=root)
     result = {
         "root": str(root),
@@ -3411,6 +3643,12 @@ def render_needs(result: dict[str, Any]) -> list[str]:
             "computer"
         )
         return lines
+    if found["unread"]:
+        lines.append(
+            f"Rows in the Tools table of {ENVIRONMENT_FILE} that were not compared with "
+            f"this computer: {_some(found['unread'])}; give each command a row, with only "
+            "its name in the first cell"
+        )
     if not lines:
         lines.append("This computer has everything that the project names")
     if result["environment"]["file"] and found["unlisted"]:
@@ -3460,7 +3698,8 @@ def render_missing_checks(
         f"{text}",
         *([f"  {judged}"] if unknown else []),
         *ask,
-        f"  after a no, add this line to {ENVIRONMENT_FILE}: Not wanted: {text}",
+        "  after a no, add, unless it was only for this time, this line to "
+        f"{ENVIRONMENT_FILE}: Not wanted: {text}",
     ]
 
 

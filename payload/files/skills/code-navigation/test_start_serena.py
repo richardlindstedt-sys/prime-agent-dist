@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -574,9 +575,18 @@ sys.stdin.read()
         (self.project / ".venv/bin/python3").chmod(0o755)
         own = str(self.project / ".venv/bin")
         uvx = f"uvx {self.data / 'uvx'} "
-        self.assertEqual(self.start()[-1], uvx)  # without Git, it can be from anyone
-        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        # Without Git, and from before `git init`, it can be from anyone.
+        self.assertEqual(self.start()[-1], uvx)
+        self.git("init", "-q")
+        self.assertEqual(self.start()[-1], uvx)
+        not_used = "Pyright does not use the packages in .venv: only one that was made"
+        self.assertIn(not_used, self.status())
+        self.status("--trust", "yes")
         self.assertEqual(self.start()[-1], uvx + own)
+        (self.project / ".git/prime-agent-trusted").unlink()
+        self.files(".venv/.lock")  # an installation since then
+        self.assertEqual(self.start()[-1], uvx + own)
+        self.assertNotIn(not_used, self.status())
         self.assertEqual(self.served(), ["python"])
         static = self.data / "language_servers/static"
         pyright = (
@@ -622,6 +632,8 @@ sys.stdin.read()
         # What came with the repository is not run just because it was opened.
         subprocess.run(["git", "add", ".venv/bin"], cwd=self.project, check=True)
         self.assertEqual(self.start()[-1], uvx)
+        self.status("--trust", "yes")
+        self.assertEqual(self.start()[-1], uvx + own)
 
     def test_a_repository_cannot_name_the_programs_that_serena_starts(self):
         self.files("a.py")
@@ -653,6 +665,8 @@ sys.stdin.read()
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.project, check=True)
+        if args[0] == "init":
+            time.sleep(0.02)  # file times move in steps of up to 10 ms
 
     def git_clone(self, origin, *options):
         command = ["git", *options, "clone", "-q", "--recurse-submodules"]
@@ -795,6 +809,49 @@ sys.stdin.read()
         self.assertTrue((self.project / "target/x").is_file())
         self.assertIn("rust (can run code", self.status())
 
+    def test_an_unpacked_archive_is_not_built_by_git_init(self):
+        self.tools("node", "npm", "rustup")
+        self.files("a.vue", "b.rs", ".serena/project.yml")
+        self.files("node_modules/x/x.js", "target/x")
+        self.git("init", "-q")
+        out = self.status()
+        for name in ("vue", "rust", "its own .serena/project.yml"):
+            self.assertIn(f"left out: {name} (can run code of the project", out)
+        self.assertIn("one from before `git init` does not count", out)
+        # What Serena writes beside the settings of the archive makes them no other.
+        self.files(".serena/compile_commands.json")
+        self.assertIn("left out: its own .serena/project.yml", self.status())
+        (self.project / ".serena/project.yml").unlink()
+        # An installation or a build since then did run here.
+        self.files("node_modules/y/y.js")
+        self.assertIn("shop: vue from", self.status())
+        self.files("target/debug/x")
+        self.assertIn("shop: vue, rust from", self.status())
+
+    def test_the_history_is_read_only_when_it_decides_something(self):
+        self.tools("rustup")
+        log = self.base / "log"
+        real = (self.bin / "git").resolve()
+        (self.bin / "git").unlink()
+        self.tools("git")
+        (self.bin / "git").write_text(
+            f'#!/bin/sh\necho "$*" >>{log}\nexec {real} "$@"\n'
+        )
+        self.git("init", "-q")
+        self.files("a.py", "target/x")
+
+        def reads():
+            log.write_text("")
+            self.start()
+            return "rev-list" in log.read_text()
+
+        self.assertFalse(reads())  # no language that runs code of the project
+        self.files("b.rs")
+        self.assertTrue(reads())
+        for said in ("no", "yes"):
+            self.status("--trust", said)
+            self.assertFalse(reads(), said)
+
     def test_the_folder_that_serena_makes_is_no_build(self):
         self.git("init", "-q")
         self.files("a.ex", ".serena/compile_commands.json")
@@ -812,7 +869,7 @@ sys.stdin.read()
 
     def test_few_ignored_and_foreign_files_do_not_count(self):
         self.tools("node", "npm")
-        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        self.git("init", "-q")
         self.files(".gitignore", *(f"m{n}.py" for n in range(30)), "docs/theme.js")
         (self.project / ".gitignore").write_text("out/\n")
         self.files(*(f"out/{n}.ts" for n in range(9)))
@@ -832,7 +889,7 @@ sys.stdin.read()
 
     def test_the_whole_repository_is_the_project(self):
         self.tools("node", "npm")
-        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        self.git("init", "-q")
         self.files("a.py", "deep/down/b.py")
         out = self.start(self.project / "deep/down")
         self.assertEqual(out[out.index("--project") + 1], str(self.project))
@@ -846,8 +903,8 @@ sys.stdin.read()
 
     def test_the_settings_of_a_project_are_kept(self):
         self.tools("node", "npm")
-        self.files("a.py", ".serena/project.yml", ".serena/project.local.yml")
         self.git("init", "-q")
+        self.files("a.py", ".serena/project.yml", ".serena/project.local.yml")
         self.start()
         for name in ("project.yml", "project.local.yml"):
             self.assertEqual((self.settings / name).read_text(), "x\n")

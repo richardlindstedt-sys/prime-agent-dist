@@ -647,6 +647,16 @@ class ResolverTests(unittest.TestCase):
             },
         )
 
+    def test_one_name_in_both_files_gets_two_labels(self):
+        address = "https://git.example.com/{}/kit"
+        kit = {"type": "git", "name": "kit"}
+        other = {**kit, "location": address.format("b"), "use": "reference"}
+        book = {**kit, "location": address.format("c"), "name": "book"}
+        self._write("repo", {**kit, "location": address.format("a")})
+        self._write("global", {"sources": [other, book]})
+        labels = [source["label"] for source in self._repo_result()["sources"]]
+        self.assertEqual(labels, ["kit", "kit (own file)", "book"])
+
     def test_a_project_without_its_last_source_uses_the_global_ones(self):
         self._write("repo", {"sources": []})
         result = docs_sources.resolve_sources(self.repo, self.home)
@@ -772,6 +782,14 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(result["scope"], "global")
         self.assertEqual(result["config_path"], str(global_path))
         self.assertTrue(result["errors"])
+
+    def test_a_config_that_is_nested_too_deep_is_an_error(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()), "docs.json")
+        for text in ("[" * 100_000, f"[{'9' * 5000}]"):
+            path.write_text(text)
+            state, _, error = docs_sources._load_config(path)
+            self.assertEqual(state, "error")
+            self.assertIn("invalid JSON in", error)
 
     def test_config_path_is_directory_is_error(self):
         config_dir = self.repo / ".prime" / "agent" / "docs-source.json"
@@ -1305,7 +1323,7 @@ class LocalSourceTests(SourceCase):
                 hint = self.source("path", location).get("hint", "")
                 self.assertEqual("Word or Excel" in hint, expected)
         hint = self.source("url", "https://docs.example.com/rules.xlsx")["hint"]
-        self.assertIn("the code of the project-docs skill, section 3, does", hint)
+        self.assertIn("grep does not see them, docs_search.py does", hint)
 
 
 class PdfHintTests(SourceCase):
@@ -1491,6 +1509,7 @@ class GitCheckTests(SourceCase):
         errors = "remote: Not found.\nfatal: repository 'https://x/' not found\n"
         self.assertEqual(docs_sources._git_message(errors), "Not found.")
         self.assertEqual(docs_sources._git_message(""), "no message")
+        self.assertEqual(docs_sources._git_message("fatal: a\x1b[2Jb"), "a [2Jb")
 
     def test_git_gets_no_way_to_ask_and_no_other_transport(self):
         log = self.tmp / "log"
@@ -1809,6 +1828,17 @@ class Moved(http.server.BaseHTTPRequestHandler):
 class OddRedirectTests(unittest.TestCase):
     """What http.client would do with an address that a server answers."""
 
+    def setUp(self):
+        self.names = {}  # of a DNS server, which knows nothing else
+        patcher = mock.patch.object(docs_sources.socket, "getaddrinfo", self.ask)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ask(self, host, *_):
+        if host not in self.names:
+            raise OSError("no such name")
+        return [(0, 0, 0, "", (address, 0)) for address in self.names[host]]
+
     def follow(self, location, asked="https://docs.example.com/a/b"):
         """Return the host to which urllib goes on, or nothing."""
         handler, headers = docs_sources.NotNearby(), Message()
@@ -1872,6 +1902,24 @@ class OddRedirectTests(unittest.TestCase):
         # Somebody who names this computer may be sent on there.
         here = self.follow("http://127.0.0.1:81/", asked="http://localhost/")
         self.assertEqual(here, "127.0.0.1:81")
+
+    def test_a_name_whose_dns_entry_is_this_computer_does_not_get_through(self):
+        self.names = {
+            "one.example.com": ["192.0.2.1", "127.0.0.1"],
+            "six.example.com": ["::1"],
+            "link.example.com": ["fe80::1%2"],
+            "cloud.example.com": ["169.254.169.254"],
+            "own.example.com": ["127.0.0.2"],
+            "far.example.com": ["192.0.2.1", "2001:db8::1"],
+        }
+        for name in ("one", "six", "link", "cloud", "%6fne"):
+            with self.subTest(name=name):
+                self.assertIsNone(self.follow(f"http://{name}.example.com:81/"))
+        found = self.follow("http://far.example.com/")
+        self.assertEqual(found, "far.example.com")
+        # The source itself has a name for this computer, and the user knows it.
+        found = self.follow("http://own.example.com/", "http://one.example.com/")
+        self.assertEqual(found, "own.example.com")
 
 
 class RedirectTests(SourceCase):
@@ -2020,14 +2068,14 @@ class RedirectTests(SourceCase):
             read("later/")
         self.assertEqual(self.inside(), [])
 
-    def fetch(self, way, paths=(), name="docs.git"):
+    def fetch(self, way, paths=(), name="docs.git", address=""):
         """Run the command for a copy of a foreign host, for which this is the proxy.
 
         It runs outside of this process, where localhost is this computer.
         """
         python = f'exec {shlex.quote(sys.executable)} -B "$@"'
         self.stub("python3", python)  # one that needs nothing of the real home
-        address = f"http://docs.example.invalid/{way}{name}"
+        address = address or f"http://docs.example.invalid/{way}{name}"
         fields = {"paths": list(paths)} if paths else {}
         source = self.source("git", address, **fields)
         docs_sources.add_fetch_command(source, self.repo, self.home)
@@ -2067,23 +2115,66 @@ class RedirectTests(SourceCase):
         code, out, err = self.address("--address", f"{self.site}/old/inside/docs.git")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("address of this computer", err)
-        for location in ("-x", "--upload-pack=x", "http://-x/", "x@example.com:y", ""):
+        # Git's other addresses lead nowhere else, as long as no setting changes them.
+        ssh = "x@example.com:my docs"
+        self.assertEqual(self.address("--address", ssh), (0, f"{ssh}\n", ""))
+        for location, reason in (
+            ("-x", "not a repository address"),
+            ("--upload-pack=x", "not a repository address"),
+            ("http://-x/", "not a repository address"),
+            ("-x@example.com:y", "must not start with '-'"),
+            ("ext::sh -c x", "not a repository address"),
+            ("", "not a repository address"),
+        ):
             with self.subTest(location=location):
                 code, out, err = self.address(f"--address={location}")
                 self.assertEqual((code, out), (1, ""))
-                self.assertIn("not a valid web address", err)
+                self.assertIn(reason, err)
         self.assertEqual(self.inside(), [])
 
-    def test_only_the_command_for_a_web_address_asks_first(self):
-        for address in ("git@example.com:team/docs.git", f"file://{self.served}"):
+    def test_only_the_command_for_a_server_asks_first(self):
+        source = self.source("git", f"file://{self.served}")
+        docs_sources.add_fetch_command(source, self.repo, self.home)
+        self.assertIn(" origin HEAD ", source["fetch_command"])
+        self.assertNotIn("--address", source["fetch_command"])
+        self.assertNotIn("source", source["fetch_command"])
+        for address in (
+            "HTTPS://example.com/docs.git",
+            "git@example.com:team/docs.git",
+        ):
             source = self.source("git", address)
             docs_sources.add_fetch_command(source, self.repo, self.home)
-            self.assertIn(" origin HEAD ", source["fetch_command"])
-            self.assertNotIn("--address", source["fetch_command"])
-            self.assertNotIn("source", source["fetch_command"])
-        source = self.source("git", "HTTPS://example.com/docs.git")
-        docs_sources.add_fetch_command(source, self.repo, self.home)
-        self.assertIn(" source HEAD ", source["fetch_command"])
+            self.assertIn(" source HEAD ", source["fetch_command"])
+
+    def test_an_ssh_address_that_the_settings_turn_into_a_web_address(self):
+        """As with url.https://github.com/.insteadOf git@github.com: for a token."""
+        settings = self.home / ".gitconfig"
+        settings.write_text(
+            '[url "http://docs.example.invalid/"]\n'
+            "\tinsteadOf = git@docs.example.invalid:\n"
+            f'[url "file://{self.served}"]\n'
+            "\tinsteadOf = git@docs.example.invalid:my docs.git\n"
+        )
+        for paths in ([], ["docs"]):
+            for way, found in (
+                ("inside/", False),
+                ("old/inside/", False),
+                ("later/", False),
+                ("", True),
+                ("old/", True),
+            ):
+                with self.subTest(way=way, paths=paths):
+                    self.pages.asked.clear()
+                    address = f"git@docs.example.invalid:{way}docs.git"
+                    done, copy = self.fetch("", paths, address=address)
+                    self.assertEqual(self.inside(), [])
+                    self.assertEqual(done.returncode == 0, found, done.stderr)
+                    self.assertEqual((copy / "docs/page").exists(), found)
+        # A space in the address stays one.
+        address = "git@docs.example.invalid:my docs.git"
+        done, copy = self.fetch("", address=address)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((copy / "docs/page").exists())
 
     def test_the_command_copies_a_repository_that_moved(self):
         for way in ("", "old/", "old/old/"):
@@ -2334,6 +2425,59 @@ class KeptCopyTests(unittest.TestCase):
         self.assertTrue((folder / "Bob's docs/page").exists())
         self.assertFalse((self.base / "PWNED").exists())
         self.assertIn(str(self.project), (folder / ".git/config").read_text())
+
+    def test_every_letter_survives_a_copy_from_the_json(self):
+        odd = 'Bücher "neu" \\n Bob\'s $b 本 😀'
+        self.project = self.base / odd
+        (self.source / odd.replace("\\", "")).mkdir()
+        name = odd.replace("\\", "")
+        self.save(f"{name}/page", "text")
+        _, folder = self.read(paths=[name])
+        self.assertTrue((folder / name / "page").exists())
+        key = ["git", "config", "--file", folder / ".git/config", "--name-only"]
+        found = subprocess.run(
+            [*key, "--get-regexp", "^project"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertEqual(found, f"project.{self.project}.read\n")
+        # What nobody sees, or the output cannot show, stays escaped.
+        with mock.patch.object(
+            sys, "stdout", io.TextIOWrapper(io.BytesIO(), "latin-1")
+        ):
+            text = docs_sources._json({"a": "ü 本 😀 \u202e \udcff"})
+        self.assertIn(r"ü \u672c \ud83d\ude00 \u202e \udcff", text)
+        self.assertEqual(json.loads(text), {"a": "ü 本 😀 \u202e \udcff"})
+
+    def test_a_path_with_a_backslash_in_a_shell_that_reads_it_in_echo(self):
+        """As dash does it, which is `sh` on Ubuntu."""
+        self.save("name", "text")
+        source = {"type": "git", "location": f"file://{self.source}"}
+        source["paths"] = ["\\name"]  # what Git reads as: exactly this name
+        docs_sources.add_fetch_command(source, self.project, self.base)
+        out = subprocess.run(
+            ["bash", "-O", "xpg_echo", "-c", source["fetch_command"]],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("MISSING", out.stdout)
+        self.assertTrue(Path(source["copy"], "name").exists())
+
+    def test_git_lfs_asks_no_server_that_a_repository_names(self):
+        # As `git lfs install` sets it: what this prints would come from the server.
+        (self.base / ".gitconfig").write_text(
+            '[filter "lfs"]\n\tclean = cat\n\trequired = true\n'
+            '\tsmudge = "test 0$GIT_LFS_SKIP_SMUDGE = 01 && cat || echo asked"\n'
+        )
+        self.save(".gitattributes", "*.pdf filter=lfs\n")
+        pointer = "version https://git-lfs.github.com/spec/v1\n"
+        self.save("rules.pdf", pointer)
+        for fields in ({}, {"paths": ["rules.pdf"]}):
+            _, folder = self.read(**fields)
+            self.assertEqual((folder / "rules.pdf").read_text(), pointer)
 
     def test_a_copy_of_an_older_version_still_works(self):
         self.save("two", "second")

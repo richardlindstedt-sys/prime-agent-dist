@@ -414,7 +414,8 @@ def _goal_and_contract(until: str, slug: str, before: list[str]) -> list[str]:
     """The goal, then the points `before` the contract, then the contract."""
     ending = _ending(until)
     return [
-        'Set the goal: await goal.create("<outcome>. For the next step at any time, '
+        'Set the goal, for a task of more than one step: await goal.create("<outcome>. '
+        "For the next step at any time, "
         f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE: then "
         "complete the goal first and write the final answer, with everything that is "
         'blocked on the user, as the last message.")',
@@ -527,12 +528,26 @@ def _look_first(sources: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _named(sources: list[dict[str, Any]], names: set[str]) -> list[dict[str, Any]]:
+    """The sources with these names in the criteria. A label has its part in parentheses
+    only while the source has several, which can change while a contract is open."""
+    other = names - {source["label"] for source in sources} - {""}
+    return [
+        source
+        for source in sources
+        if (label := source["label"]) in names
+        or any(
+            label.startswith(f"{name} (") or name.startswith(f"{label} (")
+            for name in other
+        )
+    ]
+
+
 def _exceptions(root: Path, names: set[str]) -> list[str]:
     """Where the user decided that a source does not count, and how to add to that."""
     kept = [
         f'"{source["label"]}": {text}'
-        for source in _sources(root)
-        if source["label"] in names
+        for source in _named(_sources(root), names)
         for text in source.get("exceptions", [])
     ]
     known = (
@@ -1006,8 +1021,8 @@ def _left_behind(task: Task) -> list[str]:
         left += [
             f"the documentation source {source['label']} is only in the user's own "
             "configuration"
-            for source in SCAN["docs_sources"](task.root)["sources"]
-            if source.get("scope") == "global" and source["label"] in used
+            for source in _named(SCAN["docs_sources"](task.root)["sources"], used)
+            if source.get("scope") == "global"
         ]
     if not left:
         return []
@@ -1482,6 +1497,72 @@ def stop(problems: list[str], what: str = "resolve this first") -> Step:
     return Step("stop", what, problems)
 
 
+def _not_finished(task: Task, operation: str, commit: str, more: list[str]) -> Step:
+    """The step after a commit while the Git command that stopped for it has more to do:
+    its other commits are missing, and the branch can still be where it was."""
+    root = task.root
+    go_on = f"Then go on with it: `git {operation} --continue`"
+    if operation == "bisect":
+        go_on = "Then end it: `git bisect reset`"
+        if not _on_a_branch(root, commit):
+            short = commit[:12]
+            go_on = (
+                f"Commit {short} is on no branch and would be lost, so take it along: "
+                f"`git bisect reset && git cherry-pick {short}`"
+            )
+    elif GUARD["_git_path"](root, "rebase-apply").is_dir():
+        go_on += (
+            ". Does that say `No changes`, because the commit has this patch already? "
+            f"Then `git {operation} --skip`"
+        )
+    if task.name and _is_sparse(root):
+        go_on = (
+            "First keep the contract in this sparse checkout: `git -C "
+            f"{_word(str(root))} sparse-checkout add .prime`. {go_on}"
+        )
+    do = (
+        f"A `git {operation}` is not finished here (`git status`). Did this task start "
+        f"it? {go_on}. Otherwise ask the user. Does it stay open? Then this counts as "
+        "DONE: push nothing, and name it in the final answer."
+    )
+    return stop([*more, do], f"git {operation} is not finished")
+
+
+def _on_a_branch(root: Path, commit: str) -> bool:
+    where = ("refs/heads", "refs/remotes")
+    return bool(_git(root, "for-each-ref", "--count=1", "--contains", commit, *where))
+
+
+def _bisecting(task: Task, user: str) -> list[str]:
+    """The point about an open bisect, whose files are those of an old commit. `user`:
+    what to do when it is not one of this task."""
+    if GUARD["open_operation"](task.root) != "bisect":
+        return []
+    return [
+        "A `git bisect` is open here, so HEAD is an old commit on no branch. Did this "
+        "task start it? Then end it first: `git bisect reset`. Does that refuse, "
+        "because of your changes? `git stash -u && git bisect reset && git stash pop`. "
+        f"Did the user start it? Then leave it open, and {user}."
+    ]
+
+
+def _still_open(task: Task, commit: str) -> list[str]:
+    """The last step's point about a Git command that is not finished. `commit`: where
+    the work is, "" when it is uncommitted."""
+    name_it = "name it in the final answer"
+    operation = GUARD["open_operation"](task.root) if task.repo.is_git else ""
+    if not operation:
+        return []
+    if operation == "bisect" and (not commit or _on_a_branch(task.root, commit)):
+        return _bisecting(task, name_it)
+    which = f"--contract {task.slug}" if task.name else "--no-contract"
+    return [
+        f"A `git {operation}` is not finished here (`git status`). Did this task start "
+        f"it? Then the task is not done: run `{NEXT_CMD} {which} --until commit`. "
+        f"Otherwise {name_it}."
+    ]
+
+
 def _without_review(task: Task, *which: str) -> list[str]:
     """Which of these commits the user wanted without a review."""
     known = GUARD["skipped_commits"](task.root) if task.repo.is_git else {}
@@ -1505,6 +1586,7 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
         ]
     else:
         do = [keep_line()]
+    do[:0] = _still_open(task, data.get("commit", ""))
     do.append(
         "Is a cell of yours still running in the background? Let it end first, because "
         "its end starts another turn and only the last message is shown. Did you set a "
@@ -1537,9 +1619,18 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
     if blocked:
         do.append(f"Name what is missing and what you need: {'; '.join(blocked)}.")
     if said := task.attempt([], _new_decisions, task):
-        do.append(
+        name = (
             "This change wrote that the user does not want something, or keeps it. Name "
-            f"each in the final answer, so that the user can correct it: {'; '.join(said)}."
+            "each"
+        )
+        if not task.repo.is_git:
+            name = (
+                "Did this task write one of these lines into "
+                f"{SCAN['ENVIRONMENT_FILE']}? Name it"
+            )
+        do.append(
+            f"{name} in the final answer, so that the user can correct it: "
+            f"{'; '.join(said)}."
         )
     skipped = _without_review(task, "HEAD", "--", str(task.path)) if task.name else []
     if data.get("skipped") and not any(
@@ -1562,12 +1653,16 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
 
 
 def _new_decisions(task: Task) -> list[str]:
-    """What ENVIRONMENT.md declines or keeps since this task began."""
+    """What ENVIRONMENT.md declines or keeps since this task began. Without Git nobody
+    knows its old lines, so then it is everything there, if the file changed since."""
     name = SCAN["ENVIRONMENT_FILE"]
+    now: list[str] = SCAN["decisions"](SCAN["_environment_text"](task.root))
+    if now and not task.repo.is_git:
+        began = _created(task.report) if task.name else 0
+        return now if (task.root / name).stat().st_mtime >= began else []
     before = (task.state.get("project") or {}).get("decisions")
     if before is None:
         before = SCAN["decisions"](_git(task.root, "show", f"HEAD:{name}"))
-    now = SCAN["decisions"](SCAN["_environment_text"](task.root))
     return [line for line in now if line not in before]
 
 
@@ -1588,6 +1683,52 @@ def _uncommitted(task: Task, title: str, data: dict[str, Any]) -> Step:
         f"`{NEXT_CMD} {which} --until commit` (or push).",
     )
     return step
+
+
+WAITS = "needs a commit, which nobody asked for"
+
+
+def _commit_comes(task: Task) -> Step | None:
+    """What was put off for want of a commit, now that there is one. Not before it: that
+    would change what was reviewed."""
+    ids = ",".join(
+        c["id"]
+        for c in task.report["criteria"]
+        if c["status"] == "blocked" and c["evidence"] == WAITS
+    )
+    if not ids:
+        return None
+    return Step(
+        "after",
+        f"open what waited for a commit: {ids}",
+        [f"The commit is there now: `{CONTRACT_CMD} set {task.slug} {ids} pending`."],
+    )
+
+
+def _without_commit(task: Task) -> Step | None:
+    """What only a step after a commit can prove, in a task that makes none. It comes
+    before the review, because the answer changes the contract."""
+    waiting = [
+        c
+        for c in task.report["criteria"]
+        if c["id"] in task.report["after_commit"] and c["status"] != "blocked"
+    ]
+    if not waiting:
+        return None
+    ids = ",".join(c["id"] for c in waiting)
+    listed = "; ".join(f"{c['id']} ({c['status']}): {c['text']}" for c in waiting)
+    return Step(
+        "after",
+        f"settle what needs a commit: {ids}",
+        [
+            f"This task makes no commit, but only a step after one proves: {listed}.",
+            "Did the user ask for a commit or a push? Then run "
+            f"`{NEXT_CMD} --contract {task.slug} --until commit` (or push).",
+            f"Otherwise it has to wait: `{CONTRACT_CMD} set {task.slug} {ids} blocked "
+            f'--evidence "{WAITS}"`. The final answer '
+            "names it. Does it not apply any more? `n/a` and the reason.",
+        ],
+    )
 
 
 def finish_step(task: Task) -> Step:
@@ -1612,8 +1753,13 @@ def finish_step(task: Task) -> Step:
         step = _after_review(task, record, title)
         step.notes += task.attempt([], _form_notes, task)
         return step
+    if step := _without_commit(task):
+        return step
     record = _record(root)
-    see = f"`git diff HEAD` and the new files; `{GUARD_CMD} tree` confirms the tree"
+    see = "`git diff HEAD` and the new files"
+    if head is None:
+        see = "all of `git ls-files -co --exclude-standard :/`"
+    see += f"; `{GUARD_CMD} tree` confirms the tree"
     if record and record["index_tree"] == tree:
         step = _verdict(task, tree, record, code, see)
         if step:
@@ -1622,13 +1768,21 @@ def finish_step(task: Task) -> Step:
         if result.data["ok"]:
             title = "the work is finished and stays uncommitted"
             step = _uncommitted(task, title, result.data)
+            step.notes.append(
+                f"`{GUARD_CMD} finish {LABEL}` ran for this step and passed: as long as "
+                "no file changes, you need not run it again."
+            )
             step.notes += task.attempt([], _form_notes, task)
             return step
         return stop(result.data["errors"])
     return Step(
         "record",
         "record the finished files for the review" if code else "record the files",
-        [*before_review(task), f"`{GUARD_CMD} record {LABEL} --worktree`"],
+        [
+            *_bisecting(task, "name it in the final answer"),
+            *before_review(task),
+            f"`{GUARD_CMD} record {LABEL} --worktree`",
+        ],
         [
             "Delete files that only a check generated first.",
             *task.attempt([], _form_notes, task),
@@ -1678,6 +1832,12 @@ def commit_step(task: Task, others: list[str]) -> Step:
     if task.name is None and (code or not staged and not unstaged):
         if code:
             return needs_contract(task, [*staged, *merged])
+        operation = GUARD["open_operation"](root)
+        if operation not in ("", "bisect"):  # a conflict can leave nothing to commit
+            first = (
+                "Nothing is changed here. Is your change still to come? Make it first."
+            )
+            return _not_finished(task, operation, str(head), [first])
         return stop([NOTHING, COMMITTED], "do the work")
     tree, record = GUARD["index_tree"](root), _record(root)
     ready = record is not None and record["index_tree"] == tree and staged
@@ -1718,18 +1878,20 @@ def commit_step(task: Task, others: list[str]) -> Step:
         if path.startswith(CONTRACT["_rel"]("")) and not (root / path).exists()
     ]
     files = [f":/{path}" for path in dict.fromkeys([*contracts, *old])]
-    do = before_review(task) if task.name else []
+    add = "git add --sparse" if _is_sparse(root) else "git add"
+    do = _bisecting(task, "ask the user before the commit")
+    do += before_review(task) if task.name else []
     notes += task.attempt([], _form_notes, task)
     if old:
         do.append(f"Remove {len(old)} finished contracts: `{CONTRACT_CMD} prune`")
     do.append(
-        "Stage only what belongs to this task: `git add -- "
+        f"Stage only what belongs to this task: `{add} -- "
         f"{' '.join(['<files of this task>', *files])}`"
     )
     do += _other_tasks(task, others)
     if ignored:
         do.append(
-            f"Git ignores the contract, but it belongs to the commit: `git add -f -- "
+            f"Git ignores the contract, but it belongs to the commit: `{add} -f -- "
             f":/{task.path}`. Say so in the final answer."
         )
     if task.before:
@@ -1776,7 +1938,7 @@ def _commit(
         notes.append(
             f"Blocked: {', '.join(blocked)}. A blocked check of the project or a "
             "documented rule stops the commit. Only the user can allow an exception; "
-            'then add `--contract-exception "<their reason>"`.'
+            f'then add `--contract-exception "{task.slug}: <their reason>"`.'
         )
     labels = LABEL
     qa = GUARD["records_of"](root, tree).get("qa")
@@ -1809,11 +1971,25 @@ def _commit(
             "Never take them from the history, unless they are certainly the user's and "
             "the only ones of theirs."
         )
+    opened = GUARD["open_operation"](root)
+    first = {"rebase": "REBASE_HEAD", "cherry-pick": "CHERRY_PICK_HEAD"}.get(opened, "")
+    if first and _git(root, "rev-parse", "-q", "--verify", first):
+        do.append(
+            f"Do these files finish the commit at which `git {opened}` stopped, `git "
+            f"show {first}`? Then write `-C {first}` in place of `-m` and the message "
+            "below, so that it keeps its words and its author."
+        )
     do.append(
         f"Check, commit and check again: `{GUARD_CMD} verify {labels} {options} && "
         f'{git} commit -m "<message>" && {GUARD_CMD} check-commit {labels}`'
     )
     return Step("commit", "commit the recorded files", do, notes)
+
+
+def _is_sparse(root: Path) -> bool:
+    """Whether the work tree has only some folders. The contract is mostly outside of
+    them: Git does not add it without `--sparse`, and a merge takes it away."""
+    return _git(root, "config", "--type=bool", "core.sparseCheckout") == "true"
 
 
 def _word(name: str) -> str:
@@ -1893,6 +2069,12 @@ def merge(task: Task, branch: str, newer: list[str], first: list[str]) -> Step:
         "A conflict? Keep what both sides wanted. Is that not clear? `git merge "
         "--abort` and ask the user.",
     ]
+    if task.name and _is_sparse(root):
+        do.insert(
+            len(first),
+            "This is a sparse checkout, and a merge would take the contract out of it. "
+            f"Keep it: `git -C {_word(str(root))} sparse-checkout add .prime`.",
+        )
     if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
         do = [*first, f"The merge with {branch} is open here. Do not start it again."]
     works = f"the files merged with {branch} at {tip} work together"
@@ -1983,10 +2165,10 @@ def _pushes_code(root: Path) -> bool:
     # has elsewhere and the changes of a conflict resolution.
     names = _git(
         root,
-        *("log", "--format=", "--name-only", "--diff-merges=first-parent"),
+        *("log", "--format=", "--name-only", "-z", "--diff-merges=first-parent"),
         *("HEAD", "--not", "--remotes"),
     )
-    return any(map(GUARD["is_code"], names.splitlines()))
+    return any(map(GUARD["is_code"], filter(None, names.split("\0"))))
 
 
 def _ran_anyway(task: Task) -> bool:
@@ -2079,7 +2261,7 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
             "not run here? Only the user can decide to push without them."
         ]
     if not (
-        SCAN["is_declined"](task.root, "secret scan")
+        SCAN["is_declined"](task.root, GUARD["PUSH_LOOK"])
         or any(
             task.attempt(False, _looks_for_secrets, task.root, path, check)
             for path in runs
@@ -2091,6 +2273,12 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
             "kind, the file and the commit, never the value. Could it not look? It pushes "
             "too: say so in the final answer."
         )
+        if SCAN["is_declined"](task.root, "secret scan"):
+            do[-1] += (
+                " The no to a secret scan in ENVIRONMENT.md is about a check of the "
+                "project. Does the user not want this look either? Then add there: "
+                f"`Not wanted: {GUARD['PUSH_LOOK']} (<their reason>)`"
+            )
     command = " && ".join([*first, f"git push {push}"])
     hosted, said = task.attempt(([], ""), _workflows, task.root, remote)
     if hosted:
@@ -2100,7 +2288,10 @@ def _push(task: Task, push: str, scan: str, remote: str) -> list[str]:
         before = f"off {where}{keep}" if said else f"check {where}"
         stop = f"{HOSTED_CMD} stop HEAD {where}{keep}"
         command = f"{HOSTED_CMD} {before} && {command} && {stop}"
-        do.append(_hosted_point(task, hosted, kept, said))
+        point = _hosted_point(task, hosted, kept, said)
+        if remote == "<remote>":  # with another one the command does nothing more
+            point = f"For a <remote> on GitHub only: {point}"
+        do.append(point)
     if Path.cwd().resolve() != task.root.resolve():  # or it pushes another repository
         command = f"(cd {_word(str(task.root))} && {command})"
     return [*do, f"`{command}`"]
@@ -2154,12 +2345,20 @@ def _hosted_point(task: Task, hosted: list[str], kept: list[str], said: str) -> 
 
 def _workflows(root: Path, remote: str) -> tuple[list[str], str]:
     """The workflows on GitHub that a push to this remote starts, unless the user wants
-    them, and the answer that ENVIRONMENT.md keeps (`hosted_ci.py`)."""
+    them, and the answer that ENVIRONMENT.md keeps (`hosted_ci.py`). Nobody has chosen
+    among several remotes yet? Then one on GitHub is enough."""
     hosted = runpy.run_path(str(HOSTED_SCRIPT))
-    found = hosted["target"](root, None if remote == "<remote>" else remote)
-    if isinstance(found, str):
-        return [], ""
-    return hosted["workflows"](root), found[2]
+    if remote != "<remote>":
+        found = [hosted["target"](root, remote)]
+    else:
+        found = []
+        for name in _git(root, "remote").splitlines():
+            with suppress(hosted["Failure"]):  # one without an address
+                found.append(hosted["target"](root, name))
+    for site in found:
+        if not isinstance(site, str):
+            return hosted["workflows"](root), site[2]
+    return [], ""
 
 
 def _results_after_commit(task: Task) -> bool:
@@ -2231,6 +2430,10 @@ def committed_step(task: Task, commit: str) -> Step:
         errors = [str(exc)]
     refs = _git(root, "for-each-ref", "--contains", commit, "refs/remotes")
     pushed = task.until == "push" and refs
+    operation = GUARD["open_operation"](root)
+    if operation == "bisect" and (task.until == "commit" or pushed):
+        if _on_a_branch(root, commit):  # nothing is missing: final() names the bisect
+            operation = ""
     first = []  # what comes before everything else
     record = _record(root) or {}
     ours = task.name is None or task.path in GUARD["_task_of"](record)
@@ -2272,6 +2475,13 @@ def committed_step(task: Task, commit: str) -> Step:
         first.append(
             "Say in the final answer that it was not checked before the commit."
         )
+    elif operation:
+        if late:  # a review of the last commits would begin again with the next one
+            first.append(
+                f"Commit {commit[:12]} is not settled: {found or '; '.join(late)}. Its "
+                "review follows when all commits are there. Nobody goes on? Then say "
+                "that in the final answer."
+            )
     else:
         if late and (step := _late_review(task, late, commit, found)):
             asked = task.state.get("late") or {}
@@ -2282,7 +2492,8 @@ def committed_step(task: Task, commit: str) -> Step:
             first.append(
                 "Say in the final answer that it was reviewed after the commit."
             )
-    if errors and commit != head and known.get(head) is None and (pushed or not late):
+    unknown = errors and commit != head and known.get(head) is None
+    if unknown and not operation and (pushed or not late):
         first.append(
             f"HEAD is a later commit that was not checked ({errors[0]}). Did you make "
             "it? Then have it reviewed before a push."
@@ -2308,6 +2519,8 @@ def committed_step(task: Task, commit: str) -> Step:
             f"Not committed: {_files(left)}. Did this task change any of it? Then the "
             f"task is not finished: {again}."
         )
+    if operation:
+        return _not_finished(task, operation, commit, first)
     if task.until == "commit" or pushed:
         title = f"commit {commit[:12]} is {'pushed' if pushed else 'made'}"
         step = _after_commit(task, commit) or final(title, checked, task)
@@ -2354,8 +2567,9 @@ def committed_step(task: Task, commit: str) -> Step:
         do.append(
             f"The project lacks: {', '.join(checked['missing_checks'])}. Unless the "
             "user was asked in this conversation, nobody can answer or the repository "
-            "belongs to others, ask before the push: add them first and push them too, push without them this time, or "
-            "never ask again in this repository (ENGINEERING.md, Basic checks)."
+            "belongs to others, ask before the push: add them first and push them too, "
+            "push without them this time, or never ask again in this repository. A bare "
+            "no means: without them this time (ENGINEERING.md, Basic checks)."
         )
     new = "" if _git(root, "config", "--get", f"branch.{branch}.merge") else "-u "
     target = _word(branch) if branch else "HEAD:<branch>"
@@ -2518,7 +2732,7 @@ def work_step(task: Task, changed: list[str]) -> Step:
             commit = _git(root, "log", "-1", "--format=%H", "--", task.path)
             if task.until == "finish":
                 return _committed_by_somebody(task, commit)
-            return committed_step(task, commit)
+            return _commit_comes(task) or committed_step(task, commit)
         before = dict(task.state)
         step = contract_step(task) or (
             check_scripts(task) if task.repo.is_git else None

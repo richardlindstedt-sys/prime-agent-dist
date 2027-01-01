@@ -23,8 +23,10 @@ import html
 import http.client
 import json
 import os
+import posixpath
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,8 +35,9 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import date
@@ -58,18 +61,24 @@ PAUSE = 0.5
 MAX_PAUSE = 10.0
 MAX_PAGE_BYTES = 5_000_000
 MAX_PDF_BYTES = 50_000_000
+MAX_XML_BYTES = 30_000_000  # the text of an Office file
+ROWS = 50  # of a table in one section
 MAX_COPY_BYTES = 1_000_000_000  # all pages of one website
 MAX_LISTS = 30
+MIN_LISTS = 5  # in one run, so that each run gets on
+LISTS_HOURS = 24  # how long a later run can use them
 MAX_FAILURES = 5
 MAX_TRIES = 3
 MAX_TITLES = 3000  # characters
+LFS_POINTER = b"version https://git-lfs."
 NO_TEXT = "it has no text without JavaScript"
 BUSY = "the site asks to wait"
+FULL = "the copy has no room for it"
 # A list with fewer pages than this is not the list of the documentation.
 FEW = 10
 MAX_FILES = 20_000
 BY_NAME = ("components", "examples")  # uses of code, which has no pages
-INDEX_VERSION = "1"
+INDEX_VERSION = "2"
 MARKDOWN = ("text/markdown", "text/x-markdown", "text/plain")
 WEB_PAGE = ("text/html", "application/xhtml+xml")
 KINDS = {
@@ -83,8 +92,8 @@ KINDS = {
     ".htm": "html",
     ".xhtml": "html",
     ".pdf": "pdf",
-    ".docx": "office",
-    ".xlsx": "office",
+    ".docx": "word",
+    ".xlsx": "excel",
 }
 NOT_A_PAGE = re.compile(
     r"\.(?:avif|bmp|bz2|css|csv|dmg|docx?|epub|exe|gif|gz|ico|jpe?g|js|json|map|mp[34]"
@@ -102,7 +111,22 @@ VARIANT = re.compile(
     re.I,
 )
 PAGE_IN_QUERY = re.compile(r"(?:id|title|topic|name)=[^&]+")
+# More names for that, such as pageId=7. Behind `page`, a number is mostly the next part
+# of a list, and a path the page that a form for comments is about.
+PAGE_PARAMETER = re.compile(
+    r"(?:(?:page|doc(?:ument)?|article|topic|node|post|sysparm)_?)?"
+    r"(?:id|title|name|topic|article|slug)=.+"
+    r"|(?:docs?|document|chapter)=.+|page=(?!\d+$)(?!.*(?:[/:]|%2f|%3a)).+",
+    re.I,
+)
+# These show the same page in another way, also when a sitemap has both.
+SAME_PAGE = re.compile(
+    r"(?:lang(?:uage)?|locale|hl|l|v|ver(?:sion)?|view|theme|utm_\w+)", re.I
+)
 LINK = re.compile(r"\]\(\s*<?([^)\s>]+)")
+# The end sign, the name and the attributes of a tag, and the text behind it.
+XML_TAG = re.compile(r"<(/?)(?:\w++:)?+(\w++)([^<>]*+)>([^<]*+)")
+LIST = re.compile(r"/llms\.txt$|\.xml(?:\.gz)?$")
 STOP_WORDS = frozenset(
     "a an and are as at be by can do does for from how i if in into is it its my not of "
     "on or that the their them then there this to was we what when where which who why "
@@ -112,6 +136,10 @@ STOP_WORDS = frozenset(
 
 class CopyError(Exception):
     """The website cannot be copied, for the reason in the text."""
+
+
+class MoreLists(Exception):
+    """The lists of the pages take longer than this run."""
 
 
 # --- Text of a page -----------------------------------------------------------------
@@ -335,13 +363,123 @@ def _read_pdf(path: Path) -> tuple[list[Section], str]:
     return parts, f"{empty} of {len(pages)} pages have no text" if empty else ""
 
 
+def _tags(file: zipfile.ZipFile, name: str) -> Iterator[tuple[str, str, str, str]]:
+    """Yield the tags of a part of an Office file, or none when it has no such part.
+
+    A search of the text and no XML reader, which a file could make expand without end.
+    """
+    if name in file.namelist():
+        for found in XML_TAG.finditer(file.read(name).decode("utf-8", "replace")):
+            end, tag, about, text = found.groups()
+            yield end, tag, about, html.unescape(text)
+
+
+def _attribute(about: str, name: str) -> str:
+    found = re.search(rf"\b{name}=[\"']([^\"']*)", about)
+    return html.unescape(found[1]) if found else ""
+
+
+def _read_word(file: zipfile.ZipFile) -> tuple[str, list[Section]]:
+    """Split a Word file at its headings, which are paragraphs with such a style."""
+    styles, style = {}, ""
+    for _, tag, about, _ in _tags(file, "word/styles.xml"):
+        if tag == "style":
+            style = _attribute(about, "styleId")
+        elif tag == "name":  # English in every language of Word, unlike the other one
+            styles[style] = _attribute(about, "val").lower()
+    title, parts = "", []
+    places = r"word/((?:document|footnotes|endnotes|comments)\d*)\.xml"
+    all_names = dict.fromkeys(file.namelist())
+    names = [found for name in all_names if (found := re.fullmatch(places, name))]
+    for name in sorted(names, key=lambda found: not found[1].startswith("document")):
+        heading = "" if name[1].startswith("document") else name[1]
+        lines, line, style = [], "", ""
+        for end, tag, about, text in _tags(file, name[0]):
+            if tag == "pStyle":
+                style = styles.get(_attribute(about, "val"), "")
+            elif tag == "t" and not end:
+                line += text
+            elif tag in ("tab", "br", "cr"):
+                line += " "
+            elif tag == "p" and end:
+                if line.strip() and re.fullmatch(r"title|heading \d", style):
+                    parts.append(Section(heading, "", "\n".join(lines).strip()))
+                    heading, lines = " ".join(line.split()), []
+                    title = title or heading
+                else:
+                    lines.append(line)
+                line = style = ""
+        parts.append(Section(heading, "", "\n".join(lines).strip()))
+    return title, [part for part in parts if part.heading or part.text]
+
+
+def _read_excel(file: zipfile.ZipFile) -> tuple[str, list[Section]]:
+    """Return the rows of each sheet, some of them in one section."""
+    shared: list[list[str]] = []
+    for end, tag, _, text in _tags(file, "xl/sharedStrings.xml"):
+        if tag == "si" and not end:
+            shared.append([])
+        elif tag == "t" and not end and shared:
+            shared[-1].append(text)
+    strings = ["".join(texts) for texts in shared]
+    places = {
+        _attribute(about, "Id"): _attribute(about, "Target")
+        for _, tag, about, _ in _tags(file, "xl/_rels/workbook.xml.rels")
+        if tag == "Relationship"
+    }
+    parts: list[Section] = []
+    done: set[str] = set()  # each place once, whatever the file says
+    for _, tag, about, _ in _tags(file, "xl/workbook.xml"):
+        place = posixpath.join("/xl", places.get(_attribute(about, "id"), ""))
+        place = posixpath.normpath(place).lstrip("/")
+        if tag != "sheet" or place in done:
+            continue
+        done.add(place)
+        sheet = _attribute(about, "name")
+        rows: list[tuple[str, str]] = []
+        number = kind = ""
+        cells: list[str] = []
+        for end, inner, more, text in _tags(file, place):
+            if inner == "row" and not end:
+                number, cells = _attribute(more, "r"), []
+            elif inner == "row" and any(cells):
+                rows.append((number, " | ".join(cells)))
+            elif inner == "c" and not end:
+                kind = _attribute(more, "t")
+            elif inner in ("v", "t") and not end:
+                known = kind == "s" and text.isdecimal() and int(text) < len(strings)
+                cells.append(strings[int(text)] if known else text)
+        for first in range(0, len(rows), ROWS):
+            some = rows[first : first + ROWS]
+            where = f" sheet {sheet}, row {some[0][0]}"
+            parts.append(Section(sheet, where, "\n".join(row for _, row in some)))
+    return "", parts
+
+
+def _read_office(path: Path, kind: str) -> tuple[str, list[Section], str]:
+    try:
+        with zipfile.ZipFile(path) as file:
+            texts = (
+                f for f in file.infolist() if f.filename.endswith((".xml", ".rels"))
+            )
+            if sum(text.file_size for text in texts) > MAX_XML_BYTES:
+                return "", [], "NOT SEARCHED, too large"
+            title, parts = (_read_word if kind == "word" else _read_excel)(file)
+    except (zipfile.BadZipFile, RuntimeError, EOFError, ValueError, zlib.error):
+        return "", [], "NOT SEARCHED, it is broken or encrypted"
+    return title or path.stem, parts, "" if parts else "NOT SEARCHED, it has no text"
+
+
 def read_document(path: Path) -> tuple[str, list[Section], str]:
     """Return title and sections of a file, and what of it cannot be searched."""
-    kind = KINDS[path.suffix.lower()]
-    if kind == "office":
-        return "", [], "NOT SEARCHED, read it with the code of the project-docs skill"
-    if path.stat().st_size > (MAX_PDF_BYTES if kind == "pdf" else MAX_PAGE_BYTES):
+    kind, size = KINDS[path.suffix.lower()], path.stat().st_size
+    large = kind in ("pdf", "word", "excel")  # with its images
+    if size > (MAX_PDF_BYTES if large else MAX_PAGE_BYTES):
         return "", [], "NOT SEARCHED, too large"
+    if size < 1000 and path.read_bytes().startswith(LFS_POINTER):
+        return "", [], "NOT SEARCHED, its content is in Git LFS and not here"
+    if kind in ("word", "excel"):
+        return _read_office(path, kind)
     if kind == "pdf":
         return path.stem, *_read_pdf(path)
     text = path.read_bytes().decode("utf-8", "replace")
@@ -357,12 +495,19 @@ def read_document(path: Path) -> tuple[str, list[Section], str]:
 # --- Copy of a website --------------------------------------------------------------
 
 
+def server_of(url: str) -> tuple[str | None, int | None]:
+    """Return the host of an address, and its port when that is not the usual one."""
+    parts = urlsplit(url)
+    usual = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.hostname, None if parts.port == usual else parts.port
+
+
 class SameHost(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only on the host and port that the user named."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         old, new = urlsplit(req.full_url), urlsplit(newurl)
-        if (new.hostname, new.port) != (old.hostname, old.port):
+        if server_of(newurl) != server_of(req.full_url):
             return None
         if old.scheme == "https" and new.scheme != "https":
             return None
@@ -421,10 +566,31 @@ def _read_body(reply: Any) -> bytes:
     return body
 
 
-def page_address(url: str) -> str:
-    """Return an address without what does not choose the page."""
+def page_address(url: str, parameters: Collection[str] = ()) -> str:
+    """Return an address without what does not choose the page.
+
+    `parameters` of the query do it too: this site is known to use them for that.
+    """
     page, _, query = docs_sources._ascii_url(url).partition("?")
-    return f"{page}?{query}" if PAGE_IN_QUERY.fullmatch(query) else page
+    kept = "&".join(
+        part
+        for part in query.split("&")
+        if PAGE_PARAMETER.fullmatch(part) or part.partition("=")[0] in parameters
+    )
+    return f"{page}?{kept}" if kept else page
+
+
+def folder_key(url: str) -> str:
+    """Return the key of a configured address, below which the pages are.
+
+    With a usual parameter it is one page. Another one only chooses where to start.
+    """
+    page, _, query = docs_sources._ascii_url(url).partition("?")
+    return page_key(f"{page}?{query}" if PAGE_IN_QUERY.fullmatch(query) else page)
+
+
+def is_below(key: str, root: str) -> bool:
+    return f"{key}/".startswith((f"{root}/", f"{root}?"))
 
 
 def page_key(url: str) -> str:
@@ -508,6 +674,7 @@ class Website:
         self.auth_env = source.get("auth_env")
         self.opener = docs_sources.web_opener(SameHost)
         self.last, self.end = 0.0, time.monotonic() + SECONDS
+        self.lists_read = 0  # in this run
         self.entries: list[str] = []
         self.state: dict[str, Any] = {"pages": {}, "queue": [], "done": 0}
         self.state.update(failed={}, tries={}, gone={}, urls={}, kept=0, robots="")
@@ -541,7 +708,9 @@ class Website:
         )
         parts = urlsplit(url)
         safe = parts.scheme == "https" or parts.hostname in ("localhost", "127.0.0.1")
-        if self.token and safe:  # not repeated after a redirect
+        # Another port can belong to somebody else.
+        own = server_of(url) == server_of(self.location)
+        if self.token and safe and own:  # not repeated after a redirect
             request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         self.withheld = self.withheld or bool(self.token and not safe)
         try:
@@ -557,20 +726,25 @@ class Website:
         finally:
             self.last = time.monotonic()
 
+    def address(self, url: str) -> str:
+        return page_address(url, self.state.get("parameters", ()))
+
+    def key_of(self, url: str) -> str:
+        return page_key(self.address(url))
+
     def inside(self, url: str) -> bool:
         """Tell whether an address is a page below the configured one."""
         try:
-            parts, own = urlsplit(url), urlsplit(self.state["start"])
-            same = (parts.hostname, parts.port) == (own.hostname, own.port)
-            key = page_key(page_address(url))
-            configured = key == page_key(page_address(self.state["start"]))
+            parts, same = urlsplit(url), self._same_host(url)
+            key = self.key_of(url)
+            configured = key == self.key_of(self.state["start"])
         except ValueError:
             return False
         return (
             same
             and parts.scheme in ("http", "https")
             and (configured or not NOT_A_PAGE.search(parts.path))
-            and any(f"{key}/".startswith(f"{root}/") for root in self.state["roots"])
+            and any(is_below(key, root) for root in self.state["roots"])
         )
 
     def allowed(self, url: str) -> bool:
@@ -590,7 +764,8 @@ class Website:
             raise CopyError(self._refusal(first))
         self.state.update(start=first.url, suffix="", waits=0, limit=self.limit)
         self.state.update(named=0, variants=0, forbidden=0, kept=0, queue=[])
-        self.state.update(seen={}, gone={}, failed={}, tries={})
+        self.state.update(seen={}, gone={}, failed={}, tries={}, parameters=[])
+        self.state["full"] = False
         self.state.update(before=len(self.state["pages"]), began=int(time.time()))
         robots = self.get(urljoin(first.url, "/robots.txt"))
         text = robots.text if robots.status == 200 and not robots.is_html else ""
@@ -607,6 +782,7 @@ class Website:
         listed = [] if single else self._listed()
         if single:
             self.state.update(origin="the address", follow=False, html=False)
+        self.state["lists"] = {}
         # Overview pages first, in case that there are too many.
         listed.sort(key=lambda url: page_key(url).count("/"))
         names = {page_key(url) for url in listed}
@@ -628,6 +804,8 @@ class Website:
             return f"HTTP {reply.status}; the token is sent only over https"
         if reply.status not in (401, 403) or self.token:
             return f"HTTP {reply.status}"
+        if self.auth_env and not os.environ.get(self.auth_env):
+            return f"HTTP {reply.status}; {self.auth_env} with its token is not set"
         if self.auth_env:
             return (
                 f"HTTP {reply.status}. If the user configured this source, add "
@@ -637,7 +815,7 @@ class Website:
 
     def _roots(self, final: str) -> list[str]:
         """Return the folders to copy, such as /docs, or /en/latest after a redirect."""
-        root, end = page_key(page_address(self.location)), page_key(page_address(final))
+        root, end = folder_key(self.location), folder_key(final)
         if not f"{end}/".startswith(f"{root}/"):
             root = end
         for part in end[len(root) :].strip("/").split("/"):
@@ -664,13 +842,26 @@ class Website:
         ways = {"llms.txt": len(found) >= FEW, "its sitemap": len(mapped) >= FEW}
         ways["the links"] = follow
         self.state["origin"] = " and ".join(way for way, used in ways.items() if used)
-        listed = list(dict.fromkeys([*found, *mapped]))
+        self._learn(mapped)
+        listed = list(dict.fromkeys(map(self.address, (*found, *mapped))))
         self.state.update(follow=follow, html=len(listed) < FEW)
         return listed
 
+    def _learn(self, urls: list[str]) -> None:
+        """Note the parameters that choose a page: the sitemap has a path with several."""
+        values: dict[tuple[str, str], set[str]] = {}
+        for url in urls:
+            path, _, query = url.partition("?")
+            for name, _, value in (part.partition("=") for part in query.split("&")):
+                values.setdefault((path, name), set()).add(value)
+        several = {name for (_, name), found in values.items() if len(found) > 1}
+        self.state["parameters"] = sorted(
+            name for name in several if not SAME_PAGE.fullmatch(name)
+        )
+
     def _same_host(self, url: str) -> bool:
         with suppress(ValueError):
-            return urlsplit(url).hostname == urlsplit(self.state["start"]).hostname
+            return server_of(url) == server_of(self.state["start"])
         return False
 
     def _read_lists(
@@ -683,9 +874,11 @@ class Website:
     ) -> list[str]:
         """Read lists of pages and the lists that these name.
 
-        With `first`, one list with pages is enough. `named` ones must exist.
+        With `first`, one list with pages is enough. `named` ones must exist. What a
+        run has read stays in the state, for the next one when the time is over.
         """
         found: dict[str, None] = {}
+        known = self.state["lists"]
         lists = list(dict.fromkeys(urljoin(self.state["start"], u) for u in lists))
         guessed = set(lists) - set(named or [])
         waiting = list(lists)
@@ -694,30 +887,44 @@ class Website:
             address = waiting.pop(0)
             if address in read or (first and len(found) >= FEW and address in lists):
                 continue
-            if len(read) == MAX_LISTS or time.monotonic() > self.end:
+            if len(read) == MAX_LISTS:
                 problem = f"one of {len(waiting) + 1} lists that were too many to read"
                 self.state["failed"][address] = problem
                 break
             read.add(address)
-            reply = self.get(address)
-            if reply.status != 200 or reply.is_html:
-                if address not in guessed:
-                    self.state["failed"][address] = self._refusal(reply)
-                continue
-            for link in links_of(reply.text):
-                try:
-                    url = page_address(urljoin(reply.url, html.unescape(link)))
-                except ValueError:  # an example, not an address
-                    continue
-                if re.search(r"/llms\.txt$|\.xml(?:\.gz)?$", url):
-                    if self._same_host(url):
-                        waiting.append(url)
-                elif self.inside(url):
+            if address not in known:
+                if self.lists_read >= MIN_LISTS and time.monotonic() > self.end:
+                    raise MoreLists
+                self.lists_read += 1
+                known[address] = self._read_list(address, links_of)
+            links, problem = known[address]
+            if problem and address not in guessed:
+                self.state["failed"][address] = problem
+            for url in links:
+                if LIST.search(url):
+                    waiting.append(url)
+                else:
                     found[url] = None
             # Parts that belong to the configured folder come first.
             words = [root.rpartition("/")[2] for root in self.state["roots"]]
             waiting.sort(key=lambda url: not any(w and w in url for w in words))
         return list(found)
+
+    def _read_list(
+        self, address: str, links_of: Callable[[str], list[str]]
+    ) -> tuple[list[str], str]:
+        """Return the lists and the wanted pages in a list, or why it cannot be read."""
+        reply = self.get(address)
+        if reply.status != 200 or reply.is_html:
+            return [], self._refusal(reply)
+        links: dict[str, None] = {}
+        for link in links_of(reply.text):
+            with suppress(ValueError):  # an example, not an address
+                url = docs_sources._ascii_url(urljoin(reply.url, html.unescape(link)))
+                wanted = self._same_host if LIST.search(url) else self.inside
+                if wanted(url):
+                    links[url] = None
+        return list(links), ""
 
     @staticmethod
     def _links_of_llms(text: str) -> list[str]:
@@ -729,7 +936,7 @@ class Website:
 
     def add(self, url: str, names: Any) -> None:
         """Put a page into the queue, once, unless it is not wanted."""
-        url = page_address(url)
+        url = self.address(url)
         key = page_key(url)
         if key in self.state["seen"] or not self.inside(url):
             return
@@ -751,7 +958,7 @@ class Website:
 
     def _is_variant(self, key: str, names: Any) -> bool:
         """Tell whether the page is another version or language of a page in `names`."""
-        root = next(r for r in self.state["roots"] if f"{key}/".startswith(f"{r}/"))
+        root = next(root for root in self.state["roots"] if is_below(key, root))
         parts = key[len(root) :].strip("/").split("/")
         return any(
             VARIANT.fullmatch(part)
@@ -788,8 +995,10 @@ class Website:
         failures = count = 0
         while self.state["queue"] and time.monotonic() < self.end:
             key, url = self.state["queue"][0]
+            # Pages that are here are still renewed, and new ones not even asked for.
+            full = self.state.get("full") and key not in self.state["pages"]
             try:
-                problem = self.copy_page(key, url)
+                problem = FULL if full else self.copy_page(key, url)
             except OSError as exc:
                 problem = f"cannot be saved: {exc.strerror}"
             except (ValueError, AssertionError) as exc:
@@ -798,7 +1007,7 @@ class Website:
                 continue
             self.state["queue"].pop(0)
             self.state["waits"] = 0
-            failures = failures + 1 if problem else 0
+            failures = failures + 1 if problem and problem != FULL else 0
             if problem:
                 self.state["failed"][url] = problem
                 days = self.state["tries"].setdefault(url, [])
@@ -813,9 +1022,12 @@ class Website:
 
     def copy_page(self, key: str, url: str) -> str:
         """Copy one page. Returns a problem, "wait" when the site asks for it, or ""."""
-        suffix, plain = self.state["suffix"], re.sub(r"/?$", "", url)
+        suffix = self.state["suffix"]
+        better = re.sub(r"/?$", "", url) + suffix
         ready = re.search(r"\.(?:mdx?|txt|pdf|html?)$|\?", url) or not suffix
-        for address in (url,) if ready else (plain + suffix, url):
+        # Behind the address of a whole site, the ending names another host.
+        ready = ready or not (self.inside(better) and self.allowed(better))
+        for address in (url,) if ready else (better, url):
             reply = self.get(address)
             if reply.status in (429, 503):
                 return self._wait(reply)
@@ -823,7 +1035,7 @@ class Website:
                 continue
             if address != url and reply.kind not in MARKDOWN:
                 continue  # there is no Markdown version of this page
-            if page_key(page_address(reply.url)) != key:  # it moved within the folder
+            if self.key_of(reply.url) != key:  # it moved within the folder
                 self.add(reply.url, self.state["seen"])
                 break
             return self.store(key, url, reply)
@@ -886,10 +1098,8 @@ class Website:
         path = self.folder / name
         old = path.stat().st_size if path.is_file() else 0
         if self.size + len(content) - old > MAX_COPY_BYTES:
-            raise CopyError(
-                f"the copy reached its limit of {MAX_COPY_BYTES // 1_000_000} MB; "
-                "name the folders that matter in `paths`"
-            )
+            self.state["full"] = True
+            return FULL
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         self.size += len(content) - old
@@ -928,11 +1138,22 @@ def _git(folder: Path, *args: str, **settings: str) -> str:
 def prepare(folder: Path, address: str, project: Path) -> None:
     """Make the folder of a copy as the cleaner of prime-agent-setup knows it."""
     folder.mkdir(parents=True, exist_ok=True)
-    if not (folder / ".git").is_dir():
+    git = folder / ".git"  # a stop can have left a part of it
+    if not all((git / name).exists() for name in ("HEAD", "objects", "refs")):
         _git(folder, "init", "-q")
     if _git(folder, "config", "--default", "", "remote.origin.url") != address:
         _git(folder, "config", "remote.origin.url", address)
     _git(folder, "config", f"project.{project}.read", str(int(time.time())))
+
+
+def delete(folder: Path) -> None:
+    """Delete the folder of a copy. After a stop, no program takes the rest for a copy, and
+    the cleaner knows it by this name."""
+    rest = folder.with_name(f".prime-deleting-{folder.name}")
+    if rest.exists():
+        shutil.rmtree(rest)
+    folder.rename(rest)
+    shutil.rmtree(rest)
 
 
 def revision_of(folder: Path, ref: str = "HEAD") -> str:
@@ -990,12 +1211,15 @@ def copy_website(
         begin = not site.state["queue"] and (renew or old or not site.state["pages"])
         if not begin:
             site.retry()
+        age = time.time() - site.state.get("listing", 0)
+        if begin and (not site.state.get("lists") or age > LISTS_HOURS * 3600):
+            site.state.update(lists={}, listing=int(time.time()))
         earlier = dict(site.state)
         try:
             if begin:
                 try:
                     site.begin()
-                except CopyError:
+                except (CopyError, MoreLists):
                     site.state = earlier
                     raise
             if begin or site.state["queue"]:
@@ -1007,6 +1231,12 @@ def copy_website(
                     site.finish()
         except CopyError as exc:
             problem = str(exc)
+        except MoreLists:
+            return [
+                f"{source['label']}: the lists of its pages take longer than one run, "
+                f"and {len(site.state['lists'])} are done. Run the same command again: "
+                "it goes on there, and then gets the pages."
+            ]
         finally:
             site.state["problem"] = problem
             site.save()
@@ -1058,9 +1288,16 @@ def report(label: str, site: Website, revision: str) -> list[str]:
         )
     if state["forbidden"]:
         lines.append(f"  Left out: {state['forbidden']} pages, because of robots.txt.")
-    if state["failed"]:
-        some = "; ".join(f"{u} ({p})" for u, p in islice(state["failed"].items(), 3))
-        lines.append(f"  Could not be read: {len(state['failed'])} pages: {some}")
+    failed = {url: why for url, why in state["failed"].items() if why != FULL}
+    if left := len(state["failed"]) - len(failed):
+        lines.append(
+            f"  The copy has reached its limit of {MAX_COPY_BYTES // 1_000_000} MB, and "
+            f"{left} pages have no room in it. Tell the user, and name the folders that "
+            "matter in `paths`."
+        )
+    if failed:
+        some = "; ".join(f"{url} ({why})" for url, why in islice(failed.items(), 3))
+        lines.append(f"  Could not be read: {len(failed)} pages: {some}")
     return [*lines, f"  Folder: {site.folder}", f"  Commit: {revision}"]
 
 
@@ -1070,7 +1307,7 @@ def report(label: str, site: Website, revision: str) -> list[str]:
 def _belongs(path: Path, folder: Path) -> bool:
     """Tell whether a file is in the source, and not a link to somewhere else."""
     if not path.is_symlink():
-        return True
+        return path.is_file()  # reading a pipe could wait forever
     return path.is_file() and path.resolve().is_relative_to(folder.resolve())
 
 

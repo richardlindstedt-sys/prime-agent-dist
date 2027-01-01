@@ -46,6 +46,7 @@ TEMPLATES = {"assets", "templates"}  # files for new projects, with tests of the
 # In images and CI systems, nobody's own.
 CONTAINER_HOME_RE = re.compile(r"/(?:home/(?:node|runner|vscode)|root)(?![\w-])")
 NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+DAY_RE = re.compile(r"\d{4}-\d\d-\d\d")
 TEST_SECONDS = 120
 MAX_TEXT = 5 << 20  # bytes; project_sources.py refuses a larger record
 SHOWN = 300
@@ -186,7 +187,11 @@ class Script:
             for_all = self.scope == "all projects"
             if for_all and stamp.get("for", self.scope) != self.scope:
                 return ""
-            return stamp["on"] if stamp["files"] == self.fingerprint() else ""
+            # Anybody can write the stamp of a project, so nothing else is printed.
+            valid = DAY_RE.fullmatch(stamp["on"]) and (
+                stamp["files"] == self.fingerprint()
+            )
+            return stamp["on"] if valid else ""
         except FileNotFoundError:
             return None
         except (
@@ -202,7 +207,9 @@ class Script:
     def state(self) -> str:
         day = self.checked()
         if day:
-            return f"checked {day}"
+            # The stamp is a file of the project: it proves no check on this computer.
+            own = self.scope == "this project"
+            return f"checked {day}" + " according to the project" * own
         return (
             "never checked" if day is None else "changed or failed since its last check"
         )
@@ -230,7 +237,16 @@ def saved(where: Path) -> list[Script]:
 def in_library(where: Path) -> list[Script]:
     """The saved scripts that were checked once; other skills never were."""
     scripts = [script for script in saved(where) if not script.source]
+    # `check` refuses a name with a line break; with a stamp, somebody wrote that.
+    scripts = [script for script in scripts if script.name.isprintable()]
     return [script for script in scripts if script.checked() is not None]
+
+
+def _hides(where: Path) -> list[str]:
+    """Scripts of this project with the name of one for all projects. Prime Agent
+    shows a session only the one of the project."""
+    own = [script.name for script in saved(where) if script.scope == "this project"]
+    return [name for name in own if (shared_folder() / name / "SKILL.md").is_file()]
 
 
 def _short(text: str, length: int = SHOWN) -> str:
@@ -290,6 +306,11 @@ def show_list(where: Path) -> str:
         lines.append(
             "Installed from a source, according to the project's record; "
             f"project_sources.py of the skill project-docs removes them: {', '.join(foreign)}"
+        )
+    if hides := _hides(where):
+        lines.append(
+            "In this project, its own takes the place of yours for all projects: "
+            f"{', '.join(map(_line, hides))}"
         )
     if removed := _removed():
         lines.append(f"Removed, `restore <name>` brings one back: {', '.join(removed)}")
@@ -417,8 +438,8 @@ def check(script: Script) -> str:
     if script.scope == "this project":
         ran += f"; commit the folder with its {STAMP}, or nobody else is offered it"
     return (
-        f"OK: {script.name} is ready for {script.scope} ({ran}). New sessions know it, "
-        "a running one after /reload."
+        f"OK: {script.name} is ready for {script.scope} ({ran}). New sessions know it "
+        "(/new starts one); in this one, run it by its path."
     )
 
 
@@ -437,8 +458,9 @@ def remove(script: Script) -> str:
     (place / REMOVED).write_text(f"{script.folder}\n", encoding="utf-8")
     os.utime(place)  # the cleaner counts from here
     return (
-        f"Removed {script.name}. `restore {place.name}` brings it back during the next "
-        "30 days. A running session knows it until /reload. Does a lesson name it "
+        f"Removed {script.name}, for {script.scope}. `restore {place.name}` brings it "
+        "back during the next 30 days. A running session still names it, one after "
+        "/new does not. Does a lesson name it "
         f'(`rlm.harness.search("{script.name}", "memory", limit=5, global_=True)`)? '
         "Then write the steps there again, or delete that lesson."
     )
@@ -455,7 +477,7 @@ def restore(name: str) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(place, target)
     (target / REMOVED).unlink()
-    return f"Restored {target.name}. A running session knows it after /reload."
+    return f"Restored {target.name}. New sessions know it (/new starts one)."
 
 
 def main(argv: list[str] | None = None) -> int:

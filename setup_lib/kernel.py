@@ -18,17 +18,20 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 
-from . import core, offline, safe_tar, version
+from . import agent_bootstrap, core, offline, safe_tar, version
 
 KERNEL_DIR = ".prime/agent/kernel-venv"
 PYTHON_DIR = ".prime/agent/kernel-python"
 RUNTIME_DIR = ".local/share/prime-agent/prime-agent-runtime"
-SKILL_ROOTS = (".local/share/prime-agent/skills", ".prime/agent/skills")
+# Work folders of this step; the number is the process that made them.
+LEFT_VENVS = re.compile(r"kernel-venv\.(?:candidate|old)-setup-([0-9]+)")
+LEFT_PYTHONS = re.compile(r"\.cpython-.+\.([0-9]+)\.(?:new|old)")
 SCHEMA = 10
 SNAPSHOT = "dill"
 DEFAULT_EXTRAS = list(offline.KERNEL_EXTRA_PACKAGES)
@@ -69,6 +72,14 @@ def _run(command, home, name, env=None, timeout=1800):
     return done.stdout
 
 
+def _remove_leftovers(folder, pattern):
+    """Delete what killed runs left; a run that still goes on keeps its folders."""
+    for path in folder.iterdir():
+        left = pattern.fullmatch(path.name)
+        if left and core._process_gone(left[1]):
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def _extract(archive, target, top):
     target.mkdir(mode=0o755)
     prefix = top + "/"
@@ -98,6 +109,7 @@ def _python_runtime(bundle, home, machine):
         raise core.SetupError(f"there is no bundled kernel Python for {machine}")
     base = home / PYTHON_DIR
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _remove_leftovers(base, LEFT_PYTHONS)
     folder = f"cpython-{pin['version']}-linux-{machine}-gnu"
     target = base / folder
     program = target / pin["program"]
@@ -151,15 +163,28 @@ def _python_runtime(bundle, home, machine):
     return target / pin["program"]
 
 
-def _runtime_source(home):
-    source = home / RUNTIME_DIR
+def _package(home):
+    """Folder of the Prime Agent on PATH, else of the one in ~/.local."""
+    try:
+        launcher = version.trusted_launcher()
+        if launcher is not None:
+            native = version._native_binary(launcher)
+            agent_bootstrap._sidecar(native)
+            return Path(native).parent
+    except version.VersionError as exc:
+        raise core.SetupError(str(exc)) from exc
+    return (home / RUNTIME_DIR).parent
+
+
+def _runtime_source(package):
+    source = package / "prime-agent-runtime"
     if not all(
         (source / name).is_file()
         for name in ("pyproject.toml", "src/rlm/__init__.py", "src/rlm/repl.py")
     ):
         raise core.SetupError(
-            "the installed prime-agent-runtime source is missing; "
-            "run setup again or install Prime Agent first"
+            f"{source}: the runtime of the installed Prime Agent is missing; "
+            "install Prime Agent again, then run setup again"
         )
     return source
 
@@ -182,11 +207,10 @@ def _runtime_identity(source):
     return "sha256:" + digest.hexdigest()
 
 
-def _skills(home):
+def _skills(home, package):
     records = []
     seen = set()
-    for root_name in SKILL_ROOTS:
-        root = home / root_name
+    for root in (package / "skills", home / ".prime/agent/skills"):
         if not root.is_dir():
             continue
         for entry in sorted(root.iterdir(), key=lambda path: path.name):
@@ -267,10 +291,12 @@ def install(home):
         runtime = _python_runtime(bundle, home, machine)
     finally:
         bundle.close()
-    source = _runtime_source(home)
+    package = _package(home)
+    source = _runtime_source(package)
     identity = _runtime_identity(source)
-    skills = _skills(home)
+    skills = _skills(home, package)
     venv = home / KERNEL_DIR
+    _remove_leftovers(venv.parent, LEFT_VENVS)
     python = venv / "bin" / "python"
     if _version_ready(venv, identity, skills) and python.is_file():
         try:
@@ -282,7 +308,7 @@ def install(home):
     venv.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     candidate = venv.with_name(f"kernel-venv.candidate-setup-{os.getpid()}")
     shutil.rmtree(candidate, ignore_errors=True)
-    old = venv.with_name(f"kernel-venv.old-{os.getpid()}")
+    old = venv.with_name(f"kernel-venv.old-setup-{os.getpid()}")
     shutil.rmtree(old, ignore_errors=True)
     try:
         _run([str(runtime), "-m", "venv", str(candidate)], home, "kernel venv")

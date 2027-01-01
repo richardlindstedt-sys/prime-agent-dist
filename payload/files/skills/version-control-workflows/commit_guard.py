@@ -59,6 +59,9 @@ SCAN_NOTE = (
     "Note: the push command of next_step.py looks for secrets. For a push without it, run "
     "this first: "
 )
+# A no to the secret scan as a check of the project is none to the look before a push,
+# because a pushed secret cannot be taken back. That has a name of its own.
+PUSH_LOOK = "secret scan before a push"
 NEXT_SCRIPT = CONTRACT_SCRIPT.with_name("next_step.py")
 NEXT_STEP = (
     "For the next step, run this with the same options as the last time: "
@@ -90,6 +93,7 @@ GATE_HINT = (
 )
 LIST_MAX = 50
 TEXT_MAX = 300
+QA_LABEL = "qa"  # it says which files the checks saw, and gets no verdict
 # "skipped" is the decision of the user, whose words are the summary.
 VERDICTS = ("approved", "changes-requested", "skipped")
 # In the Git directory, for all worktrees: commits that the user wanted without a review,
@@ -333,6 +337,10 @@ def staged_copy(root: Path) -> Generator[Staged, None, None]:
         }
         temp = Staged(env, options)
         proc = _git(root, "add", "--all", temp=temp)
+        if proc.returncode != 0 and "sparse-checkout" in proc.stderr:
+            # New files outside of a sparse checkout, such as the contract. Git before
+            # 2.34 takes them without this option, which it does not know.
+            proc = _git(root, "add", "--all", "--sparse", temp=temp)
         if proc.returncode != 0:
             raise GuardError(_add_failure(proc.stderr))
         # Git skips a folder that it cannot open, and still succeeds.
@@ -435,6 +443,34 @@ def staged_changes(root: Path, base: str | None) -> list[tuple[str, str]]:
         return list(zip(fields[::2], fields[1::2]))
 
     return _remember(("staged", str(root), base or ""), find)
+
+
+def open_operation(root: Path) -> str:
+    """The Git command that stopped in the middle here and waits for its end: "rebase",
+    "am", "cherry-pick", "revert" or "bisect", else "".
+
+    A merge is none, because its commit ends it. Neither is a bisect that is still on
+    its branch, because a commit made there stays."""
+
+    def has(ref: str) -> bool:  # not always a file
+        return _git(root, "rev-parse", "-q", "--verify", ref).returncode == 0
+
+    folder = _git_path(root, "HEAD").parent
+    if (folder / "rebase-apply" / "applying").exists():
+        return "am"
+    if (folder / "rebase-apply").is_dir() or (folder / "rebase-merge").is_dir():
+        return "rebase"
+    todo = ""
+    with suppress(OSError):  # the rest of several commits
+        todo = (folder / "sequencer/todo").read_text(encoding="utf-8", errors="replace")
+    if todo.startswith("revert") or has("REVERT_HEAD"):
+        return "revert"
+    if todo or has("CHERRY_PICK_HEAD"):
+        return "cherry-pick"
+    if (folder / "BISECT_LOG").exists():
+        on_branch = _git(root, "symbolic-ref", "-q", "HEAD").returncode == 0
+        return "" if on_branch else "bisect"
+    return ""
 
 
 def merged_code(root: Path) -> list[str]:
@@ -557,6 +593,8 @@ def load_record(root: Path, label: str) -> dict[str, Any]:
         or not isinstance(data.get("snapshot", {}), dict)
         or not isinstance(data.get("approved", {}), dict)
         or not all(_with_trees(data.get(key, [])) for key in EARLIER_KEYS)
+        or not _with_trees([data.get("looked", {"tree": ""})])
+        or not isinstance(data.get("looked", {}).get("files", {}), dict)
         or not isinstance(data.get("files", {}), dict)
         or not all(
             value is None or isinstance(value, str)
@@ -644,11 +682,21 @@ def _short(oid: str | None) -> str:
     return oid[:12] if oid else "unborn"
 
 
+def _looked_at(previous: dict[str, Any]) -> dict[str, Any] | None:
+    """The newest snapshot that a reviewer has seen, until there is a newer verdict."""
+    if not previous.get("reviews") or _skipped(previous):
+        return previous.get("looked")
+    files = {"files": previous["files"]} if "files" in previous else {}
+    return {"tree": previous["index_tree"], **files}
+
+
 def _reviewed_before(
     root: Path, previous: dict[str, Any], record: dict[str, Any]
 ) -> list[str]:
     """What a reviewer of the earlier snapshot still has to look at."""
-    old, new = previous["index_tree"], record["index_tree"]
+    old, new = previous["tree"], record["index_tree"]
+    if old == new:
+        return []
     start = f"Tree {old} was already reviewed, so only the changes since then and "
     start += "what they affect need a look"
     if "files" in previous and "files" in record:
@@ -971,11 +1019,14 @@ def _approval_holds(
 ) -> bool:
     """Whether all code and contracts of this snapshot were approved as they are.
 
-    With a record under a second label, each snapshot needs its own verdicts. A finding
-    there could otherwise get lost, because each label is recorded on its own.
+    While a second label has a finding, or waits for its verdict, each snapshot needs its
+    own verdicts. A finding there could otherwise get lost, because each label is
+    recorded on its own.
     """
     if any(
-        name != label and record["head"] in (now["head"], approved["head"])
+        name != label
+        and record["head"] in (now["head"], approved["head"])
+        and (open_findings(record) or not record.get("reviews") and name != QA_LABEL)
         for name, record in records_of(root).items()
     ):
         return False
@@ -1037,6 +1088,23 @@ def _approval_lines(
     return lines
 
 
+def _keep_for_amend(
+    root: Path, parent: str | None, records: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Keep the approval of the commit that an amend replaces, while the code is the
+    same. `record` compares with that commit itself and not with its parent."""
+    lines = []
+    now = _snapshot(root, parent, None)
+    for label, record in records.items():
+        approved = record.get("approved")
+        if record.get("reviews") or not approved or open_findings(record):
+            continue
+        if _approval_holds(root, label, approved, now):
+            record["reviews"] = approved["reviews"]
+            lines += _approval_lines(root, approved, now)
+    return lines
+
+
 def _follow_ups(records: Iterable[dict[str, Any]]) -> list[str]:
     """What reviewers noted without blocking."""
     noted = (text for record in records for text in record.get("follow_ups", []))
@@ -1092,8 +1160,11 @@ def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], lis
     """
     missing, no_secret_scan, lines = None, True, []
     try:
-        find = runpy.run_path(str(SCAN_SCRIPT))["find_missing_checks"]
-        missing, no_secret_scan = find(root)
+        scan = runpy.run_path(str(SCAN_SCRIPT))
+        missing, no_secret_scan = scan["find_missing_checks"](root)
+        declined = scan["is_declined"]
+        if declined(root, "secret scan"):
+            no_secret_scan = not declined(root, PUSH_LOOK)
     except (Exception, SystemExit) as exc:
         lines = [f"Note: did not look for missing checks: {type(exc).__name__}"]
     if missing:
@@ -1102,7 +1173,8 @@ def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], lis
             ask = (
                 "if a push follows and the user was not yet asked, ask once before it "
                 "whether to add them (ENGINEERING.md, Basic checks of a repository). "
-                "When nobody can answer, skip the question."
+                "Skip the question when nobody can answer or the repository belongs to "
+                "others."
             )
         lines = [
             f"Note: the project lacks these basic checks: {', '.join(missing)}. Say so "
@@ -1110,9 +1182,9 @@ def _missing_checks(root: Path, commit: str | None) -> tuple[dict[str, Any], lis
         ]
     data: dict[str, Any] = {"missing_checks": missing}
     if commit:
-        scan = PUSH_SCAN.format(_short(commit)) if no_secret_scan else None
-        data["before_push"] = scan
-        lines += [f"{SCAN_NOTE}{scan}"] if scan else []
+        look = PUSH_SCAN.format(_short(commit)) if no_secret_scan else None
+        data["before_push"] = look
+        lines += [f"{SCAN_NOTE}{look}"] if look else []
     return data, lines
 
 
@@ -1177,9 +1249,10 @@ def cmd_record(root: Path, label: str, worktree: bool = False) -> Result:
             f"Change nothing until `finish {label}`; after a change, record again."
         )
     elif not reviewed:
+        other = f", or `git diff HEAD {tree}`" if head else ""
         lines.append(
             f"The reviewer must confirm reviewing exactly tree {tree} "
-            f"(`git diff --cached`, or `git diff HEAD {tree}`)."
+            f"(`git diff --cached`{other})."
         )
     return Result(0, {**_shown(record), "warnings": warnings}, lines, warnings)
 
@@ -1216,7 +1289,7 @@ def cmd_tree(root: Path, label: str) -> Result:
 
 def _shown(record: dict[str, Any]) -> dict[str, Any]:
     """A record as JSON output, without the lists for the next record."""
-    own = ("snapshot", "approved", "task", "carried", "decided")
+    own = ("snapshot", "approved", "task", "carried", "decided", "looked")
     return {"ok": True, **{k: v for k, v in record.items() if k not in own}}
 
 
@@ -1270,9 +1343,9 @@ def _take_over(
             "Findings of an earlier task, which nobody has looked at again; solve them "
             f"or name them in the final answer: {before}"
         )
-    seen = previous.get("reviews") and not _skipped(previous)
-    if same_head and seen and "reviews" not in record:
-        lines += _reviewed_before(root, previous, record)
+    if same_head and (looked := _looked_at(previous)) and "reviews" not in record:
+        lines += _reviewed_before(root, looked, record)
+        record["looked"] = looked
         if _open_findings(previous):
             record["rounds"] = record.get("rounds", 0) + 1
     unanswered = previous["index_tree"] != tree and not previous.get("reviews")
@@ -1366,7 +1439,25 @@ def cmd_review(
             )
         else:
             lines.append("Fix what blocks and nothing else, then record again.")
+        lines += _end_kept(root, label, record["head"])
     return Result(0, _shown(record), lines)
+
+
+def _end_kept(root: Path, label: str, head: str | None) -> list[str]:
+    """A finding under this label ends the approvals that other labels kept for a later
+    tree: nobody who gave them knew it."""
+    ended = []
+    for name, record in records_of(root).items():
+        seen = record.get("approved", {}).get("tree")
+        kept = record.get("reviews") and seen not in (None, record["index_tree"])
+        if name != label and record["head"] == head and kept:
+            record = {k: v for k, v in record.items() if k not in ("reviews", "parent")}
+            _write_json(_record_path(root, name), record)
+            ended.append(
+                f"The approval that the {name!r} record kept no longer counts: its "
+                "reviewers did not know this finding."
+            )
+    return ended
 
 
 def _now() -> str:
@@ -1430,6 +1521,11 @@ def _review_earlier(
             f"The finding is open until a reviewer has looked at tree {now}; name it "
             f"to them: {record['findings']}"
         )
+        lines += _end_kept(root, label, record["head"])
+    looked = {"tree": tree}
+    if not record.get("reviews") and (left := _reviewed_before(root, looked, record)):
+        record["looked"] = looked
+        lines += left
     _write_json(_record_path(root, label), record)
     return Result(0, _shown(record), lines)
 
@@ -1608,6 +1704,20 @@ def _other_contracts(
     return warnings
 
 
+def _plain_slug(name: str) -> str:
+    """The slug of a contract that is named by its slug or its file."""
+    return re.sub(r"^\d{4}-\d{2}-\d{2}-|\.json$", "", Path(name).name)
+
+
+def _excepted(slug: str, contracts: list[str], reason: str) -> bool:
+    """Whether the user's exception is for this contract. With several contracts, its
+    text has to say for which ones."""
+    if len(set(map(_plain_slug, contracts))) < 2:
+        return True
+    name = re.escape(_plain_slug(slug))
+    return re.search(rf"(?<![\w-]){name}(?![\w-])", reason) is not None
+
+
 def _need_reason(option: str, value: str | None) -> None:
     if value is not None and not value.strip():
         raise GuardError(f"{option} needs a non-empty reason")
@@ -1681,6 +1791,8 @@ def cmd_verify(
         warnings += _head_moved(label, record, head)
 
     if current is not None:
+        if amend is not None:
+            lines += _keep_for_amend(root, parent, records)
         same = records_of(root, current)
         others = {name: r for name, r in same.items() if r["head"] == head}
         reviews = _verdicts(records, others)
@@ -1702,12 +1814,22 @@ def cmd_verify(
     contract_data: dict[str, Any] | None = None
     reports = []
     for slug in dict.fromkeys(contracts):
+        exception = contract_exception
+        if exception is not None and not _excepted(slug, contracts, exception):
+            exception = None
         report, report_lines, report_errors, report_warnings = _check_contract(
-            root, slug, parent, contract_exception
+            root, slug, parent, exception
         )
         if any(report.get("path", "") == other.get("path") for other in reports):
             continue  # the same contract under another name
-        reports.append({"slug": slug, "exception": contract_exception, **report})
+        unnamed = contract_exception is not None and exception is None
+        not_done = f"contract {slug!r} is not done"
+        if unnamed and any(error.startswith(not_done) for error in report_errors):
+            report_errors.append(
+                f"--contract-exception does not name {slug}: with several contracts, "
+                f'say for which ones it is, such as "{slug}: <reason>"'
+            )
+        reports.append({"slug": slug, "exception": exception, **report})
         lines += report_lines
         errors += report_errors
         warnings += report_warnings
@@ -2043,7 +2165,8 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--contract-exception",
         metavar="REASON",
-        help="User-authorized exception: a named contract that is not done only warns",
+        help="User-authorized exception: a named contract that is not done only warns. "
+        "With several contracts, the reason says for which ones: '<slug>: <reason>'",
     )
     verify.add_argument(
         "--review-exception",

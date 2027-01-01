@@ -23,11 +23,18 @@ def _parse(raw):
             raise ValueError()
         return result
     except (ValueError, UnicodeError, RecursionError) as exc:
-        raise core.SetupError("invalid settings JSON; no changes made") from exc
+        line = f", see line {exc.lineno}" if hasattr(exc, "lineno") else ""
+        raise core.SetupError(
+            f"~/.prime/agent/settings.json is not valid JSON{line}; nothing was changed. "
+            "Correct it, then run setup again"
+        ) from exc
 
 
-def _encode(value):
-    """Serialize JSON without converting unrelated decimal numbers to floats."""
+def _encode(value, line="\n"):
+    """Serialize JSON as json.dumps(indent=2), but keep decimal numbers exactly.
+
+    `line` is a line break with the indentation of the value.
+    """
     if value is None:
         return "null"
     if type(value) is bool:
@@ -38,16 +45,15 @@ def _encode(value):
         return str(value)
     if type(value) is str:
         return json.dumps(value, ensure_ascii=True)
+    inner = line + "  "
     if type(value) is list:
-        return "[" + ",".join(_encode(item) for item in value) + "]"
+        rows = [_encode(item, inner) for item in value]
+        return "[" + inner + ("," + inner).join(rows) + line + "]" if rows else "[]"
     if type(value) is dict:
-        return (
-            "{"
-            + ",".join(
-                _encode(key) + ":" + _encode(item) for key, item in value.items()
-            )
-            + "}"
-        )
+        rows = [
+            _encode(key) + ": " + _encode(item, inner) for key, item in value.items()
+        ]
+        return "{" + inner + ("," + inner).join(rows) + line + "}" if rows else "{}"
     raise core.SetupError("unsupported settings value")
 
 

@@ -220,6 +220,13 @@ def _remote(root: Path, name: str | None) -> str:
     return "origin"
 
 
+def _site(root: Path, remote: str) -> tuple[str, str] | None:
+    """The host and OWNER/REPO on GitHub that a push to this remote goes to, or None. A
+    remote can have several addresses, and a push goes to all of them."""
+    urls = _git(root, "remote", "get-url", "--push", "--all", "--", remote)
+    return next(filter(None, map(github, urls.splitlines())), None)
+
+
 def _api(host: str, *args: str) -> subprocess.CompletedProcess[str]:
     """`gh api` on this host, also when GH_HOST names another one."""
     return _run("gh", "api", "--hostname", host, *args)
@@ -238,7 +245,7 @@ def target(root: Path, name: str | None) -> tuple[str, str, str] | str:
     """The host and OWNER/REPO whose workflows a push here starts, with the answer of
     the user (see `answer`), or why there are none to stop."""
     remote = _remote(root, name)
-    site = github(_git(root, "remote", "get-url", "--push", "--", remote))
+    site = _site(root, remote)
     if site is None:
         return f"{remote} is not on GitHub"
     if not workflows(root):
@@ -455,7 +462,7 @@ def stop(
 
 def wait(root: Path, name: str | None, commit: str, timeout: float) -> int:
     remote = _remote(root, name)
-    site = github(_git(root, "remote", "get-url", "--push", "--", remote))
+    site = _site(root, remote)
     if site is None:
         raise Failure(f"{remote} is not on GitHub, so no hosted run can prove {commit}")
     host, repo = site

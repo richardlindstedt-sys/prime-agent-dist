@@ -6,6 +6,7 @@ Other Prime Agent processes and configuration writers should be stopped.
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -182,7 +183,8 @@ def _own_rules(root):
     own = rules[0].strip()
     item = core._read_target(root, OWN_RULES)
     kept = item[0].rstrip() if item else b""
-    if own in kept:  # also when there is no text
+    # Only as whole paragraphs: inside a sentence, the same words can say another thing.
+    if not own or b"\n\n%b\n\n" % own in b"\n\n%b\n\n" % kept:
         return None
     return (kept + b"\n\n" if kept else b"") + own + b"\n"
 
@@ -193,6 +195,10 @@ def _settings(document):
     limits = document.get("autonomous")
     limits = limits if type(limits) is dict else {}
     unused = [name for name, values in UNUSED.items() if limits.get(name) in values]
+    # Since setup adds these servers, it writes no limits: then they are the user's.
+    servers = document.get("mcpServers", {})
+    if type(servers) is dict and {"duckduckgo", "scrapling"} <= servers.keys():
+        unused = []
     for name in unused:
         del limits[name]
         changes.append(
@@ -300,7 +306,9 @@ def _inspect(home, payload):
                 pass
             else:
                 raise core.SetupError(
-                    "settings lock exists; stop writers and inspect it"
+                    f"{core._where(root, 'settings.json.lock')}: a program may be "
+                    "writing the settings; stop Prime Agent, and delete this lock if "
+                    "it stays, then run setup again"
                 )
         document = settings_apply._document(settings_item[0] if settings_item else None)
         settings_changes = _settings(document)
@@ -551,6 +559,8 @@ def install(home, payload, *, confirm_stopped=False):
             core._check_config(home, root)
             parent, _ = core._parent(root, STATE, create=True)
             os.close(parent)
+            # Up to ten seconds, only after a run that was killed.
+            time.sleep(harness._runtime_artifacts(root))
             harness._run_kernel(home, plan.specs, "direct", plan.entries_to_remove)
         if plan.cleanup_status != "unchanged":
             stage = "writing " + CLEANUP_TARGET

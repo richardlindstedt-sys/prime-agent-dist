@@ -124,7 +124,9 @@ Setup shows one line per step and prints the output of a step that fails.
    `~/.local/share/prime-agent-serena` (uv's cache stays in a temporary folder), and Python 3.13 with uv if you have neither
    3.12 nor 3.13. With `pwsh` it also installs PowerShellEditorServices 4.4.0 (pinned
    by URL and SHA-256, so its first PowerShell use needs no download) and
-   PSScriptAnalyzer 1.25.0 into the same folder. Serena is separate software under GPL-3.0-or-later. A failure is
+   PSScriptAnalyzer 1.25.0 (a 15 MB download checked against its size and SHA-256,
+   about 290 MB unpacked, also if you never open PowerShell files) into the same
+   folder. Serena is separate software under GPL-3.0-or-later. A failure is
    only a warning, because everything else works without it. Pyright, the language server for
    Python, comes with a Node.js 26.15.1 of its own (a 35 MB download checked against
    its size and SHA-256, about 230 MB unpacked), whatever `node` you have; it is
@@ -132,14 +134,11 @@ Setup shows one line per step and prints the output of a step that fails.
    servers for shell scripts, TypeScript, Vue, Svelte, Astro and PHP (about 390 MB).
    Setup runs `npm ci` with the npm of that Node.js, so your own npm never runs; your
    `node` runs them, and Serena checks for `node` and `npm` on your `PATH`. `npm ci`
-   checks each package against a SHA-512 in this archive; with `pwsh`,
-   PSScriptAnalyzer 1.25.0 for PowerShell (a 15 MB download checked
-   against its size and SHA-256, about 290 MB unpacked, also if you never open
-   PowerShell files). A language server that fails is a warning of its own, and its
-   language stays off until setup runs again; so does a language whose program you
-   install later. Other language servers Serena downloads itself at their first use,
-   into the same folder. A Serena that you installed yourself and `~/.serena` stay
-   untouched.
+   checks each package against a SHA-512 in this archive. A language server that fails
+   is a warning of its own, and its language stays off until setup runs again; so does a
+   language whose program you install later. Other language servers Serena downloads
+   itself at their first use, into the same folder. A Serena that you installed yourself
+   and `~/.serena` stay untouched.
 6. **Web search**: duckduckgo-mcp-server 0.8.0 and Scrapling 0.5.4 with their
    packages from PyPI (60 packages, about 110 MB download, 320 MB installed, each
    checked against a hash in this archive), and Chrome for Testing 161.0.8219.4 from
@@ -189,8 +188,8 @@ for you to look at. Is something urgent or tiny? Say "without a review".
   reads as well. Put your own rules there; no update touches them. Text that you add
   to the installed `AGENTS.md` is overwritten.
 - **An interrupted run can leave part of the changes.** Fix the cause and run
-  setup again. Lock files or temporary files that block it need a look before you
-  delete them; a temporary settings file can contain private values.
+  setup again. When a lock or a temporary file blocks it, setup names the full path:
+  look at it before you delete it; a temporary file can contain private values.
 - **Stop other programs that write to `~/.prime`**, such as custom daemons,
   schedulers and persistent shells. Setup finds and stops only Prime Agent's own
   sessions, and can miss some that use another `TMPDIR`.
@@ -198,8 +197,8 @@ for you to look at. Is something urgent or tiny? Say "without a review".
   Prime Agent. It refuses unsafe permissions, some symbolic links, and a home
   directory that is inside a Git worktree or has a colon or newline in its path.
 - **Only the standard locations are supported.** Setup stops if
-  `RLM_GLOBAL_HARNESS_STATE_DIR` or `PI_PACKAGE_DIR` is set, or if
-  `RLM_HARNESS_STATE_DIR`, `RLM_SESSION_DIR`, `PRIME_AGENT_CODING_AGENT_DIR` or
+  `RLM_GLOBAL_HARNESS_STATE_DIR`, `PI_PACKAGE_DIR`, `RLM_HARNESS_STATE_DIR` or
+  `RLM_SESSION_DIR` is set, or if `PRIME_AGENT_CODING_AGENT_DIR` or
   `PRIME_AGENT_DAEMON_SOCKET` points somewhere else.
 - **Known upstream issue.** Prime Agent 0.10.10 permits `opentelemetry-api`
   1.45.1, which is affected by
@@ -222,8 +221,13 @@ for you to look at. Is something urgent or tiny? Say "without a review".
   Chromium's sandbox.
 - **Internal servers and proxies.** The web servers read internal servers by DNS name,
   trust the CA certificates of the system, and use a proxy only when you add it to
-  their entries in `~/.prime/agent/settings.json` (README, Web search). The browser
-  accepts any certificate; `make_request` checks them against the system's store.
+  their entries in `~/.prime/agent/settings.json`: in `scrapling`, add
+  `HTTPS_PROXY=http://proxy.corp.example:8080 HTTP_PROXY=http://proxy.corp.example:8080 NO_PROXY=.corp.example,localhost`
+  after `SCRAPLING_STATE_DIR=...` in its `export`; in `duckduckgo`, put
+  `export HTTPS_PROXY=http://proxy.corp.example:8080;` before `exec`. Names in
+  `NO_PROXY` are reached directly. Setup keeps an entry that you changed, so it also
+  does not bring later changes of the entry to it. The browser accepts any
+  certificate; `make_request` checks them against the system's store.
 - **To switch web search off,** set `"enabled": false` in `mcpServers.duckduckgo`
   and `mcpServers.scrapling` in `~/.prime/agent/settings.json`; setup keeps it, but
   still installs and updates `~/.local/share/prime-agent-web`. To remove it, delete
@@ -275,10 +279,13 @@ The cleaner also deletes these leftovers, by the same rules for deleted projects
   changes a list of sources;
 - scripts that you removed from the script library (`/scripts` in the chat)
   more than 30 days ago. Scripts in the library stay;
-- what Serena stored for deleted projects, unless it holds notes;
+- what Serena stored for deleted projects, unless it holds notes, and its logs after
+  30 days;
 - folders of nested subagents, which stay behind when you delete a session in Prime
   Agent;
-- temporary folders of this setup's programs that were killed more than a day ago;
+- temporary folders of this setup's programs that were killed more than a day ago,
+  also what a killed offline kernel step left in `~/.prime/agent`. The folder of a
+  Serena that still runs stays;
 - checking tools in `~/.prime/agent/qa-tools` that `scripts/bootstrap` or
   `scripts/bootstrap-security` installed, a week after a newer version;
 - older pinned tools in `~/.cache/prime-agent-setup-ci` and
@@ -292,6 +299,10 @@ The cleaner also deletes these leftovers, by the same rules for deleted projects
 - containers, networks, volumes and images of stopped `prime-pipeline-*` compose
   projects that a killed `pipeline.py prove` left; a project with a running
   container keeps its objects.
+
+When the cleaner is interrupted, its next run deletes the rest. It leaves caches of
+other programs alone, such as the one of uv. Usage records (token counts and costs) of
+sessions that you delete in Prime Agent itself stay too.
 
 Setup runs the cleaner each time and reports what it removed. You can also run it
 yourself:

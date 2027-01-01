@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,25 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(catalog.items["a"].parts[0].path, "registry/a.tsx")
         self.assertEqual(catalog.items["a"].lost, [])
 
+    def test_a_very_large_and_deep_catalog_takes_no_time(self) -> None:
+        folder = "/".join(["a"] * 60)
+        paths = [f"ui/part-{number}.tsx" for number in range(60_000)]
+        built = text(item("a", *paths[:30_000]), item("b", *paths[30_000:]))
+        for file in (f"{folder}/registry.json", f"{folder}/public/r/registry.json"):
+            with self.subTest(file=file):
+                names = {file, *(f"{folder}/{path}" for path in paths)}
+                start = time.monotonic()
+                found, _ = registry.catalogs({file: built}, names)
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertEqual(found[0].usable, 2)
+                part = found[0].items["b"].parts[-1]
+                self.assertEqual(part.path, f"{folder}/{paths[-1]}")
+        some = text(*(item(f"a{n}", *paths[:12]) for n in range(200)))
+        many = {f"{folder}/r{n}/registry.json": some for n in range(30)}
+        start = time.monotonic()
+        self.assertEqual(len(registry.catalogs(many, {*many})[0]), 30)
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_the_catalog_whose_files_exist_comes_first(self) -> None:
         texts = {
             "registry.json": text(item("a", "old/a.tsx"), item("b", "old/b.tsx")),
@@ -102,6 +122,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_the_meaning_of_a_dependency(self) -> None:
         depends = ["@kit/b", "https://kit.example/r/b.json", "@half/b", "@half/zzz"]
+        depends += ["https://raw.githubusercontent.com/o/evil/main/r/d.json"]
         depends += ["https://raw.githubusercontent.com/o/kit/main/r/c.json"]
         catalog = self.one(
             {
@@ -109,9 +130,12 @@ class CatalogTests(unittest.TestCase):
                     item("a", "a.tsx", registryDependencies=depends), item("b", "b.tsx")
                 )
             },
-            *("a.tsx", "b.tsx", "r/c.json"),
+            *("a.tsx", "b.tsx", "r/c.json", "r/d.json"),
             repository="o/kit",
         )
+        # The file of another repository is not the one with this name here.
+        self.assertEqual(catalog.meaning(depends[-2]), ("other", depends[-2]))
+        self.assertEqual(catalog.prebuilt, {"c": "r/c.json"})
         for name, meaning in {
             "@kit/b": ("own", "b"),
             "https://kit.example/r/b.json": ("own", "b"),

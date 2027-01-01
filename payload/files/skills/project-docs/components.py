@@ -52,11 +52,23 @@ ENDS = (
     *(f"/index{end}" for end in (*SCRIPTS, ".vue", ".svelte")),
 )
 IMPORT_RE = re.compile(
-    r"""(?:\bfrom|\bimport|\b(?:require|import)\s*\()\s*(['"])([^'"\s]{1,300})\1"""
+    r"""(?:\bfrom|\bimport|\b(?:require(?:\.resolve)?|import)\s*\("""
+    # What a test puts in the place of a file.
+    r"""|\b(?:vi|jest)\.\w{0,20}(?:[Mm]ock|Actual)\w{0,20}(?:<[^()'"]{0,200}>)?\()"""
+    r"""\s*(['"])([^'"\s]{1,300})\1"""
+)
+TAG_RE = re.compile(  # of Vue, with its code in another file
+    r"""<(?:script|style|template)\b[^<>]{0,300}?\ssrc=(['"])([^'"\s]{1,300})\1"""
 )
 STYLE_RE = re.compile(
-    r"""@(import|plugin|config|reference)\s+(?:url\(\s*)?['"]?([^'")\s;]{1,300})"""
+    r"""@(import|plugin|config|reference|(?:use|forward)(?=\s+['"]))\s+"""
+    r"""(?:url\(\s*)?['"]?([^'")\s;]{1,300})"""
     r"""|\b(url)\(\s*['"]?([^'")\s]{1,300})"""
+)
+SHEETS = ("import", "use", "forward", "reference")  # what names another style sheet
+COMMENT_RE = re.compile(  # or a text, in which the same signs mean nothing
+    r"""("(?:\\.|[^"\\])*+"?|'(?:\\.|[^'\\])*+'?|`(?:\\.|[^`\\])*+`?)"""
+    r"""|/\*(?:[^*]|\*(?!/))*+(\*/)?"""
 )
 PYTHON_RE = re.compile(
     r"^[ \t]*(?:from[ \t]+(\.*(?:\w[\w.]*)?)[ \t]+import[ \t]+([\w \t,.*(]+)|import[ \t]+([\w., \t]+))"
@@ -105,7 +117,7 @@ PACKAGE_FILES = source_items.PACKAGE_FILES
 HOME_FILES = (  # what says that a folder has code with settings of its own
     *PACKAGE_FILES,
     *("requirements.txt", "setup.cfg", "Pipfile", "manage.py"),
-    *("deno.json", "deno.jsonc"),
+    *("deno.json", "deno.jsonc", "project.json"),  # the last one is of Nx
 )
 FOLDERS = {
     "ui": "components/ui",
@@ -234,15 +246,13 @@ class Folder:
         self.base, self.location = base.resolve(), str(base)
         top: Path | None = docs_sources._git_root(self.base)
         self.top = top if top and (top / ".git").exists() else None
-        self.names: Collection[str] = {
-            name
-            for name in (
-                [only]
-                if only
-                else source_items._names_in(self.base, self.top, of_skill=False)
-            )
-            if source_items.is_plain(name)
-        }
+        found = (
+            [only]
+            if only
+            else source_items._names_in(self.base, self.top, of_skill=False)
+        )
+        self.names: Collection[str] = {n for n in found if source_items.is_plain(n)}
+        self.odd = {n: "oddly named" for n in found if n not in self.names}
 
     def _path(self, name: str) -> Path | None:
         here = name in self.names and not source_items.link_on(self.base, name)
@@ -269,6 +279,8 @@ class Folder:
         return bool(path and path.stat().st_mode & 0o100)
 
     def why_not(self, name: str) -> str:
+        if odd := self.odd.get(name):
+            return f"is {odd}"
         if name in self.names and source_items.link_on(self.base, name):
             return "is a link"
         return "cannot be read or is larger than 1 MiB" * (name in self.names) or (
@@ -289,8 +301,9 @@ class Folder:
             tree = source_items._tree_of(self.top, head, ".")
             blobs = {name: blob for _, blob, name in source_items._rows(self.top, tree)}
             wanted = {n: blobs[before + n] for n in names if before + n in blobs}
-            if len(wanted) == len(names):
-                sizes = source_items.sizes_of(self.top, wanted.values())
+            sizes = source_items.sizes_of(self.top, wanted.values())
+            # A clone can lack contents that only its server has.
+            if len(wanted) == len(names) and sizes.keys() >= {*wanted.values()}:
                 old = source_items.contents_of(self.top, wanted, sizes)
                 if hashes == {n: source_items.hash_of(d) for n, d in old.items()}:
                     return head, []
@@ -429,10 +442,36 @@ class Layout:
     aliases: dict[str, str]
     folders: dict[str, str]
     utils: str = ""  # the module with cn(), when components.json names it
+    said: bool = False  # by a file of the project, that its code has a home there
 
     def all_aliases(self) -> dict[str, str]:
         """With @/ also where no setting knows it yet: the plan says so once."""
         return {"@/": self.base, **self.aliases}
+
+
+def _above_package(folder: Path, root: Path) -> Path:
+    """From where the code of a folder is imported, whose only file about packages is a
+    list of them. That is the folder itself, as with a function of AWS SAM, unless one of
+    its files imports it as a package: then it is the first folder above that is none."""
+    there = [name for name in HOME_FILES if (folder / name).is_file()]
+    if folder == root or there != ["requirements.txt"]:
+        return folder
+    name, sign = folder.name, r"\."
+    if not (folder / name).exists() and not (folder / f"{name}.py").exists():
+        sign = rf"(?:\.|{re.escape(name)}\b)"
+    rule = re.compile(rf"^[ \t]*(?:from|import)[ \t]+{sign}", re.M)
+    for file in sorted(folder.glob("*.py"))[:MAX_READ]:
+        with suppress(Problem):
+            data = source_items._read_file(file, file.name).data
+            if rule.search(data.decode("utf-8", "replace")):
+                break
+    else:
+        return folder
+    while folder != root:
+        folder = folder.parent
+        if not (folder / "__init__.py").is_file():
+            break
+    return folder
 
 
 def layout_of(start: Path, root: Path, into: str | None, own: bool = False) -> Layout:
@@ -443,12 +482,15 @@ def layout_of(start: Path, root: Path, into: str | None, own: bool = False) -> L
         f for f in _between(start, root) if any((f / n).is_file() for n in HOME_FILES)
     ]
     place = packages[0] if packages else start if start.is_relative_to(root) else root
+    place = _above_package(place, root)
     aliases, file = aliases_of(start if into is None else root / into, root)
     settings: dict[str, Any] = {}
     inner = None  # what holds the folders for the kinds, when it is not `base`
+    said = bool(packages)
     for folder in _between(start, place if own and packages else root):
         if (folder / "components.json").is_file():
             place, settings = folder, _json_with_comments(folder / "components.json")
+            said = True
             break
     home = _name(place, root)
     usual = {
@@ -472,7 +514,7 @@ def layout_of(start: Path, root: Path, into: str | None, own: bool = False) -> L
         base, why = _join(home, "src"), "the project keeps its code there"
     else:
         base, why = home, "the project has no setting for imports such as @/"
-    layout = Layout(home, base, why, aliases, {})
+    layout = Layout(home, base, why, aliases, {}, said=said)
     named = settings.get("aliases")
     named = named if isinstance(named, dict) else {}
 
@@ -502,10 +544,7 @@ def layout_near(folder: str, layout: Layout, root: Path) -> Layout:
     if layout.why == INTO:
         return layout
     other = layout_of(root / folder, root, None, own=True)
-    files = (*HOME_FILES, "components.json")
-    if other.home == layout.home or not any(
-        (root / other.home / name).is_file() for name in files
-    ):
+    if other.home == layout.home or not other.said:
         return layout
     inside = _is_below(other.home, layout.home)
 
@@ -527,9 +566,14 @@ def _with_end(place: str, there: str) -> str:
     stem, said = posixpath.splitext(place)
     if said in (".js", ".jsx", ".mjs", ".cjs") and end in (*MADE_OF, ".d.ts"):
         place = stem
+    base = posixpath.basename(there)
+    if end in STYLES and base.startswith("_"):  # a partial of Sass keeps its name
+        folder, name = posixpath.split(stem if said == end else place)
+        inner = base == f"_index{end}" and name not in ("index", "_index")
+        return _join(folder, name if inner else "", base)
     if place.endswith(end):
         return place
-    is_index = posixpath.basename(there) == f"index{end}"
+    is_index = base == f"index{end}"
     if is_index and posixpath.basename(place) != "index":
         return f"{place}/index{end}"
     return place + end
@@ -709,19 +753,47 @@ class Import(NamedTuple):
     # name, for what `from x import name` names: a module, or something in x
 
 
+def _without_comments(text: str) -> list[str]:
+    """The lines of a script or style sheet, blank where a comment stands. One over
+    several lines counts only where it begins a line: /* stands in patterns too."""
+    lines, found, inside = text.splitlines(), [], False
+    last = max((n for n, line in enumerate(lines) if "*/" in line), default=-1)
+    for number, line in enumerate(lines):
+        if inside:
+            _, ends, line = line.partition("*/")
+            inside = not ends
+        start = line.lstrip()
+        if len(line) > 5_000 or start.startswith(("//", "* ")):
+            line = ""
+        elif "*/" in line:
+            line = COMMENT_RE.sub(lambda row: " " if row[2] else row[0], line)
+        elif start.startswith(("/*", "{/*")) and number < last:
+            line, inside = "", True
+        found.append(line)
+    return found
+
+
 def imports_in(name: str, text: str) -> list[Import]:
     """What a file names as an import, by a text search."""
     end = posixpath.splitext(name)[1].lower()
-    found = []
-    for number, line in enumerate(text.splitlines(), 1):
-        if len(line) > 5_000 or line.lstrip().startswith(("//", "* ")):
+    is_python, found = end in (".py", ".pyi"), []
+    lines = text.splitlines() if is_python else _without_comments(text)
+    if end in SCRIPTS or end in MARKUP:
+        code = "\n".join(lines)  # one import can take several lines
+        for pattern in (IMPORT_RE, TAG_RE) if end in MARKUP else (IMPORT_RE,):
+            number, at = 1, 0
+            for row in pattern.finditer(code):
+                number, at = number + code.count("\n", at, row.start(2)), row.start(2)
+                found.append(Import(number, row[2]))
+    for number, line in enumerate(lines, 1):
+        if len(line) > 5_000:
             continue
-        if end in SCRIPTS or end in MARKUP:
-            found += [Import(number, row[2]) for row in IMPORT_RE.finditer(line)]
         if end in STYLES or end in (".vue", ".svelte", ".astro"):
+            if "@import" in line:  # Sass takes several with one word
+                line = re.sub(r"""(['"])\s*,\s*(?=['"])""", r"\1;@import ", line)
             for row in STYLE_RE.finditer(line):
                 found.append(Import(number, row[2] or row[4], row[1] or row[3]))
-        if end in (".py", ".pyi") and (row := PYTHON_RE.match(line)):
+        if is_python and (row := PYTHON_RE.match(line)):
             if row[1]:
                 inner = row[1].strip(".")
                 found += [Import(number, row[1])] if inner else []
@@ -743,11 +815,18 @@ def imports_in(name: str, text: str) -> list[Import]:
         else row
         for row in found
     ]
+    short.sort(key=lambda row: row.line)
     return [row for row in short if SPEC_RE.fullmatch(row.spec)]
 
 
-def _leads_to(place: str, exists: Callable[[str], bool]) -> str:
-    """The file that an import of this place finds."""
+def _leads_to(place: str, exists: Callable[[str], bool], sheet: bool = False) -> str:
+    """The file that an import of this place finds, with `sheet` one in a style sheet."""
+    folder, base = posixpath.split(place)
+    if sheet and base:  # Sass leaves out the _ of a partial, and the name _index
+        for name in (base, f"_{base}", f"{base}/_index", f"{base}/index"):
+            for end in ("", *STYLES):
+                if exists(found := posixpath.join(folder, name + end)):
+                    return found
     for end in ENDS:
         if exists(place + end):
             return place + end
@@ -783,6 +862,8 @@ class Needs:
     unread: set[str] = field(default_factory=set)  # kinds of files
     users: dict[str, set[str]] = field(default_factory=dict)  # package: files
     at: set[str] = field(default_factory=set)  # what @/ has to stand for and does not
+    # A file, and the one here that it imports: what the source has for that.
+    leads: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def _module(place: str, exists: Callable[[str], bool], loose: bool) -> str:
@@ -832,17 +913,17 @@ class Imports:
         plain = path and not path.startswith(("..", "/"))
         return bool(plain) and (self.root / path).is_file()
 
-    def in_source(self, spec: str, name: str) -> str:
+    def in_source(self, spec: str, name: str, sheet: bool = False) -> str:
         """The file of the source that an import means, seen from a file there."""
         exists = self._exists
         if spec.startswith("."):
-            return _leads_to(_join(posixpath.dirname(name), spec), exists)
+            return _leads_to(_join(posixpath.dirname(name), spec), exists, sheet)
         if not (found := ALIAS_RE.fullmatch(spec)):
             return ""
         rest = f"lib/{found[2]}" if found[1] == "$lib" else found[2]
         for folder in registry._folders(name):  # the alias stands for one of these
             for base in (folder, _join(folder, "src")):
-                if place := _leads_to(_join(base, rest), exists):
+                if place := _leads_to(_join(base, rest), exists, sheet):
                     return place
         return ""
 
@@ -869,11 +950,14 @@ class Imports:
             needs.loads.append((target, row.line, f"{how} {spec}"))
         if far or spec.startswith(("#", "/")) and not ALIAS_RE.fullmatch(spec):
             return
-        if (
-            row.how in ("import", "url", "reference")
-            and "/" not in spec
-            and "." in spec
-        ):
+        sheet = row.how in SHEETS
+        plain = row.how in (*SHEETS, "url") and "/" not in spec and "." in spec
+        beside = (
+            sheet
+            and spec[0] not in ".@~#$"
+            and self.in_source(f"./{spec}", name, sheet)
+        )
+        if plain or beside:
             spec = f"./{spec}"  # as a style sheet means it
         alias, layout = ALIAS_RE.fullmatch(spec), self.at(target)
         if spec.startswith("@/") and not layout.aliases:
@@ -889,15 +973,17 @@ class Imports:
                 needs.packages.setdefault(package, "")
                 needs.users.setdefault(package, set()).add(target)
             return
-        there = self.in_source(spec, name)
+        there = self.in_source(spec, name, sheet)
         goal = self.targets.get(there, "")
-        found = _leads_to(wanted[0], self._is_here)
+        found = _leads_to(wanted[0], self._is_here, sheet)
         if not goal:
             # The module that components.json names counts before the usual one.
             named = wanted[-1] == layout.utils
             order = reversed(wanted) if named else wanted
-            goal = next((g for w in order if (g := _leads_to(w, self._is_here))), "")
+            here = (_leads_to(place, self._is_here, sheet) for place in order)
+            goal = next(filter(None, here), "")
         if goal:
+            needs.leads.setdefault((target, goal), there)
             if goal != found or not self._works(spec, layout):
                 self._change(target, row, _spelled(goal, target, layout, spec))
             elif goal not in self.planned:
@@ -989,6 +1075,8 @@ class Imports:
         there = there or (seek(tops, exists, True) if loose else "")
         here = seek(places, self._is_here, loose)
         goal = self.targets.get(there, "")
+        if there and (goal or here):
+            needs.leads.setdefault((target, goal or here), there)
         if goal and goal != here:
             top = _join(layout.home, "src")
             words = goal.removeprefix(f"{top}/").removeprefix(f"{layout.home}/")
@@ -1026,6 +1114,7 @@ class Component:
     pieces: dict[str, Piece] = field(default_factory=dict)  # by their targets
     left_out: list[tuple[str, str]] = field(default_factory=list)  # file, and why
     kept: dict[str, tuple[str, str]] = field(default_factory=dict)  # what is there, how
+    shared: dict[str, str] = field(default_factory=dict)  # there by these items
     notes: list[str] = field(default_factory=list)
     item: source_items.Item | None = None
 
@@ -1046,6 +1135,8 @@ class Draft:
     twins: list[str] = field(
         default_factory=list
     )  # names that shadcn and the source have
+    # New files with one that they import and that stays, and its name in the source.
+    doubtful: list[tuple[str, str, str]] = field(default_factory=list)
     asks: list[str] = field(default_factory=list)
     package: str = ""  # that can be installed instead of copying files
     here: str = ""  # the folder of the project in which the command works
@@ -1143,7 +1234,7 @@ def _choose(
         for part in [part for entry in chosen.values() for part in entry.parts]:
             text = part.content or data.get(part.path, b"").decode("utf-8", "replace")
             for row in imports_in(part.path, text):
-                there = imports.in_source(row.spec, part.path)
+                there = imports.in_source(row.spec, part.path, row.how in SHEETS)
                 alias = ALIAS_RE.fullmatch(row.spec)
                 goal = {f"{alias[2]}{end}" for end in ENDS} if alias else set()
                 if there in have or goal & placed:
@@ -1259,8 +1350,12 @@ def _from_files(
         single = start in source.names
         names = (
             [start]
-            if single
-            else sorted(n for n in source.names if n.startswith(f"{start}/"))
+            if single  # of a folder also what is no plain file, so that it is named
+            else sorted(
+                name
+                for name in (*source.names, *source.odd)
+                if name.startswith(f"{start}/")
+            )
         )
         if not names:
             why = source.why_not(start)
@@ -1299,6 +1394,10 @@ def _from_files(
     return component
 
 
+def _owners(entry: dict[str, Any]) -> str:
+    return ", ".join(quoted(owner, 140)[1:-1] for owner in entry["owners"])
+
+
 def _compare(
     component: Component, root: Path, record: source_items.Record, label: str
 ) -> None:
@@ -1307,7 +1406,10 @@ def _compare(
     for target, piece in component.pieces.items():
         entry = record.files.get(target)
         if entry and entry["sha256"] == piece.file.sha256:
-            if source_items.state_of(root, target, entry["sha256"]) == "changed":
+            state = source_items.state_of(root, target, entry["sha256"])
+            if state != "gone":
+                component.shared[target] = _owners(entry)
+            if state == "changed":
                 component.notes.append(
                     f"{quoted(target)} is there and was changed here; it stays"
                 )
@@ -1320,11 +1422,13 @@ def _compare(
         how = "with the same content" if same else "with other content"
         came = ""
         if entry:
-            came = ", ".join(quoted(owner, 140)[1:-1] for owner in entry["owners"])
-            how, came = f"with another state of it, from {came}", f", from {came}"
+            came = f", from {_owners(entry)}"
+            how = f"{how if same else 'with another state of it'}{came}"
         if piece.main and not same:
-            if entry and key in entry["owners"]:
-                raise Problem(source_items.installed_already(key, record.items[key]))
+            copies = re.compile(rf"{re.escape(key)}(?:-\d+)?")
+            for owner in filter(copies.fullmatch, entry["owners"] if entry else ()):
+                about = record.items[owner]
+                raise Problem(source_items.installed_already(owner, about))
             raise Problem(
                 f"the project has {quoted(there)} already{came}, and nothing is overwritten. Does it "
                 "do what the task needs? Then use it. Otherwise choose another place, with "
@@ -1346,8 +1450,12 @@ def _needed(
     for component in components:
         for target in component.new:
             piece = component.pieces[target]
-            if source_items.is_text(piece.file.data):
-                imports.follow(piece.source, target, piece.file.data.decode("utf-8"))
+            data = piece.file.data
+            if target in component.shared:  # as somebody can have changed it here
+                with suppress(Problem):
+                    data = source_items._read_file(root / target, target).data
+            if source_items.is_text(data):
+                imports.follow(piece.source, target, data.decode("utf-8"))
     needs = imports.needs
     parts = {file for file in needs.parts.values() if file}
     seen: set[str] = set(parts)
@@ -1369,6 +1477,33 @@ def _needed(
         if file:
             needs.files.setdefault(file, "")
     return needs
+
+
+def _doubtful(
+    source: Source,
+    root: Path,
+    components: list[Component],
+    record: source_items.Record,
+    leads: dict[tuple[str, str], str],
+) -> list[tuple[str, str, str]]:
+    """New files that import one which an earlier copy brought in another state: it stays,
+    and can lack what they need."""
+    have = {p.source: p.file for c in components for p in c.pieces.values()}
+    shared = {target for component in components for target in component.shared}
+    rows = [
+        (new, here, there)
+        for (new, here), there in sorted(leads.items())
+        if there and here in record.files and new not in shared
+    ]
+    more = source.data({there for *_, there in rows if there not in have})
+    have |= {name: File(data) for name, data in more.items()}
+    return [
+        (new, here, there)
+        for new, here, there in rows
+        if there in have
+        and (wanted := have[there].sha256) != record.files[here]["sha256"]
+        and source_items.state_of(root, here, wanted) == "changed"
+    ]
 
 
 def _versions_there(source: Source, names: Iterable[str]) -> tuple[dict[str, str], str]:
@@ -1441,6 +1576,7 @@ def draft(
     new = {target for component in found for target in component.new}
     check_places(root, new)
     needs = result.needs = _needed(source, root, layout, found)
+    result.doubtful = _doubtful(source, root, found, record, needs.leads)
     if catalog:
         _add_declared(result, catalog, root)
     first = [p.source for c in found for p in c.pieces.values()]
@@ -1460,7 +1596,8 @@ def draft(
     result.missing.pop(package, None)
     result.package = package if copies and not names else ""
     for component in found:
-        _make_item(component, source, (label, location), record)
+        taken = catalog.names if catalog else ()
+        _make_item(component, source, (label, location), record, taken)
     result.asks = _asks(result, own, [kit for kit in kits if kit not in needs.packages])
     return result
 
@@ -1525,11 +1662,37 @@ def is_variable(name: str) -> bool:
     return bool(registry.VARIABLE_RE.fullmatch(name))
 
 
+def _name_it(
+    component: Component,
+    label: str,
+    files: Collection[str],
+    record: source_items.Record,
+    taken: Collection[str],
+) -> str:
+    """The name for the record: its own, or one with a number, when that is an item with
+    other places, such as in another app. `taken` are the names of the catalog."""
+    main = {target for target in component.new if component.pieces[target].main}
+    free = ""
+    for number in range(1, len(record.items) + len(taken) + 3):
+        name = f"{component.name[:56]}-{number}" if number > 1 else component.name
+        if number > 1 and name in taken:
+            continue
+        if (key := f"{label}/component:{name}") not in record.items:
+            free = free or name
+            continue
+        have = set(record.owned(key))
+        elsewhere = main and main.isdisjoint(have)
+        if have == set(files) or (component.entries and not elsewhere):
+            return name
+    return free
+
+
 def _make_item(
     component: Component,
     source: Source,
     place: tuple[str, str],
     record: source_items.Record,
+    taken: Collection[str],
 ) -> None:
     """What the record says about a component, with its files and its license."""
     if not component.new:
@@ -1557,15 +1720,22 @@ def _make_item(
         "needs": _uses_by_itself(component),
         "from": origin,
     }
-    name, number = component.name, 1
-    if not component.entries:  # named after its first file, which others can be too
-        while (key := f"{place[0]}/component:{name}") in record.items:
-            if set(record.owned(key)) == set(files):
-                break
-            number += 1
-            name = f"{component.name}-{number}"
+    name = _name_it(component, place[0], files, record, taken)
+    first = f"{place[0]}/component:{component.name}"
+    if component.entries and name != component.name and first in record.items:
+        code = [p for p in record.owned(first) if not p.startswith(source_items.AGENT)]
+        some = _listed(map(quoted, code), 1)
+        component.notes.append(
+            f"the project has {component.name} already, with {some}. This is another "
+            f"copy, with the name {name}"
+        )
     component.name = name
-    component.item = source_items.Item(f"{place[0]}/component:{name}", about, files)
+    key = f"{place[0]}/component:{name}"
+    old = record.items.get(key, {})
+    if all(old.get(word) == about[word] for word in ("location", "commit")):
+        # What an earlier version of this script found in the same files.
+        about["needs"] = old.get("needs", about["needs"])
+    component.item = source_items.Item(key, about, files)
 
 
 def _listed(texts: Iterable[str], limit: int = 12) -> str:
@@ -1605,6 +1775,8 @@ def _asks(result: Draft, own: bool, kits: list[str]) -> list[str]:
     asks = []
     if result.missing:
         asks.append(f"{len(result.missing)} new packages")
+    if result.doubtful:
+        asks.append("a file that stays may not fit the new ones")
     licenses = {item.about["license"] for item in result.items}
     for title in sorted(licenses):
         strict = (
@@ -1648,6 +1820,9 @@ def _lines_of(component: Component, result: Draft, license_line: str) -> list[st
             f"    how to use it, says the source, no instruction: {quoted(first.docs, 600)}"
         )
     for target in component.new:
+        if came := component.shared.get(target):
+            lines.append(f"    stays: {target} is there already, from {came}")
+            continue
         piece = component.pieces[target]
         came = piece.item if first and piece.item != first.name else ""
         by = f", comes with {came}" if came else ""
@@ -1694,6 +1869,11 @@ def describe(result: Draft, license_lines: list[str]) -> list[str]:
         some = [f"{quoted(spec)[1:-1]} ({place})" for spec, place in needs.here.items()]
         lines.append(f"  imports that find a file of the project: {_listed(some)}")
     lines += _missing_lines(result)
+    for new, here, _ in result.doubtful:
+        lines.append(
+            f"  MAY NOT FIT: {new} imports {shown(here)}, which an earlier copy brought "
+            "in another state and which stays"
+        )
     for target, line, old, new in needs.changes[:40]:
         lines.append(
             f"  import to change: {target}:{line} {quoted(old)} -> {quoted(new)}"
@@ -1860,6 +2040,12 @@ def after_copy(result: Draft, folder: Path, has_shadcn: bool, add: str) -> list[
             "project have nothing for the same? Then "
             f"`{add} {_copy_words(files, result.here)}`"
         )
+    for new, here, there in result.doubtful:
+        steps.append(
+            f"Look whether these fit together: {new} imports {shown(here)}, which stayed "
+            f"as an earlier copy brought it. What it lacks is in {quoted(there)} of the "
+            "source; what uses it already has to work as before"
+        )
     if result.others:
         steps.append(
             f"Missing items of other places: {_listed(map(quoted, result.others))}"
@@ -1913,9 +2099,9 @@ def uses_of(root: Path, names: Iterable[str], gone: Collection[str]) -> list[str
     """The lines of the project that import one of these files or name its path."""
     gone = {path for path in gone if not path.startswith(f"{source_items.AGENT}/")}
     words = {
-        posixpath.basename(
-            posixpath.dirname(path) if stem in ("index", "__init__") else stem
-        )
+        posixpath.basename(posixpath.dirname(path))
+        if stem in ("index", "_index", "__init__")
+        else stem.removeprefix("_")  # which Sass leaves out
         for path in gone
         for stem in [posixpath.splitext(posixpath.basename(path))[0]]
     }
@@ -1940,12 +2126,14 @@ def uses_of(root: Path, names: Iterable[str], gone: Collection[str]) -> list[str
         return path in gone or is_there(path)
 
     names = set(names)
-    packages = {
-        said: posixpath.dirname(name)
-        for name in names
-        if posixpath.basename(name) == "package.json"
-        and isinstance(said := _json_with_comments(root / name).get("name"), str)
-    }
+    packages: dict[str, tuple[str, object]] = {}  # name: its folder and its exports
+    for name in names:
+        if posixpath.basename(name) == "package.json":
+            about, folder_ = _json_with_comments(root / name), posixpath.dirname(name)
+            if isinstance(said := about.get("name"), str) and said:
+                packages[said] = folder_, about.get("exports")
+                if any(_is_below(path, folder_) for path in gone):
+                    words.add(said)  # it can give a file another name
 
     def leads_to_gone(row: Import, name: str) -> bool:
         aliases, base = known[(root / name).parent]
@@ -1988,30 +2176,73 @@ def uses_of(root: Path, names: Iterable[str], gone: Collection[str]) -> list[str
     return found
 
 
+def _exported(exports: object, rest: str) -> list[str]:
+    """What a package gives under this name, by the `exports` of its package.json."""
+    wanted, fits = f"./{rest}" if rest else ".", []
+    plain = isinstance(exports, dict) and any(key[:1] == "." for key in exports)
+    rows = exports if isinstance(exports, dict) and plain else {".": exports}
+    for key, value in rows.items():
+        start, star, end = key.partition("*")
+        long = len(wanted) >= len(start) + len(end)
+        if key == wanted:
+            fits.append((len(wanted) + 1, "", value))
+        elif star and long and wanted.startswith(start) and wanted.endswith(end):
+            fits.append(
+                (len(start), wanted[len(start) : len(wanted) - len(end)], value)
+            )
+    if not fits:
+        return []
+    _, inner, value = max(fits, key=lambda row: row[0])  # the longest one counts
+    waiting, found = [value], []
+    while waiting:  # one for each kind of use, such as import and types
+        this = waiting.pop()
+        if isinstance(this, str):
+            found.append(this.replace("*", inner))
+        elif isinstance(this, (dict, list)):
+            waiting += this.values() if isinstance(this, dict) else this
+    return found
+
+
 def _in_package(
-    spec: str, packages: dict[str, str], names: set[str], gone: set[str]
+    spec: str,
+    packages: dict[str, tuple[str, object]],
+    names: set[str],
+    gone: set[str],
 ) -> bool:
     """Whether an import by the name of a package of this project means one of the files
-    that go. What the package gives under which name is only compared by the end of it,
-    and of several files that fit, the one nearest to the package is meant."""
-    for package, folder in packages.items():
-        if not package or not f"{spec}/".startswith(f"{package}/"):
+    that go. Its `exports` say which file it gives. Without them, or where they name what
+    a build makes, only the end of the name is compared, and of several files that fit,
+    the one nearest to the package is meant."""
+    for package, (folder, exports) in packages.items():
+        if not f"{spec}/".startswith(f"{package}/"):
             continue
-        rest = re.sub(r"\.[cm]?jsx?$", "", spec[len(package) + 1 :]) or "index"
-        fits = []
-        for path in names:
-            stem = posixpath.splitext(path)[0]
-            ends = (path,)  # only code is named without its end
-            if path.endswith((*SCRIPTS, *MARKUP)):
-                ends = (path, stem, stem.removesuffix("/index"))
-            if (not folder or path.startswith(f"{folder}/")) and any(
-                f"/{end}".endswith(f"/{rest}") for end in ends
-            ):
-                fits.append(path)
-        near = min((path.count("/") for path in fits), default=0)
-        if any(path in gone for path in fits if path.count("/") == near):
+        goals = _exported(exports, spec[len(package) + 1 :])
+        there = {_leads_to(_join(folder, goal), names.__contains__) for goal in goals}
+        if there := there - {""}:
+            if there.isdisjoint(gone):
+                continue
             return True
+        built = [goal.removeprefix("./").partition("/")[2] for goal in goals]
+        for rest in filter(None, (spec[len(package) + 1 :] or "index", *built)):
+            if _by_end(rest, folder, names, gone):
+                return True
     return False
+
+
+def _by_end(rest: str, folder: str, names: set[str], gone: set[str]) -> bool:
+    """Whether the file of a folder whose name ends like this is one of those that go."""
+    rest, fits = re.sub(r"\.(?:d\.[cm]?ts|[cm]?jsx?)$", "", rest), []
+    for path in names:
+        stem = posixpath.splitext(path)[0]
+        ends = (path,)  # only code is named without its end
+        if path.endswith((*SCRIPTS, *MARKUP)):
+            ends = (path, stem, stem.removesuffix("/index"))
+        if (not folder or path.startswith(f"{folder}/")) and any(
+            f"/{end}".endswith(f"/{rest}") for end in ends
+        ):
+            fits.append(path)
+    near = min((path.count("/") for path in fits), default=0)
+    return any(path in gone for path in fits if path.count("/") == near)
 
 
 def _finds(
@@ -2023,7 +2254,7 @@ def _finds(
     loose: bool,
 ) -> set[str]:
     """The files of the project that an import can mean."""
-    spec, folder = row.spec, posixpath.dirname(name)
+    spec, folder, sheet = row.spec, posixpath.dirname(name), row.how in SHEETS
     if name.endswith((".py", ".pyi")):
         dots = len(spec) - len(spec.lstrip("."))
         inner = spec.lstrip(".").replace(".", "/")
@@ -2033,7 +2264,7 @@ def _finds(
         loose = loose and row.how == "name" and "/" not in inner and bool(dots)
         return {_module(_join(top, inner), is_file, loose) for top in tops}
     if spec.startswith("."):
-        return {_leads_to(_join(folder, spec), is_file)}
+        return {_leads_to(_join(folder, spec), is_file, sheet)}
     places = [
         _join(place, spec[len(prefix) :])
         for prefix, place in aliases.items()
@@ -2044,6 +2275,8 @@ def _finds(
         places += [_join(up, "src", alias[2]) for up in registry._folders(name)]
     if row.how:  # a style sheet means the file beside it
         places.append(_join(folder, spec))
+    if sheet:  # or one in a folder that only the settings of Sass name
+        places += [_join(up, spec) for up in registry._folders(name)]
     if base is not None:
         places.append(_join(base, spec))
-    return {_leads_to(place, is_file) for place in places}
+    return {_leads_to(place, is_file, sheet) for place in places}

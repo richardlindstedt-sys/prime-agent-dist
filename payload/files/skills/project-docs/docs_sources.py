@@ -157,7 +157,9 @@ GIT_NEVER_ASKS = (
     "case $GIT_SSH_COMMAND in *[Pp][Ll][Ii][Nn][Kk]*) ;; "
     "*) GIT_SSH_COMMAND=$GIT_SSH_COMMAND' -oBatchMode=yes' ;; esac; "
     "export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GCM_INTERACTIVE=0 "
-    "SSH_ASKPASS_REQUIRE=never GIT_ALLOW_PROTOCOL=https:http:ssh:file"
+    "SSH_ASKPASS_REQUIRE=never GIT_ALLOW_PROTOCOL=https:http:ssh:file "
+    # A repository names the server of its LFS files, which nobody checks.
+    "GIT_LFS_SKIP_SMUDGE=1"
 )
 
 
@@ -375,7 +377,7 @@ def _load_config(path: Path) -> tuple[str, Any, str | None]:
         return "error", None, f"cannot read {path}: {exc}"
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # also nested too deep for the parser
         return "error", None, f"invalid JSON in {path}: {exc}"
     try:
         sources, is_unset = parse_config(data)
@@ -637,8 +639,8 @@ def _describe(
             hints.append(_pdf_hint())
         if not refused and _names(item, OFFICE_RE):
             hints.append(
-                "contains Word or Excel files; grep and docs_search.py do not read "
-                "them, the code of the project-docs skill, section 3, does"
+                "contains Word or Excel files; grep does not see them, docs_search.py "
+                "does (project-docs skill, section 3)"
             )
         if "auth_env" in item and item["type"] != "url":
             hints.append(NOT_FOR_GIT)
@@ -687,8 +689,17 @@ def _result(
 
 
 def _identity(source: dict[str, Any]) -> tuple[Any, ...]:
-    where = source.get("path", source["location"])
+    where = source.get("path") or plain_address(source["location"])
     return source["type"], where, source.get("ref"), paths_of(source)
+
+
+def plain_address(where: str) -> str:
+    """An address without `.git` at its end: a server has a repository under both names.
+    `kit` and `kit.git` are two folders of this computer."""
+    where = where.strip()
+    is_address = ":" in where and not os.path.isabs(where)
+    is_address = is_address and not where.lower().startswith("file:")
+    return re.sub(r"(?:\.git)?/*$", "", where) if is_address else where
 
 
 def paths_of(source: dict[str, Any]) -> tuple[str, ...]:
@@ -706,16 +717,30 @@ def where_of(source: dict[str, Any], base: Path, home: Path) -> str:
     return location
 
 
+# The signs that a command has only by these names.
+SIGNS = {"'": "$q", '"': "$d", "\\": "$b"}
+
+
 def _quote(*words: str) -> str:
     """Quote words for a shell without the double quotes that shlex uses.
 
-    JSON would escape those. Somebody who copies the command from the JSON text could
-    then run what a repository's file has behind an apostrophe. `$q` is an apostrophe.
+    JSON would escape those, and a backslash. Somebody who copies the command from the
+    JSON text could then run what a repository's file has behind an apostrophe.
     """
     return " ".join(
-        "'" + word.replace("'", "'$q'") + "'" if "'" in word else shlex.quote(word)
+        "'" + re.sub(r"['\"\\]", lambda sign: f"'{SIGNS[sign[0]]}'", word) + "'"
+        if SIGNS.keys() & {*word}
+        else shlex.quote(word)
         for word in words
     )
+
+
+def _with_signs(command: str) -> str:
+    """Put in front of a command from _quote what gives its signs their names."""
+    used = [(name[1], ord(sign)) for sign, name in SIGNS.items() if name in command]
+    steps = [f"{name}=$(python3 -c 'print(chr({code}))')" for name, code in used]
+    # Without -f, a shell can take a backslash for a part of a pattern.
+    return " && ".join([*["set -f"] * bool(steps), *steps, command])
 
 
 def copy_folder(home: Path, *identity: str) -> str:
@@ -762,16 +787,18 @@ def _git_copy(
     return copy_folder(home, location, ref, *paths), paths
 
 
-def _steps_for_the_web(location: str) -> tuple[list[str], list[str]]:
-    """Return the steps that find a repository of the web, and those that note it.
+def _steps_for_a_server(location: str) -> tuple[list[str], list[str]]:
+    """Return the steps that find a repository of a server, and those that note it.
 
-    Git would follow a redirect to this computer. So --address finds where the
-    repository is now, and Git stays there, also when it gets files later. The cleaner
-    knows a copy by its first address, so `origin` keeps the one that the user gave.
+    Git would follow a redirect to this computer, also from an SSH address that the
+    user's settings turn into one of the web. So --address finds where the repository is
+    now, and Git stays there, also when it gets files later. The cleaner knows a copy by
+    its first address, so `origin` keeps the one that the user gave.
     """
     address = _quote("python3", str(SCRIPT), "--address", location)
     return [
         "set -f",  # $u cannot have double quotes, and a * in it is no pattern
+        "IFS=",  # nor does a space end it
         f"u=$({address})",
     ], [
         "git config remote.source.url $u",
@@ -799,9 +826,7 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
         location = source["location"].strip()
         source["copy"] = copy_folder(home, "url", location, *source.get("paths", []))
         command = _quote("python3", str(SEARCH), "--repo", str(start), "--copy")
-        if "$q" in command:
-            command = f"q=$(python3 -c 'print(chr(39))') && {command}"
-        source["fetch_command"] = f"{command} {Path(source['copy']).name}"
+        source["fetch_command"] = _with_signs(f"{command} {Path(source['copy']).name}")
         return
     location, ref = source["location"].strip(), source.get("ref", "HEAD")
     copy, paths = _git_copy(home, location, ref, source.get("paths", []))
@@ -817,10 +842,14 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
                 break
     source["copy"] = copy
     key = f"project.{project_of(start)}.read"
-    web = re.match(r"https?://", location, re.I)
-    find, note = _steps_for_the_web(location) if web else ([], [])
+    server = not re.match(r"file:", location, re.I)
+    find, note = _steps_for_a_server(location) if server else ([], [])
     patterns = [f"/{path}" for path in paths] or ["/*"]
-    patterns = "; ".join(_quote("echo", pattern) for pattern in patterns)
+    patterns = "; ".join(
+        # The echo of some shells, such as dash, makes other signs of a backslash.
+        f"printf %s {_quote(p)}; echo" if "\\" in p else _quote("echo", p)
+        for p in patterns
+    )
     steps = [
         *find,
         _quote("mkdir", "-p", source["copy"]),
@@ -836,7 +865,7 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
         _quote(
             *("git", "fetch", "-q", "--depth", "1"),
             *["--filter=blob:none"] * bool(paths),
-            *("source" if web else "origin", ref),
+            *("source" if server else "origin", ref),
         ),
         "git checkout -qf FETCH_HEAD",
         "git config copy.fetched $(date +%s)",
@@ -846,9 +875,7 @@ def add_fetch_command(source: dict[str, Any], start: Path, home: Path) -> None:
         listed = _quote("git", "ls-files", "--error-unmatch", "--", path)
         missing = _quote(f"MISSING in the repository: {path}")
         steps.append(f"({listed} >/dev/null 2>&1 || echo {missing})")
-    command = " && ".join(steps)
-    if "$q" in command:
-        command = f"q=$(python3 -c 'print(chr(39))') && {command}"
+    command = _with_signs(" && ".join(steps))
     source["fetch_command"] = f"({GIT_NEVER_ASKS}; {command})"
 
 
@@ -881,7 +908,7 @@ def for_project(
             named.append(source)
 
     def part(source: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
-        return where_of(source, project, home), paths_of(source)
+        return plain_address(where_of(source, project, home)), paths_of(source)
 
     known = [part(source) for source in named]
     general = [source for source in general if part(source) not in known]
@@ -926,11 +953,12 @@ def resolve_sources(
                     or _identity(source) not in allowed
                 ]
                 known = [_identity(source) for source in sources]
-                sources += [
-                    {**source, "scope": "global"}
-                    for source in mine
-                    if _identity(source) not in known
-                ]
+                labels = [source["label"] for source in sources]
+                for source in mine:
+                    if _identity(source) not in known:
+                        own = " (own file)" * (source["label"] in labels)
+                        label = source["label"] + own
+                        sources.append({**source, "label": label, "scope": "global"})
             return _result("repo", config, sources, error)
 
     state, payload, error = _load_config(global_config)
@@ -1005,7 +1033,8 @@ def _git_message(errors: str) -> str:
     for before, line in pairwise(lines):
         if line.startswith("Could not read from remote repository"):
             message = before  # SSH names the reason last, after the server's banner
-    return re.sub(r"//[^/@\s]+@", "//", message)[:160]
+    message = re.sub(r"//[^/@\s]+@", "//", message)
+    return "".join(c if c.isprintable() else " " for c in message)[:160]
 
 
 def _commit(refs: dict[str, str], ref: str) -> str | None:
@@ -1026,13 +1055,26 @@ def _move_to_ref(source: dict[str, Any], refs: dict[str, str]) -> None:
             return
 
 
+def _resolves_nearby(location: str) -> bool:
+    """Say whether the DNS entry of a host leads to this computer."""
+    try:
+        found = socket.getaddrinfo(unquote(_host(location)), None)
+    except (OSError, UnicodeError):
+        return False  # the request says why, or a proxy knows the name
+    hosts = {str(address[0]) for *_, address in found}
+    return any(_nearby(f"http://[{h}]/" if ":" in h else f"http://{h}/") for h in hosts)
+
+
 class NotNearby(urllib.request.HTTPRedirectHandler):
     """Follow redirects, but not from elsewhere to an address of this computer."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         if not _host(newurl):  # http.client could read it otherwise than _nearby
             raise CheckError("not read: it leads to an address that is not well-formed")
-        if _nearby(newurl) and not _nearby(req.full_url):
+        other = _host(newurl) != _host(req.full_url)
+        if (_nearby(newurl) and not _nearby(req.full_url)) or (
+            other and _resolves_nearby(newurl) and not _resolves_nearby(req.full_url)
+        ):
             raise CheckError(
                 "not read: it leads to an address of this computer or of its cloud host"
             )
@@ -1207,13 +1249,31 @@ def check_source(source: dict[str, Any]) -> None:
 def _print_address(location: str) -> int:
     """Print where Git finds a repository now, or on stderr why it must not go there."""
     try:
-        if problem := _address_problem({"type": "url", "location": location}):
-            raise CheckError(problem)
+        problem = _address_problem({"type": "git", "location": location})
+        if problem or location.startswith("-"):
+            raise CheckError(problem or "an address must not start with '-'")
         print(git_address(location))
     except CheckError as exc:
         print(exc, file=sys.stderr)
         return 1
     return 0
+
+
+def _json(result: dict[str, Any]) -> str:
+    """Return JSON with letters such as an umlaut as they are.
+
+    So a command is right when somebody copies it from there. Escaped are only the signs
+    that nobody sees, and what the output cannot show.
+    """
+    encoding = sys.stdout.encoding or "utf-8"
+
+    def shown(found: re.Match[str]) -> str:
+        plain = found[0].isprintable() and found[0].encode(encoding, "ignore")
+        return found[0] if plain else json.dumps(found[0])[1:-1]
+
+    return re.sub(
+        r"[^\x00-\x7f]", shown, json.dumps(result, indent=2, ensure_ascii=False)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1244,7 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--address",
         metavar="LOCATION",
-        help="Only print where the Git repository of a web address is now",
+        help="Only print the address where Git finds this repository now",
     )
     args = parser.parse_args(argv)
     if args.address is not None:
@@ -1260,7 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
     home = Path.home() if args.home is None else Path(args.home)
     for source in result["sources"]:
         add_fetch_command(source, repo_root.resolve(), home)
-    print(json.dumps(result, indent=2))
+    print(_json(result))
     return 0 if result["ok"] else 1
 
 

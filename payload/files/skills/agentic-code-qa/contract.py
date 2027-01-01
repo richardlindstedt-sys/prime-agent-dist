@@ -13,7 +13,7 @@ committed; so does the whole output of each run, whose file the evidence names. 
 change, next_step.py adds the next step of the task to the output.
 
 A criterion with "after": "commit" is one that only a step after the commit can prove,
-such as a push, a release, the hosted CI run of the pushed commit or a mirror. It stays
+such as a release, the hosted CI run of the pushed commit or a mirror. It stays
 open past the commit: `report --staged`, which commit_guard.py runs before the commit,
 passes without it, and next_step.py leads to it after the push.
 
@@ -715,10 +715,10 @@ def takeover_criterion(contract: dict[str, Any]) -> str | None:
 def _load_text(text: str, label: str) -> dict[str, Any]:
     try:
         return parse_contract(json.loads(text))
-    except json.JSONDecodeError as exc:
-        raise ContractError(f"invalid JSON in {label}: {exc}") from None
     except ContractError as exc:
         raise ContractError(f"invalid contract {label}: {exc}") from None
+    except (ValueError, RecursionError) as exc:  # also nested too deep for the parser
+        raise ContractError(f"invalid JSON in {label}: {exc}") from None
 
 
 def load_contract(path: Path, label: str) -> dict[str, Any]:
@@ -828,13 +828,14 @@ def _staged_names(repo: Repo) -> list[str]:
 def resolve_name(names: list[str], ref: str, where: str = "") -> str:
     """Match a file name, an exact slug, or a unique hyphen-bounded suffix."""
     name = Path(ref).name
-    if name.endswith(".json"):
-        if name in names:
-            return name
-        raise ContractError(f"no {where}contract file named {name}")
-    exact = [n for n in names if _slug_of(n) == name]
+    if name in names:
+        return name
+    slug = name.removesuffix(".json")  # a slug with the ending of its file is clear too
+    exact = [n for n in names if _slug_of(n) == slug]
     if len(exact) == 1:
         return exact[0]
+    if name != slug and not exact:
+        raise ContractError(f"no {where}contract file named {name}")
     matches = exact or [
         n for n in names if n[:-5] == name or n[:-5].endswith("-" + name)
     ]
@@ -979,7 +980,9 @@ def render_report(
     if takeover := takeover_criterion(contract):
         lines.append(
             f"Takeover: {takeover} names `repo_scan.py --takeover`, so the checks of the "
-            "project have to be proven as in a takeover, also in a later task."
+            "project have to be proven as in a takeover, also in a later task. Is this "
+            "no takeover? Then say it in other words: "
+            f'`contract.py edit {PurePosixPath(rel).stem} {takeover} --text "..."`.'
         )
     lines += _plan_lines(contract)
     lines += ["", "| ID | Status | Criterion | Evidence |", "| --- | --- | --- | --- |"]
@@ -1299,10 +1302,12 @@ def _environment_files(repo: Repo, paths: set[str]) -> set[str]:
 
 
 def _installed_files(repo: Repo) -> set[str]:
-    """Unchanged files of skills from elsewhere, which say nothing about the project."""
-    key = ("installed_files", str(repo.root))
+    """Unchanged or removed files of skills from elsewhere, which say nothing about the
+    project."""
+    scan, key = _load(SCAN_SCRIPT), ("installed_files", str(repo.root))
     found: set[str] = _remember(
-        key, lambda: _load(SCAN_SCRIPT)["installed_files"](repo.root)
+        key,
+        lambda: scan["installed_files"](repo.root) | scan["removed_files"](repo.root),
     )
     return found
 
@@ -1799,6 +1804,7 @@ def cmd_new(
     """Create a contract. lists are those of a plan, None for the short form. A task that
     `pushes` can get a criterion after the commit for hosted CI."""
     validate_slug(slug)
+    asked = len(items)
     docs, warnings = docs_criteria(docs_start) if docs_start else ([], [])
     if dated := DATED_SLUG_RE.match(slug):  # the file name gets the date
         slug = slug[dated.end() :]
@@ -1865,6 +1871,12 @@ def cmd_new(
             "with the work, so fix the ignore rule"
         )
     text = [f"Created {_rel(name)}", *_criterion_lines(contract["criteria"], "")]
+    if asked == 1 and lists is None:
+        text.append(
+            "This form is for a request with one part. Did the user ask for more? Add "
+            "each other part, also one that you cannot do, with its criterion: "
+            f"`contract.py add {slug} --from -`"
+        )
     if pruned:
         text.append(f"Removed {len(pruned)} finished contract(s):")
         text += [f"  {path}" for path in pruned]
@@ -3341,7 +3353,7 @@ def _brings_packages(repo: Repo, path: str, staged: bool) -> bool:
     try:
         if PurePosixPath(path).name in PACKAGE_DATA:
             return _package_data(path, before.stdout) != _package_data(path, now)
-    except (ValueError, tomllib.TOMLDecodeError):
+    except (ValueError, RecursionError):
         return True
     # A lock file: a package that changes also changes the lines with its source.
     diff = ("diff", "--no-color", "--no-ext-diff", "-U0", *(["--cached"] * staged))
@@ -4168,7 +4180,7 @@ def _parser() -> argparse.ArgumentParser:
         "--after-commit",
         action="store_true",
         help="The criteria of --criterion can only be proven after the commit, such as "
-        "a push, a release or a hosted CI run: they stay open past the commit",
+        "a release or a hosted CI run: they stay open past the commit",
     )
     set_ = sub.add_parser("set", parents=[common], help="Set a criterion status")
     set_.add_argument("contract", help="Slug, unique suffix, or file name")

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import re
@@ -131,14 +132,18 @@ def own_path():
 def git(folder, *args, **variables):
     """What a Git command prints, or None when it fails."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    done = subprocess.run(
-        ["git", *args],
-        cwd=folder,
-        env={**env, **variables},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        done = subprocess.run(
+            ["git", *args],
+            cwd=folder,
+            env={**env, **variables},
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",  # a file name can have any bytes
+            check=False,
+        )
+    except OSError:  # this computer has no Git
+        return None
     return done.stdout.strip() if done.returncode == 0 else None
 
 
@@ -167,10 +172,10 @@ def installed():
 def files(folder, patterns, foreign=None):
     """The files below a folder whose names fit the patterns."""
     listed = git(folder, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    if listed is None:  # no Git here: the files outside hidden folders
-        names = []
+    if listed is None:  # no Git here: the files outside hidden folders and packages
+        names, packages = [], ("node_modules", "venv")
         for place, folders, found in os.walk(folder):
-            folders[:] = [f for f in folders if not f.startswith(".")]
+            folders[:] = [f for f in folders if f[0] != "." and f not in packages]
             names += [os.path.relpath(os.path.join(place, n), folder) for n in found]
         listed = "\0".join(names)
     wanted = [p for p in patterns if not p.startswith("!")]
@@ -354,7 +359,10 @@ of the line, not two spaces.
 `links` names each relative link in a Markdown file whose file is not there. A link that
 stays as it is gets `<!-- link-check: ignore -->` in its line.
 
-This file belongs to the project. It needs Python 3.11 or later and Git.
+In a folder without Git, both look at every file outside of hidden folders, packages,
+builds, and what .gitignore names as `<folder>/`.
+
+This file belongs to the project. It needs Python 3.11 or later, and Git in a repository.
 """
 
 import hashlib
@@ -381,6 +389,9 @@ REFERENCE_RE = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(<[^>\n]*>|\S+)")
 INDENTED_RE = re.compile(r"(?: {4}|\t)")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 CODE_RE = re.compile(r"(`+).*?\1")
+# A folder in no repository. One that Git cannot read still has to fail.
+WITHOUT_GIT = not any(os.path.exists(p / ".git") for p in (ROOT, *ROOT.parents))
+MADE = {"node_modules", "venv", "vendor", "dist", "build", "target", "__pycache__"}
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -391,7 +402,8 @@ def git(*args: str) -> subprocess.CompletedProcess[str]:
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",  # a name or a line can have any bytes
         check=False,
     )
 
@@ -418,14 +430,75 @@ def installed() -> set[str]:
     return same
 
 
+def say(text: str) -> None:
+    """Print a text that can have the name or the line of a file with any bytes."""
+    print(text.encode("utf-8", "backslashreplace").decode())
+
+
+def lines_of(name: str) -> list[str]:
+    path = ROOT / name
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    return [line.strip() for line in text.splitlines()]
+
+
+def files_without_git() -> list[str]:
+    """The files outside of hidden folders, packages, builds and the folders in
+    .gitignore."""
+    left_out = set(MADE)
+    for line in lines_of(".gitignore"):
+        if line.endswith("/"):  # with a slash before the name too, it is one place
+            name = line.rstrip("/")
+            left_out.add(f"/{name.lstrip('/')}" if "/" in name else name)
+    found = []
+    for place, folders, names in os.walk(ROOT):
+        inner = os.path.relpath(place, ROOT)
+        inner = "" if inner == "." else f"{inner}/"
+        folders[:] = [
+            folder
+            for folder in folders
+            if folder[0] != "." and not {folder, f"/{inner}{folder}"} & left_out
+        ]
+        found += [f"{inner}{name}" for name in names]
+    return found
+
+
+def whitespace_without_git() -> int:
+    """Spaces at the end of a line and blank lines at the end of a file, in the words of
+    Git and with its exceptions."""
+    rows = [line.split() for line in lines_of(".gitattributes")]
+    kept = [pattern for pattern, *words in filter(None, rows) if "-whitespace" in words]
+    found = []
+    for name in sorted({*files_without_git()} - installed()):
+        path = ROOT / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if b"\0" in data[:8000] or any(PurePosixPath("/", name).match(p) for p in kept):
+            continue
+        lines = data.removesuffix(b"\n").split(b"\n")
+        for number, line in enumerate(lines, 1):
+            line = line.removesuffix(b"\r")
+            if line != line.rstrip(b" \t\r"):
+                found.append(f"{name}:{number}: trailing whitespace.")
+        end = len(lines)
+        while end > 1 and not lines[end - 1].strip(b" \t\r"):
+            end -= 1
+        if end < len(lines):
+            found.append(f"{name}:{end + 1}: new blank line at EOF.")
+    say("\n".join(found) or "no trailing whitespace")
+    return 1 if found else 0
+
+
 def whitespace() -> int:
+    if WITHOUT_GIT:
+        return whitespace_without_git()
     # The empty tree of this repository, also when its objects have SHA-256 names.
     empty = git("hash-object", "-t", "tree", "/dev/null")
     # A file with the line ends of Windows has a CR before each LF: that is no finding.
     check = ("-c", "core.whitespace=cr-at-eol", "diff", "--check")
     foreign = [f":(exclude,literal){name}" for name in sorted(installed())]
     done = git(*check, empty.stdout.strip(), "--", ":/", *foreign)
-    print((done.stdout + done.stderr).strip() or "no trailing whitespace")
+    say((done.stdout + done.stderr).strip() or "no trailing whitespace")
     return 1 if empty.returncode or done.returncode else 0
 
 
@@ -448,12 +521,16 @@ def targets(text: str) -> Iterator[tuple[int, str]]:
 
 
 def links() -> int:
-    done = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    if done.returncode:
-        print(done.stderr.strip())
-        return 1
+    if WITHOUT_GIT:
+        names = files_without_git()
+    else:
+        done = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        if done.returncode:
+            print(done.stderr.strip())
+            return 1
+        names = done.stdout.split("\0")
     missing = 0
-    for name in sorted(set(done.stdout.split("\0")) - installed()):
+    for name in sorted(set(names) - installed()):
         path = PurePosixPath(name)
         if path.suffix.lower() != ".md" or FOREIGN & set(path.parts[:-1]):
             continue
@@ -468,7 +545,7 @@ def links() -> int:
             # From the top of the project, as on GitHub, or from the file's folder.
             place = ROOT / (file[1:] if file.startswith("/") else path.parent / file)
             if file and not place.exists():
-                print(f"{path}:{number}: {target} is not there")
+                say(f"{path}:{number}: {target} is not there")
                 missing += 1
     print(f"{missing} broken links" if missing else "no broken links")
     return 1 if missing else 0
@@ -1202,6 +1279,17 @@ def _read(path: Path) -> str:
         return ""
 
 
+def _to_write(root: Path, name: str) -> Path:
+    """The path of a file that setup writes, which is in the project, also by a link."""
+    path = root / name
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise PipelineError(
+            f"{name} was not written: a link leads out of this project there. Put a "
+            "folder or file of the project in the place of the link, then repeat this"
+        )
+    return path
+
+
 def _code(text: str) -> str:
     """The text without comments, as far as `#` and `//` begin them."""
     return re.sub(r"(?m)(?:^|(?<=\s))(?:#|//).*$", "", text)
@@ -1291,7 +1379,9 @@ def _old_files(root: Path) -> set[str]:
     none."""
     if not (root / ".git").exists():
         return set()
-    committed = set(_git(root, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+    # Without -z, Git writes a name such as größe.py in another form.
+    listed = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    committed = set(listed.split("\0")) - {""}
     drift = HERE.parent / "agentic-code-qa" / "project_drift.py"
     if not committed or runpy.run_path(str(drift))["is_new"](root):
         return set()
@@ -1347,7 +1437,13 @@ def _git(root: Path, *args: str) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     command = ["git", *args]
     done = subprocess.run(  # noqa: S603 - fixed commands, no shell
-        command, cwd=root, env=env, capture_output=True, text=True, check=False
+        command,
+        cwd=root,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",  # a file name can have any bytes
+        check=False,
     )
     return done.stdout.strip()
 
@@ -1603,10 +1699,11 @@ class Setup:
         for name in self.old(unit):
             inside = name.relative_to(unit.folder)
             top = unit.folder / inside.parts[0] if len(inside.parts) > 1 else name
-            folders[top.as_posix()] = None
+            folders[shlex.quote(top.as_posix())] = None
         # The same command in a copy of the last commit, with the tool and the settings
         # of the project. $OLDPWD is the folder before the cd.
-        here = '"$OLDPWD"' if unit.folder == TOP else f'"$OLDPWD/{unit.folder}"'
+        inner = "" if unit.folder == TOP else f"/{shlex.quote(str(unit.folder))}"
+        here = f'"$OLDPWD"{inner}'
         command = fix.removeprefix(unit.typed("")[:-1]).removesuffix(")")
         command = re.sub(r"^\w+ run ", ".venv/bin/", command)  # such as `poetry run`
         tool, _, rest = command.partition(" ")
@@ -1618,13 +1715,12 @@ class Setup:
         rest = rest.replace(" .", f" {config} .", 1) if config else rest
         tool = f"{here}/{tool}" if "/" in tool else tool
         again = f"{tool} {rest}"
-        place = "<tmp>" if unit.folder == TOP else f"<tmp>/{unit.folder}"
         ignored = r"-I'^\s*(//|/\*|\{/\*|#)'"
         self.once.append(
             f"format the old code once, before other changes: `{fix}`, with the tests "
             "before and after. To show later that the old code changed only in its "
             "format and in comments: `git worktree add --detach <tmp> HEAD && (cd "
-            f"{place} && {again})`, then `git diff --no-index --exit-code "
+            f"<tmp>{inner} && {again})`, then `git diff --no-index --exit-code "
             f"--diff-filter=MD {ignored} <tmp>/<folder> <folder>` for each of: "
             f"{', '.join(folders)}, then `git worktree remove --force <tmp>`"
         )
@@ -1654,7 +1750,7 @@ class Setup:
             self.users += routes[:1] or [""]
 
     def write(self, name: str, content: str) -> None:
-        path = self.root / name
+        path = _to_write(self.root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"{'added at the end of' if path.exists() else 'written'}: {name}")
         path.write_text(content, encoding="utf-8")
@@ -2443,6 +2539,10 @@ class Setup:
 
 
 def setup(root: Path, is_git: bool, asked: list[str]) -> int:
+    _to_write(root, CHECK_FILE)  # stops before anything is written
+    # Each command below is for the root, and the session can be in an inner folder.
+    there = "" if Path.cwd() == root else f", after `cd {shlex.quote(str(root))}`"
+    left_to_do = f"\nLeft to do, in this order{there}:"
     files, _ = SCAN["list_files"](root, is_git)
     known = [*SCAN["LINTERS"], *SCAN["OTHER_LANGUAGES"]]
     languages = SCAN["_main_languages"](files, known, root=root) or [
@@ -2472,13 +2572,15 @@ def setup(root: Path, is_git: bool, asked: list[str]) -> int:
                     again += " && npm pkg delete packageManager"
                 again = unit.typed(again)
                 print(
-                    "\nLeft to do, in this order:\n1. Yarn 1 lets new versions in at once. "
+                    f"{left_to_do}\n1. Yarn 1 lets new versions in at once. "
                     f"Move to npm now: `{again}`, then run this setup again"
                 )
                 return 0
     made = Setup(root, units, time.time())
     chain = f"python3 {SKILLS}/delivery-pipeline/supply_chain.py setup --hook --no-next"
-    steps = ["git init", chain]
+    # What needs a repository is left out when the user does not want one.
+    no_git = not is_git and not _is_wanted(root, "Git")
+    steps = [] if no_git else ["git init", chain]
     if is_git:
         sys.stdout.flush()
         script = [sys.executable, "-B", HERE / "supply_chain.py", *chain.split()[2:]]
@@ -2487,7 +2589,7 @@ def setup(root: Path, is_git: bool, asked: list[str]) -> int:
     # The hook of this setup comes with these steps or is there; one of the project's own
     # needs no step here.
     hook_text = _read(root / CHAIN["HOOK_FILE"])
-    ours = not hook_text or "supply_chain.py" in hook_text
+    ours = not no_git and (not hook_text or "supply_chain.py" in hook_text)
     steps += made.first + made.packages + made.once + made.edits
     steps += [f"write a first test that can fail: {text}" for text in made.tests]
     if made.users:
@@ -2518,14 +2620,15 @@ def setup(root: Path, is_git: bool, asked: list[str]) -> int:
             f"at once: {'; '.join(dict.fromkeys(made.excuses))}"
         )
     steps.append(f"./{CHECK_FILE} --full, and correct what it names{correct}")
-    print("\nLeft to do, in this order:")
+    print(left_to_do)
     for number, text in enumerate(steps, 1):
         print(f"{number}. " + text.rstrip("\n").replace("\n", "\n   "))
     # Each proof runs once, on the files of the end: with a contract, through it.
     proofs = [f"`python3 {SKILLS}/delivery-pipeline/pipeline.py prove`"]
     files = SCAN["list_files"](root, is_git)[0]
     packages = any(SCAN["has_packages"](root, name.as_posix()) for name in files)
-    if (packages or made.packages) and _is_wanted(root, "vulnerability scan"):
+    scan = not no_git and _is_wanted(root, "vulnerability scan")
+    if (packages or made.packages) and scan:
         proofs.insert(0, "`python3 scripts/supply_chain.py --worktree`")
     print(
         f"Then prove the pipeline, once and after the steps above: {' and '.join(proofs)}"
@@ -2873,7 +2976,7 @@ def _declared(root: Path) -> tuple[str, list[dict[str, str]]]:
         return FAILED_LINE, []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise PipelineError(f"{name} is no JSON: {exc}") from None
     data = data if isinstance(data, dict) else {}
     line, mistakes = data.get("failed_line", FAILED_LINE), data.get("mistakes")
@@ -2977,7 +3080,11 @@ def _copy_git(root: Path, copy: Path) -> None:
             shutil.copy2(own / name, target / name)
     (target / "objects/info").mkdir(parents=True)
     (target / "objects/info/alternates").write_text(f"{shared / 'objects'}\n")
-    _git(copy, "--git-dir=.git", "config", "--unset-all", "core.worktree")
+    # In a submodule this leads to nowhere from here, so Git cannot open the copy. A
+    # sparse checkout has it in the second file.
+    for name in ("config", "config.worktree"):
+        file = str(target / name)
+        _git(copy.parent, "config", "--file", file, "--unset-all", "core.worktree")
     _git(copy, "config", "core.fsmonitor", "false")
 
 
@@ -3354,6 +3461,8 @@ def main(argv: list[str] | None = None) -> int:
         "prove", help="Plant mistakes in a copy and expect the check to fail"
     )
     options = parser.parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):  # a file name can have any bytes
+        sys.stdout.reconfigure(errors="backslashreplace")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         root, is_git = SCAN["find_root"](Path.cwd())

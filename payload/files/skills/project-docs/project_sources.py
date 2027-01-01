@@ -158,6 +158,8 @@ SETTINGS = (
     *("components.json", "tsconfig.json", "jsconfig.json"),
     *components.HOME_FILES,
 )
+PACKAGES = ("package.json", "project.json")  # of code for a browser; the last is of Nx
+CODE_FOLDERS = ("src", "app", "components", "lib", "pages")
 MANIFESTS = ("package.json", "pyproject.toml", "Cargo.toml", "composer.json")
 MANIFESTS += ("go.mod", "requirements.txt", "Gemfile")
 # What two texts can contradict each other about, and a word that shows it.
@@ -574,6 +576,13 @@ def read_website(entry: dict[str, Any], store: Path, project: Path) -> Content:
     try:
         docs_search.copy_website(source, project, seconds=60, limit=MAX_PAGES)
     except docs_search.CopyError as exc:
+        said = str(exc).partition(". Read its pages")[0]
+        if re.match(r"no answer|HTTP (?:404|410|429|5\d\d)\b", said):
+            raise Problem(
+                f"neither a repository nor a website was found there: {quoted(said)}. "
+                "Check the address and the network. A private repository needs an "
+                "address and a sign-in that Git has on this computer"
+            ) from exc
         content.notes.append(f"it cannot be copied: {quoted(exc)}")
         return content
     state = json.loads((store / ".git/site.json").read_text(encoding="utf-8"))
@@ -937,7 +946,7 @@ def read_project(start: Path, but: Place) -> Project:
     missing: list[str] = []
     sources = docs_sources.resolve_sources(start)["sources"]
     for source in sources:
-        same = source["location"].strip() == but.entry["location"].strip()
+        same = _same_address(source["location"], but.entry["location"])
         if "path" in source:
             same = is_source(Path(source["path"]))
         if docs_sources.use_of(source) == "rules" and not same:
@@ -978,8 +987,7 @@ def _item_is_at(about: dict[str, Any], place: Place, project: Path) -> bool:
 
 
 def _same_address(one: str, other: str) -> bool:
-    ends = r"(?:\.git)?/*$"
-    return re.sub(ends, "", one.strip()) == re.sub(ends, "", other.strip())
+    return docs_sources.plain_address(one) == docs_sources.plain_address(other)
 
 
 def _between(start: Path, root: Path) -> Iterator[PurePosixPath]:
@@ -1088,7 +1096,7 @@ def compare(
     old = {
         source.get("ref", "its default branch")
         for source in project.sources
-        if source["location"].strip() == entry["location"].strip()
+        if _same_address(source["location"], entry["location"])
         and source.get("ref") != entry.get("ref")
     }
     if old:
@@ -1155,11 +1163,43 @@ def store_of(place: Place, project: Path) -> Path:
     return Path(docs_sources.copy_folder(Path.home(), *key))
 
 
-def _new_store(store: Path) -> None:
-    if store.is_symlink():
-        raise Problem(f"{store} is a link; delete it")
-    if store.exists():
-        shutil.rmtree(store)
+@contextmanager
+def _new_store(store: Path) -> Generator[Path, None, None]:
+    """Give a look a folder of its own, which takes the place of `store` at the end.
+
+    So a look that fails leaves the last good one. What a stop leaves here goes with the
+    next look, or with the project as the cleaner knows it.
+    """
+    new = Path(docs_sources.copy_folder(Path.home(), "new look", store.name))
+    for folder in (store, new):
+        if folder.is_symlink():
+            raise Problem(f"{folder} is a link; delete it")
+    new.mkdir(parents=True, exist_ok=True)
+    handle = os.open(new, os.O_RDONLY)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(handle), os.stat(new)):
+            raise FileNotFoundError
+    except (BlockingIOError, FileNotFoundError):
+        os.close(handle)
+        raise Problem(
+            "another session looks at this source just now; run the same command again "
+            "in a minute"
+        ) from None
+    try:
+        for old in new.iterdir():
+            link = old.is_symlink()
+            shutil.rmtree(old) if old.is_dir() and not link else old.unlink()
+        yield new
+        (store / ".git/look.json").unlink(missing_ok=True)  # first what makes it count
+        if store.exists():
+            shutil.rmtree(store)
+        new.rename(store)
+    except BaseException:
+        shutil.rmtree(new, ignore_errors=True)
+        raise
+    finally:
+        os.close(handle)
 
 
 def is_repository(entry: dict[str, Any]) -> bool:
@@ -1186,14 +1226,8 @@ def _as_problem() -> Generator[None, None, None]:
 def read_source(place: Place, store: Path, project: Path) -> Content:
     entry = place.entry
     if place.folder:
-        if entry["type"] == "path" or docs_search.revision_of(
-            place.folder, entry["ref"]
-        ) == docs_search.revision_of(place.folder):
-            return read_folder(place.folder, entry.get("paths", []))
-        raise Problem(
-            f"{entry['ref']} is not checked out in {place.folder}; look at the folder "
-            "without --ref, or at the address of the repository"
-        )
+        _check_checked_out(place)
+        return read_folder(place.folder, entry.get("paths", []))
     if not place.sure and is_repository(entry):
         entry["type"] = "git"
     if entry["type"] == "url":
@@ -1203,6 +1237,18 @@ def read_source(place: Place, store: Path, project: Path) -> Content:
         entry.pop("revision", None)
         with patience(FETCH_SECONDS):
             return read_repository(place, store, project)
+
+
+def _check_checked_out(place: Place) -> None:
+    """A folder is read as it is now, so another version would be a wrong name."""
+    if not place.folder or not (ref := place.entry.get("ref")):
+        return
+    here = docs_search.revision_of(place.folder)
+    if not here or docs_search.revision_of(place.folder, ref) != here:
+        raise Problem(
+            f"{ref} is not checked out in {place.folder}; look at the folder "
+            "without --ref, or at the address of the repository"
+        )
 
 
 def default_name(entry: dict[str, Any]) -> str:
@@ -1448,12 +1494,32 @@ class Look:
     points: list[dict[str, Any]]
     here: Project
     own: bool
+    compared: set[str]  # the texts that were set beside the project's rules
 
 
 def take_look(place: Place, asked_for: str | None, start: Path) -> Look:
     """Read a source, compare it with the project and keep what `add` needs."""
     project = docs_sources.project_of(start)
     store = store_of(place, project)
+    with _new_store(store) as new:
+        seen = _look_into(new, place, asked_for, start)
+        # A repository that lets nobody in just now looks like a website without pages.
+        if place.entry["type"] == "url" and not seen.content.names:
+            last: dict[str, Any] = {}
+            with suppress(Problem):
+                last = load_look(place, project, "")
+            if last.get("names"):
+                raise Problem(
+                    f"{'; '.join(seen.content.notes)}. The last look at this source is "
+                    "kept: go on with it, or look again later"
+                )
+    if seen.content.where.is_relative_to(new):
+        seen.content.where = store / seen.content.where.relative_to(new)
+    return seen
+
+
+def _look_into(store: Path, place: Place, asked_for: str | None, start: Path) -> Look:
+    project = docs_sources.project_of(start)
     if asked_for:
         if {"ref", "paths"} <= place.entry.keys():
             # A link: its paths can begin with the rest of the name of a branch.
@@ -1461,7 +1527,6 @@ def take_look(place: Place, asked_for: str | None, start: Path) -> Look:
                 docs_sources._check_git(place.entry)
             place.entry.pop("revision", None)
         place.entry["paths"] = _paths(asked_for)
-    _new_store(store)
     content = read_source(place, store, project)
     entry = place.entry
     content.all_rules = bool(CONVENTION_RE.search(default_name(entry)))
@@ -1487,6 +1552,8 @@ def take_look(place: Place, asked_for: str | None, start: Path) -> Look:
     state = {
         "version": LOOK_VERSION,
         "time": int(time.time()),
+        "where": str(place.folder or entry["location"]),
+        "project": str(project),
         "entry": entry,
         "commit": content.commit,
         "names": content.names,
@@ -1502,7 +1569,10 @@ def take_look(place: Place, asked_for: str | None, start: Path) -> Look:
     }
     file = store / ".git/look.json"
     file.write_text(json.dumps(state), encoding="utf-8")
-    return Look(place, content, skills, own_skills, catalogs, points, here, own)
+    return Look(
+        *(place, content, skills, own_skills, catalogs, points, here, own),
+        compared=set(texts),
+    )
 
 
 def look(args: argparse.Namespace, start: Path) -> int:
@@ -1533,10 +1603,29 @@ def look(args: argparse.Namespace, start: Path) -> int:
         left = len(about_skills) - MAX_SKILL_POINTS
         say(f"  and {left} about skills, which the plan of each skill names")
     if not points:
-        say("  none found")
+        say(f"  none found{_not_compared(args, seen)}")
     offered = [skill for skill in skills if skill.name not in there]
     _next_after_look(args, seen, offered)
     return 0
+
+
+def _not_compared(args: argparse.Namespace, seen: Look) -> str:
+    """The texts that can still contradict the project's rules, for "none found". Those
+    that were not read have a line of their own."""
+    here, paths = seen.here, seen.place.entry.get("paths", [])
+    texts = _loose_texts(seen.content.names, paths, seen.compared)
+    texts = [name for name in texts if name in seen.content.texts]
+    if seen.skills and all(map(is_readme, texts)):  # it is about the skills
+        return ""
+    if not texts or not (here.rules or here.settings or here.installed):
+        return ""
+    words = [*_same_words(args), *(["--own-address"] if args.own_address else [])]
+    again = command("look", *words, "--paths", ",".join(paths) or ".")
+    return (
+        ". Not compared, because they do not sound like rules: "
+        f"{listed(list(map(quoted, texts)), 3)}. Should they become rules? Look at them "
+        f"first: `{again}`"
+    )
 
 
 def _next_after_look(args: argparse.Namespace, seen: Look, skills: list[Skill]) -> None:
@@ -1636,6 +1725,8 @@ class Config:
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(handle)  # or a power loss could leave an empty file there
             mode = self.path.stat().st_mode if self.path.exists() else 0o644
             os.chmod(new, mode & 0o777)
             os.replace(new, self.path)
@@ -1659,6 +1750,8 @@ def opened(path: Path, inside: Path | None) -> Generator[Config, None, None]:
     handle = os.open(folder, os.O_RDONLY)
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
+        for left in folder.glob(".docs-source-*"):  # of a run that was killed
+            left.unlink()
         state, _, error = docs_sources._load_config(path)
         if state == "error":
             raise Problem(f"{error}. Ask the user to correct the file first")
@@ -1688,13 +1781,17 @@ def _paths(text: str) -> list[str]:
 
 
 def _same(entry: dict[str, Any], other: dict[str, Any]) -> bool:
-    """Whether two raw entries name the same part of the same source."""
-    keys = ("type", "location", "ref")
+    """Whether two raw entries name the same part of the same source. Their types say
+    only what somebody knew about it when they were written."""
     with suppress(ValueError, KeyError, TypeError):
         one, _ = docs_sources._validate_source(entry, label="", allow_unset=False)
         two, _ = docs_sources._validate_source(other, label="", allow_unset=False)
         paths = [_paths(",".join(e.get("paths", []) or ["."])) for e in (one, two)]
-        return paths[0] == paths[1] and all(one.get(k) == two.get(k) for k in keys)
+        return (
+            paths[0] == paths[1]
+            and one.get("ref") == two.get("ref")
+            and _same_address(one["location"], two["location"])
+        )
     return False
 
 
@@ -1708,17 +1805,22 @@ def _here(entry: dict[str, Any], project: Path) -> bool:
     return project.resolve() in found
 
 
-def _split_project(entries: list[dict[str, Any]], project: Path) -> None:
+def _other_projects(entry: dict[str, Any], project: Path) -> list[str]:
+    """The other projects that an entry of the global file names."""
+    home, mine = Path.home(), project.resolve()
+    return [
+        folder
+        for folder in entry.get("projects", [])
+        if Path(docs_sources.expand_home(str(folder), home)).resolve() != mine
+    ]
+
+
+def _split_project(entries: list[dict[str, Any]], place: Place, project: Path) -> None:
     """Give this project an entry of its own where one names several projects."""
-    for entry in [e for e in entries if _here(e, project) and len(e["projects"]) > 1]:
-        home, mine = Path.home(), project.resolve()
-        others = [
-            folder
-            for folder in entry["projects"]
-            if Path(docs_sources.expand_home(str(folder), home)).resolve() != mine
-        ]
-        entries.append({**entry, "projects": [str(project)]})
-        entry["projects"] = others
+    for entry in [e for e in entries if _here(e, project) and _is_at(e, place)]:
+        if others := _other_projects(entry, project):
+            entries.append({**entry, "projects": [str(project)]})
+            entry["projects"] = others
 
 
 # --- add ------------------------------------------------------------------------------
@@ -1759,6 +1861,7 @@ def load_look(place: Place, project: Path, again: str) -> dict[str, Any]:
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
         raise Problem(f"look at the source first: `{again}`") from None
+    _check_checked_out(place)  # somebody can have changed to another branch since
     return state
 
 
@@ -1815,16 +1918,21 @@ def _check_points(
     return exceptions, follows, version
 
 
+def _loose_texts(names: list[str], paths: list[str], compared: set[str]) -> list[str]:
+    """The texts in these paths that no look set beside the rules of the project."""
+    names = [name for name in names if _in_paths(name, paths)]
+    texts = [name for name in names if is_page(name) or name in paths]
+    # A handbook can be one README; beside other rules it is only their overview.
+    texts = texts or [name for name in names if is_readme(name)]
+    return [name for name in texts if name not in compared]
+
+
 def _check_compared(state: dict[str, Any], parts: list[list[str]], again: str) -> None:
     """Texts become rules only after `look` set them beside those of the project."""
     compared, loose, others = set(state["compared"]), [], []
     for paths in parts:
-        names = [name for name in state["names"] if _in_paths(name, paths)]
-        texts = [name for name in names if is_page(name) or name in paths]
-        # A handbook can be one README; beside other rules it is only their overview.
-        texts = texts or [name for name in names if is_readme(name)]
-        loose += [name for name in texts if name not in compared]
-        others += [name for name in names if _can_bind(name, paths)]
+        loose += _loose_texts(state["names"], paths, compared)
+        others += [name for name in state["names"] if _can_bind(name, paths)]
     others = [name for name in others if name not in compared]
     if not (loose or others):
         return
@@ -1879,9 +1987,14 @@ def add(args: argparse.Namespace, start: Path) -> int:
     outside = docs_sources._ask_first(probe, folder) is not None
     inside: Path | None = folder
     in_home = path.resolve() == shared.resolve()  # the project is the home folder
+
+    def is_changed(entry: dict[str, Any]) -> bool:
+        rules = args.use or not args.exception or docs_sources.use_of(entry) == "rules"
+        return rules and _is_at(entry, place) and _is_named(entry, args, place)
+
     # A change goes to where the entry is, which can be the user's own file.
-    elsewhere = not any(_is_at(entry, place) for entry in _entries(folder)) and any(
-        _is_at(entry, place) and ("projects" not in entry or _here(entry, project))
+    elsewhere = not any(map(is_changed, _entries(folder))) and any(
+        is_changed(entry) and ("projects" not in entry or _here(entry, project))
         for entry in _entries(Path.home())
     )
     if args.all_projects or outside or in_home or elsewhere:
@@ -1896,7 +2009,7 @@ def add(args: argparse.Namespace, start: Path) -> int:
         docs_sources.add_fetch_command(source, start, Path.home())
     with opened(path, inside) as config:
         if only_here:
-            _split_project(config.entries, project)
+            _split_project(config.entries, place, project)
             _own_copy(config.entries, place, project)
 
         def is_mine(entry: dict[str, Any]) -> bool:
@@ -1915,7 +2028,7 @@ def add(args: argparse.Namespace, start: Path) -> int:
     for entry in config.merged:
         about = {k: v for k, v in entry.items() if k != "projects"}
         say(
-            "Two versions are one now, with the exceptions of both. Removed: "
+            "Two entries of it are one now, with the exceptions of both. Removed: "
             f"{json.dumps(about, ensure_ascii=False)}"
         )
     # Another version is wanted now, or other parts.
@@ -1933,12 +2046,15 @@ def _entries(folder: Path) -> list[dict[str, Any]]:
 def _own_copy(entries: list[dict[str, Any]], place: Place, project: Path) -> None:
     """Give this project entries of its own for a source that counts in all projects."""
     here = [entry for entry in entries if _is_at(entry, place)]
-    paths_of = docs_sources.paths_of
-    own = [paths_of(_valid(entry)) for entry in here if _here(entry, project)]
-    # One with the paths of its own entry does not count here (for_project).
-    general = [
-        e for e in here if "projects" not in e and paths_of(_valid(e)) not in own
-    ]
+
+    def part(entry: dict[str, Any]) -> tuple[Any, ...]:
+        clean = _valid(entry)
+        where = docs_sources.where_of(clean, project, Path.home())
+        return docs_sources.plain_address(where), docs_sources.paths_of(clean)
+
+    own = [part(entry) for entry in here if _here(entry, project)]
+    # One with the place and paths of its own entry does not count here (for_project).
+    general = [e for e in here if "projects" not in e and part(e) not in own]
     entries += [{**entry, "projects": [str(project)]} for entry in general]
 
 
@@ -1947,7 +2063,7 @@ def _is_at(entry: dict[str, Any], place: Place) -> bool:
     with suppress(Problem):
         where = docs_sources.where_of(_valid(entry), place.base, Path.home())
         if not place.folder:
-            return bool(where == place.entry["location"].strip())
+            return _same_address(where, place.entry["location"])
         # In a linked worktree, its own folder is the one that the file means.
         here = docs_sources.where_of(place.entry, place.base, Path.home())
         folders = [os.path.realpath(folder) for folder in (here, place.folder)]
@@ -1962,6 +2078,20 @@ def _is_part(entry: dict[str, Any], part: dict[str, Any], place: Place) -> bool:
     return _same(entry, part)
 
 
+def _is_named(entry: dict[str, Any], args: argparse.Namespace, place: Place) -> bool:
+    """Whether a change without --use is about this entry of the source: one with a
+    version, or with a link to a branch or folder, is only about that."""
+    if args.use or "ref" not in place.entry:
+        return True
+    ref, paths = place.entry["ref"], [*docs_sources.paths_of(place.entry)]
+    clean = _valid(entry)
+    return any(
+        clean.get("ref") == branch
+        and (not inside or [*docs_sources.paths_of(clean)] == inside)
+        for branch, inside in ((ref, paths), *docs_sources._moved(ref, paths))
+    )
+
+
 def _apply(
     args: argparse.Namespace,
     place: Place,
@@ -1973,15 +2103,18 @@ def _apply(
     exceptions = [" ".join(text.split()) for text in args.exception]
     if args.use:
         return _apply_uses(args, place, old, config, start, exceptions)
-    if args.ref:
-        old = [entry for entry in old if _valid(entry).get("ref") == args.ref]
     if not old:
         raise Problem(f"it is not configured here yet: `{_look_again(args)}`")
     if args.point:
         raise Problem("--point needs --use, because it answers a point about that")
-    found = old
+    found = [entry for entry in old if _is_named(entry, args, place)]
+    if not found:
+        raise Problem(
+            "it is configured here, but not with this version and folder. Name one of "
+            f"`{command('list', *_in_repo(args))}`, or only the address for all of them"
+        )
     if exceptions:
-        found = [entry for entry in old if docs_sources.use_of(entry) == "rules"]
+        found = [entry for entry in found if docs_sources.use_of(entry) == "rules"]
         if not found:
             raise Problem("only a source with the use rules has exceptions")
     for entry in found:
@@ -1996,7 +2129,11 @@ def _look_again(args: argparse.Namespace) -> str:
 def _same_words(args: argparse.Namespace) -> list[str]:
     """The words that name the same source again."""
     words = [args.location, *(("--ref", args.ref) if args.ref else ())]
-    return [*words, *(("--repo", args.repo) if args.repo != "." else ())]
+    return [*words, *_in_repo(args)]
+
+
+def _in_repo(args: argparse.Namespace) -> list[str]:
+    return ["--repo", args.repo] if args.repo != "." else []
 
 
 def _apply_uses(
@@ -2048,27 +2185,31 @@ def _apply_uses(
             # Two versions can become one: what binds stays.
             for item in sorted(old, key=lambda e: docs_sources.use_of(e) != "rules"):
                 # A link to a folder of a branch has both in its address.
-                whole = _valid(item)
+                was, whole = dict(item), _valid(item)
                 keys = ("type", "location", "paths")
                 item |= {key: whole[key] for key in keys if key in whole}
                 item.pop("ref", None)
                 item.update({"ref": base["ref"]} if "ref" in base else {})
-                twin = next((e for e in moved if _is_part(item, e, place)), None)
+                twin = _twin(item, moved, place)
                 if twin is None:
                     moved.append(item)
                     continue
-                config.entries[:] = [e for e in config.entries if e is not item]
-                config.merged.append(item)
-                both = [*twin.get("exceptions", []), *item.get("exceptions", [])]
-                if both:  # the user decided each of them
-                    twin["exceptions"] = list(dict.fromkeys(both))
+                _merge(twin, item, was, config)
             old = moved
     elif args.point:
         raise Problem("--point answers a point about rules or a new version")
     changed = []
     for (use, _), part in zip(uses, parts, strict=True):
-        found = next((item for item in old if _is_part(item, part, place)), None)
-        if found is None:
+        same: list[dict[str, Any]] = []
+        # It can have several, such as one as a website and one as a repository.
+        for item in [e for e in old if _is_part(e, part, place)]:
+            if (_valid(item)["type"], part["type"]) == ("url", "git"):
+                item["type"] = "git"  # when it was saved, no repository answered there
+            if twin := _twin(item, same, place):
+                _merge(twin, item, dict(item), config)
+            else:
+                same.append(item)
+        if not same:
             # It can count here already, from the other file.
             like = [s for s in here if _is_part(s, part, place)]
             others = (*like, *old, *before)
@@ -2082,14 +2223,42 @@ def _apply_uses(
             found = {**part, "name": [*names, default_name(base)][0]}
             if about and not args.description:
                 found["description"] = about[0]
+            tokens = [s["auth_env"] for s in others if s.get("auth_env")]
+            if tokens and part["type"] == "url":  # only the name of the variable
+                found["auth_env"] = tokens[0]
             if like and like[0].get("exceptions"):
                 found["exceptions"] = like[0]["exceptions"]
             config.entries.append(found)
-        found["use"] = use
-        _forget(found, follows)
-        _describe(found, args, exceptions if use == "rules" else [])
-        changed.append(found)
+            same = [found]
+        for entry in same:
+            entry["use"] = use
+            _forget(entry, follows)
+            _describe(entry, args, exceptions if use == "rules" else [])
+        changed += same
     return changed
+
+
+def _twin(
+    entry: dict[str, Any], others: list[dict[str, Any]], place: Place
+) -> dict[str, Any] | None:
+    """The one of these that nobody can tell apart from this entry."""
+    location = _valid(entry)["location"]
+    for other in others:
+        same = place.folder or _same_address(_valid(other)["location"], location)
+        if same and _is_part(other, entry, place):
+            return other
+    return None
+
+
+def _merge(
+    twin: dict[str, Any], item: dict[str, Any], was: dict[str, Any], config: Config
+) -> None:
+    """Make one entry of two for the same part. `was` is the second one in the file."""
+    config.entries[:] = [e for e in config.entries if e is not item]
+    config.merged.append(was)
+    both = [*twin.get("exceptions", []), *item.get("exceptions", [])]
+    if both:  # the user decided each of them
+        twin["exceptions"] = list(dict.fromkeys(both))
 
 
 def _check_parts(
@@ -2142,22 +2311,32 @@ def _describe(
 
 
 def _check_names(place: Place, changed: list[dict[str, Any]], start: Path) -> None:
-    """Two sources with one name could not be told apart in a contract."""
+    """Two sources with one name could not be told apart in a contract. `remove` takes
+    small and capital letters as the same, so a new name differs in more than that."""
+    project = docs_sources.project_of(start)
+    sources = docs_sources.resolve_sources(start)["sources"]
+    items = _record_of(docs_sources._git_root(start)).items.items()
+    others = {s.get("name"): s["location"] for s in sources if not _is_at(s, place)}
+    mine = {s.get("name") for s in sources if _is_at(s, place)}
+    installed = {}
+    for key, about in items:
+        if _item_is_at(about, place, project):
+            mine.add(source_items.source_of(key))
+        else:
+            installed[source_items.source_of(key)] = about["location"]
     names = {entry.get("name") for entry in changed} - {None}
-    for source in docs_sources.resolve_sources(start)["sources"]:
-        if not _is_at(source, place) and source.get("name") in names:
+    new = {str(name).casefold() for name in names - mine}
+    for taken, location in others.items():
+        if taken and (taken in names or taken.casefold() in new):
             raise Problem(
-                f"the name {source['name']!r} belongs to {source['location']!r}; choose "
+                f"the name {taken!r} belongs to {location!r}; choose "
                 "another one with --name"
             )
-    project = docs_sources.project_of(start)
-    for key, about in _record_of(docs_sources._git_root(start)).items.items():
-        if source_items.source_of(key) in names and not _item_is_at(
-            about, place, project
-        ):
+    for taken, location in installed.items():
+        if taken in names or taken.casefold() in new:
             raise Problem(
-                f"the name {source_items.source_of(key)!r} belongs to what was installed "
-                f"from {quoted(about['location'])}; choose another one with --name"
+                f"the name {taken!r} belongs to what was installed "
+                f"from {quoted(location)}; choose another one with --name"
             )
 
 
@@ -2180,7 +2359,7 @@ def _show_added(
         for text in entry.get("exceptions", []):
             say(f"    exception: {text}")
         for source in resolved:
-            if _same(entry, _raw(source)):
+            if _is_at(source, place) and _is_part(source, entry, place):
                 if problem := source.get("problem"):
                     say(f"    problem: {problem}")
                 docs_sources.add_fetch_command(source, start, Path.home())
@@ -2194,11 +2373,17 @@ def _show_added(
     say("", "NEXT STEP:")
     number = 1
     same = [source for source in resolved if _is_at(source, place)]
+    named = []
     for entry in changed if args.all_projects else ():
         use, version = docs_sources.use_of(entry), _valid(entry).get("ref")
         here = [s for s in same if _is_part(s, entry, place)]
         known = [text for s in here for text in s.get("exceptions", [])]
-        missing = [t for t in entry.get("exceptions", []) if t not in known]
+        # `known` has each text as scripts show it: in one line, without backticks.
+        missing = [
+            text
+            for text in entry.get("exceptions", [])
+            if docs_sources._one_line(text) not in known
+        ]
         counts = use in [docs_sources.use_of(s) for s in here]
         if counts and missing and (args.exception or args.point):
             texts = shlex.join(x for text in missing for x in ("--exception", text))
@@ -2219,6 +2404,15 @@ def _show_added(
                     f"wants the same here? `{_add_command(args, wanted, use)}`"
                 )
                 number += 1
+                named.append(source)
+    versions = {_valid(entry).get("ref") for entry in changed}
+    for source in same if "replace" in _answers(args.point).values() else ():
+        if source.get("ref") not in versions and source not in named:
+            say(
+                f"  {number}. Another version of it still counts here, which the "
+                f"answer did not change: {_entry_line(args, source, start)}"
+            )
+            number += 1
     for kind, fetch in dict.fromkeys(commands):
         kept = " (in the background, it takes minutes)" if kind == "url" else ""
         # A command is printed as it is: `say` would change only what no address has.
@@ -2257,6 +2451,8 @@ def _source_name(
         if _item_is_at(about, place, project)
     ]
     sources = docs_sources.resolve_sources(start)["sources"]
+    # Entries at two versions can have two names.
+    sources.sort(key=lambda source: source.get("ref") != entry.get("ref"))
     known += [_slug(s["name"]) for s in sources if _is_at(s, place) and s.get("name")]
     if known and args.name and args.name not in known:
         raise Problem(f"this source has the name {known[0]!r} already")
@@ -2275,6 +2471,13 @@ def _check_all_read(names: list[str], state: dict[str, Any], again: str) -> None
         for folder in state.get("more_skills", [])
         if {folder, posixpath.basename(folder)} & {*names} - known
     ]
+    asked = [folder for folder in left if folder in (state["asked"] or [])]
+    if asked and len(state["skills"]) < MAX_SKILLS:
+        raise Problem(
+            f"the look could not read {quoted(f'{asked[0]}/SKILL.md')}, which is too "
+            f"large or broken. At most {MAX_TEXT} characters can be installed, so only "
+            "its author can correct it"
+        )
     if left:  # this look takes the place of the one before
         # A skill at the root is read with every look, and its path would mean all of them.
         paths = shlex.quote(",".join(sorted({*left, *read} - {"."}) or ["."]))
@@ -2644,7 +2847,10 @@ PYTHON_TEST_RE = re.compile(r"(?:.+/)?(?:test_[^/]*|[^/]*_test)\.py")
 # Tools that also read folders whose name begins with a dot, each tried: the files that
 # they would read in a skill, and the setting that leaves these out.
 READERS = {
-    "vitest": (TEST_RE, 'exclude: ["**/node_modules/**", "**/.prime/**"] in `test`'),
+    "vitest": (
+        TEST_RE,
+        'exclude: ["**/node_modules/**", "**/.prime/**"] in `test`',
+    ),
     "jest": (TEST_RE, r'testPathIgnorePatterns: ["/node_modules/", "/\\.prime/"]'),
     "playwright": (TEST_RE, 'testIgnore: ["**/.prime/**"]'),
     "knip": (
@@ -2685,7 +2891,7 @@ def _package_json(root: Path) -> dict[str, Any]:
 def _settings_of(tool: str, root: Path, ignores: bool = True) -> str:
     """What the settings files of the project say about this tool, and nothing else.
     Its list of ignored files alone does not say that it is used."""
-    read = scan()["_read"]
+    read = scan()["_uncommented"]
     texts = []
     name_re = re.compile(
         rf"\.?{tool}(?:rc|ignore|config)?(?:\.(?:config|workspace))?(?:\.\w+)?"
@@ -2694,9 +2900,9 @@ def _settings_of(tool: str, root: Path, ignores: bool = True) -> str:
         if not ignores and path.name.endswith("ignore"):
             continue
         if name_re.fullmatch(path.name) and path.is_file():
-            texts.append(read(path) or "")
+            texts.append(read(path))
     for name in ("pyproject.toml", "setup.cfg", "tox.ini"):
-        for part in re.split(r"(?m)^(?=\[)", read(root / name) or ""):
+        for part in re.split(r"(?m)^(?=\[)", read(root / name)):
             if re.match(rf"\[+(?:tool[.:])?{tool}\b", part):
                 texts.append(part)
     if own := _package_json(root).get("eslintConfig" if tool == "eslint" else tool):
@@ -2704,14 +2910,41 @@ def _settings_of(tool: str, root: Path, ignores: bool = True) -> str:
     return "\n".join(texts)
 
 
+def _targets(root: Path) -> list[str]:
+    """The lines that a Makefile or a justfile of the project runs or sets."""
+    kinds = scan()["TARGET_FILES"]
+    files = [name for name, (_, kind) in scan()["MANIFESTS"].items() if kind in kinds]
+    lines = [x for name in files for x in scan()["commands"](root / name).splitlines()]
+    return [line for line in lines if line[:1].isspace() or "=" in line]
+
+
+def _vitest_projects(root: Path, settings: str) -> str:
+    """The `projects` in these settings of Vitest, when one of them stands there itself
+    and takes over nothing from the settings around it. Since version 5 all of them do."""
+    package = _package_json(root)
+    sections = [package.get(name) for name in ("dependencies", "devDependencies")]
+    asked = [str(x.get("vitest", "")) for x in sections if isinstance(x, dict)]
+    version = re.search(r"\d+", " ".join(asked))
+    inline = re.search(r"\bprojects\s*:\s*\[[^\]{]*(?=\{)", settings)
+    if not inline or (version and int(version[0]) >= 5):
+        return ""
+    depth, end = 1, inline.end()
+    while depth and end < len(settings):
+        depth += {"[": 1, "]": -1}.get(settings[end], 0)
+        end += 1
+    projects = settings[inline.end() : end]
+    return "" if re.search(r"\bextends\s*:\s*true", projects) else projects
+
+
 def _readers(root: Path, names: Iterable[str]) -> list[str]:
     """The tools of the project that would read these files of a skill, each with its
     setting. One whose command or settings name .prime is left out."""
-    read = scan()["_read"]
+    read = scan()["_uncommented"]
     scripts = _package_json(root).get("scripts")
     checks = [
-        (read(root / "scripts/check") or "").splitlines(),
+        read(root / "scripts/check").splitlines(),
         [str(x) for x in scripts.values()] if isinstance(scripts, dict) else [],
+        _targets(root),
     ]
     found = []
     for tool, (kind, setting) in READERS.items():
@@ -2729,6 +2962,8 @@ def _readers(root: Path, names: Iterable[str]) -> list[str]:
         said = _settings_of(tool, root)
         said += _settings_of(more[tool], root) if tool in more else ""
         used = any(".prime" not in line for line in called) or (own and not called)
+        if tool == "vitest" and (alone := _vitest_projects(root, said)):
+            said, setting = alone, f"{setting}, also in each of its `projects`"
         if not used or ".prime" in said:
             continue
         if tool in DEFAULTS:
@@ -2940,7 +3175,11 @@ def _fresh_look(args: argparse.Namespace, place: Place, start: Path) -> dict[str
     except Problem:
         if is_nearby(place):  # only the user can name such an address
             raise
-        take_look(place, None, start)
+        before = os.umask(0o077)  # as for the command: what a look keeps is private
+        try:
+            take_look(place, None, start)
+        finally:
+            os.umask(before)
         return load_look(place, project, _look_again(args))
 
 
@@ -3037,11 +3276,11 @@ def add_components(args: argparse.Namespace, start: Path) -> int:
     folder = store_of(place, project)
     here = "" if start == root else start.relative_to(root).as_posix()
     into = args.into
-    if into is not None and into.strip("/.") != "":
-        if not (into := registry.inside(here, into)):
+    if into is not None:
+        # The root folder of the project is "", as a place outside of it is for `inside`.
+        at_root = posixpath.normpath(posixpath.join(here, into)) == "."
+        if not (into := registry.inside(here, into)) and not at_root:
             raise Problem("--into: name a folder inside the project")
-    elif into is not None:
-        into = here
     with _as_problem(), patience(FETCH_SECONDS):
         state = _fresh_look(args, place, start)
         source = _open_source(place, state, project)
@@ -3139,17 +3378,26 @@ def _place_of_code(args: argparse.Namespace, start: Path, root: Path) -> Path:
     if components.aliases_of(start, root)[0]:
         return start
     names, _ = scan()["list_files"](root, (root / ".git").exists())
-    found = [root / name.parent for name in names if name.name == "components.json"]
-    found = [place for place in found if place.is_relative_to(start)]
+    below = [name for name in names if (root / name.parent).is_relative_to(start)]
+    found = [root / name.parent for name in below if name.name == "components.json"]
+    why = "several folders of this repository have components of their own"
     if len(found) < 2:
-        return found[0] if found else start
+        if found or any((start / name).is_dir() for name in CODE_FOLDERS):
+            return found[0] if found else start
+        # The root of a repository with several packages is no place for code.
+        found = [root / name.parent for name in below if name.name in PACKAGES]
+        found = sorted({*found} - {start}, key=lambda place: (len(place.parts), place))
+        why = "this repository has packages, and nothing says which of them this is for"
+        if not found:
+            return start
     some = []
     for place in found[:5]:
         there = argparse.Namespace(**{**vars(args), "repo": str(place)})
         some.append(f"`{_same_command(there)}`")
+    more = f", and {len(found) - 5} more" if len(found) > 5 else ""
     raise Problem(
-        "several folders of this repository have components of their own. Which one does "
-        f"the task need? {'; '.join(some)}"
+        f"{why}. Which one does the task need? {'; '.join(some)}{more}. Or name the "
+        "folder that @/ stands for with --into"
     )
 
 
@@ -3179,9 +3427,11 @@ def _show_copied(
     root, code = places
     for component in result.components:
         if component.item:
-            files = len(component.new)
+            there = len(component.shared)
+            files = f"{len(component.new) - there} files"
+            files += f", {there} were there already" if there else ""
             say(
-                f"Copied the component {component.name}: {files} files "
+                f"Copied the component {component.name}: {files} "
                 f"({_describe_item(component.item.key, component.item.about)})"
             )
     files = {path for item in result.items for path in item.files}
@@ -3306,9 +3556,22 @@ def _entry_words(args: argparse.Namespace, source: dict[str, Any]) -> list[str]:
     return [*words, *(["--repo", args.repo] if args.repo != "." else [])]
 
 
-def _is_meant(source: dict[str, Any], words: str, start: Path, base: Path) -> bool:
-    names = {source["label"].casefold(), source.get("name", source["label"]).casefold()}
-    if words.casefold() in names or words.strip() == source["location"].strip():
+def _names_of(source: dict[str, Any]) -> set[str]:
+    return {source["label"], source.get("name", source["label"])}
+
+
+def _called(words: str, names: Iterable[str]) -> set[str]:
+    """Those of these names that the words mean: older versions allowed two that differ
+    only in small and capital letters."""
+    words, names = words.strip(), {*names}
+    alike = {name for name in names if name.casefold() == words.casefold()}
+    return {words} & names or alike
+
+
+def _is_meant(
+    source: dict[str, Any], words: str, names: set[str], start: Path, base: Path
+) -> bool:
+    if names & _names_of(source) or words.strip() == source["location"].strip():
         return True
     with suppress(Problem):
         place = find_place(words, None, start, base)
@@ -3318,17 +3581,104 @@ def _is_meant(source: dict[str, Any], words: str, start: Path, base: Path) -> bo
     return False
 
 
+def _place_of(source: dict[str, Any], base: Path) -> Place:
+    folder = Path(source["path"]) if "path" in source else None
+    return Place(_raw(source), folder, base=base)
+
+
+def _entry_line(args: argparse.Namespace, source: dict[str, Any], start: Path) -> str:
+    """An entry that counts here: which one, in which file, and how to take it out."""
+    result = docs_sources.resolve_sources(start)
+    file, project = Path(str(result["config_path"])), docs_sources.project_of(start)
+    shared, more = Path.home() / docs_sources.CONFIG, []
+    if result["scope"] == "global" or source.get("scope") == "global":
+        file, place = shared, _place_of(source, project)
+        general = (e for e in _entries(Path.home()) if "projects" not in e)
+        if any(_is_at(e, place) and _is_part(e, source, place) for e in general):
+            more = ["--all-projects"]
+    name, parts = source["label"], ""
+    if sum(name in _names_of(s) for s in result["sources"]) > 1:
+        name = str(source.get("path", source["location"]))
+        more = ["--ref", source.get("ref", "HEAD"), *more]
+        here = [s for s in result["sources"] if s.get("ref") == source.get("ref")]
+        if sum(_is_at(s, _place_of(source, project)) for s in here) > 1:
+            parts = ", with the other parts of this version"
+    version = f" at {source['ref']}" if "ref" in source else ""
+    paths = f", only {', '.join(source['paths'])}" if "paths" in source else ""
+    return (
+        f"{source['label']}{version}{paths}, {docs_sources.use_of(source)}, in {file}. "
+        f"To take it out{parts}: `{command('remove', name, *_in_repo(args), *more)}`"
+    )
+
+
+def _say_carried_out(
+    args: argparse.Namespace, left: list[dict[str, Any]], start: Path
+) -> None:
+    """For --apply with nothing left in the record. Only a plan can name an entry, and
+    nobody can tell whether the approved one did: another file can count here now."""
+    say(
+        "Nothing was changed: nothing of this plan is left in the record. Does this "
+        "repeat a removal that was stopped? Then that is carried out."
+    )
+    for source in left:
+        say(f"  Still there: {_entry_line(args, source, start)}")
+    if left:
+        say(
+            "",
+            "NEXT STEP: did the approved plan say that this entry goes too? Then run "
+            "its command now. Otherwise ask the user first",
+        )
+
+
 def remove(args: argparse.Namespace, start: Path) -> int:
     project = docs_sources.project_of(start)
     path, folder = config_of(start)
     result = docs_sources.resolve_sources(start)
     if result["errors"]:
         raise Problem("; ".join(result["errors"]))
+    if args.ref and (args.skill or args.component):
+        raise Problem("--ref names an entry; what was installed has only one version")
     root = docs_sources._git_root(start)
     record = source_items.load(root)
-    meant = [s for s in result["sources"] if _is_meant(s, args.name, start, folder)]
+    names = _called(args.name, {n for s in result["sources"] for n in _names_of(s)})
+    meant = [
+        source
+        for source in result["sources"]
+        if _is_meant(source, args.name, names, start, folder)
+    ]
+    places = {str(s.get("path", s["location"])) for s in meant}
+    apart = any(not _is_at(s, _place_of(meant[0], folder)) for s in meant[1:])
+    # What was installed can come from another source with this name.
+    if meant and not (args.ref or args.skill or args.component):
+        called = _called(args.name, map(source_items.source_of, record.items))
+        for key, about in record.items.items():
+            known = [_place_of(s, folder) for s in meant]
+            if source_items.source_of(key) in called and not any(
+                _item_is_at(about, place, project) for place in known
+            ):
+                where = about["location"]
+                if where.startswith(".."):  # from the main checkout, not from here
+                    where = os.path.normpath(project / where)
+                places.add(where)
+                apart = True
+    if apart:
+        raise Problem(
+            f"{len(places)} sources have the name {args.name!r}. Name the address "
+            f"instead: {listed(sorted(places))}"
+        )
+    versions = [source.get("ref", "HEAD") for source in meant]
+    if args.ref:
+        meant = [s for s in meant if s.get("ref", "HEAD") == args.ref]
+        if not meant and not args.apply:
+            raise Problem(
+                f"no entry of {args.name!r} has the version {args.ref!r}; there is: "
+                f"{listed(sorted({*versions})) or 'none'}"
+            )
     left = [s for s in result["sources"] if s not in meant]
-    keys = _items_meant(args.name, record, (meant, left), start, folder)
+    keys = _items_meant(args, record, (meant, left), start, folder)
+    if args.apply and not keys:
+        _say_carried_out(args, [] if args.skill or args.component else meant, start)
+        return 0
     if not meant and not keys:
         names = {s.get("name", s["label"]) for s in result["sources"]}
         names |= {source_items.source_of(key) for key in record.items}
@@ -3344,24 +3694,29 @@ def remove(args: argparse.Namespace, start: Path) -> int:
             f"there is no source {args.name!r}; there is: {some}{''.join(hint)}"
         )
     if args.skill or args.component:
-        wanted_items = []
+        wanted_items, missing = [], []
         for kind, asked, name_of in (
             ("skill", args.skill, source_items.skill_of),
             ("component", args.component, source_items.component_of),
         ):
             have = {name_of(key): key for key in keys if name_of(key)}
-            for name in asked:
-                if name not in have:
-                    raise Problem(
-                        f"no {kind} {quoted(name, 64)} was installed from it; there is: "
-                        f"{listed(list(have)) or 'none'}"
-                    )
-                wanted_items.append(have[name])
+            wanted_items += [have[name] for name in asked if name in have]
+            missing += [
+                f"no {kind} {quoted(name, 64)} was installed from it; there is: "
+                f"{listed(list(have)) or 'none'}"
+                for name in asked
+                if name not in have
+            ]
+        if args.apply and not wanted_items:
+            _say_carried_out(args, [], start)
+            return 0
+        if missing:
+            raise Problem(missing[0])
         _take_out(args, root, list(dict.fromkeys(wanted_items)), [])
         return 0
 
     def key(source: dict[str, Any]) -> tuple[Any, ...]:
-        where = source.get("path", source["location"].strip())
+        where = docs_sources.plain_address(source.get("path", source["location"]))
         return where, docs_sources.paths_of(source), source.get("ref")
 
     wanted = [key(source) for source in meant]
@@ -3370,6 +3725,7 @@ def remove(args: argparse.Namespace, start: Path) -> int:
     def key_of(entry: dict[str, Any], base: Path) -> tuple[Any, ...]:
         clean = _valid(entry)
         where = docs_sources.where_of(clean, base, Path.home())
+        where = docs_sources.plain_address(where)
         return where, docs_sources.paths_of(clean), clean.get("ref")
 
     own = [key_of(e, project) for e in _entries(Path.home()) if _here(e, project)]
@@ -3393,16 +3749,18 @@ def remove(args: argparse.Namespace, start: Path) -> int:
     if general and not args.all_projects:
         # Without its own entry, this project would follow the one for all again.
         only = [f"`{_add_command(args, s, 'reference')}`" for s in meant]
+        some = f", take out only one version (--ref, one of {listed(versions)})"
+        some = some if len({*versions}) > 1 and not args.ref else ""
         raise Problem(
             "it counts in all projects of the user, so nothing was removed. Ask the "
             "user: remove it everywhere (the same command with --all-projects; skills "
-            "that other projects installed from it stay there), or keep "
+            f"that other projects installed from it stay there){some}, or keep "
             f"it here only to look things up ({', '.join(only)})?"
         )
     # When a run was killed after this, nothing is left to plan, only the entries.
     if keys and not _take_out(args, root, keys, meant):
         return 0
-    # Without an entry, a look left its folder. The cleaner finds that of another --ref.
+    # Without an entry, a look left its folder.
     for item in keys:
         location = record.items[item]["location"]
         local = location.startswith("..")
@@ -3420,17 +3778,36 @@ def remove(args: argparse.Namespace, start: Path) -> int:
         if not file.exists():
             continue
         with opened(file, inside) as config:
-            if inside is None and not args.all_projects:
-                _split_project(config.entries, project)
+            before = len(gone)
             for entry in list(config.entries):
                 mine = inside is not None or _here(entry, project)
-                if (mine or args.all_projects) and goes(entry, inside or project):
+                if not (mine or args.all_projects) or not goes(
+                    entry, inside or project
+                ):
+                    continue
+                gone.append(dict(entry))
+                others = [] if args.all_projects else _other_projects(entry, project)
+                if inside is None and others:
+                    entry["projects"] = others
+                else:
                     config.entries.remove(entry)
-                    gone.append(entry)
-            config.save()
+            if len(gone) > before:
+                config.save()
     for entry in gone:
         about = {k: v for k, v in entry.items() if k != "projects"}
         say(f"Removed: {json.dumps(about, ensure_ascii=False)}")
+    places = [_place_of(source, folder) for source in meant]
+    for source in docs_sources.resolve_sources(start)["sources"]:
+        if key(source) not in counting:
+            line = _entry_line(args, source, start)
+            say(f"Counts here now, and did not before: {line}")
+        elif any(_is_at(source, place) for place in places):
+            say(f"Still there: {_entry_line(args, source, start)}")
+    for entry in _entries(Path.home()) if args.all_projects else ():
+        if "projects" in entry and not _here(entry, project):
+            if any(_is_at(entry, place) for place in places):
+                about = json.dumps(entry, ensure_ascii=False)
+                say(f"Still there for other projects, in {shared}: {about}")
     if args.all_projects:
         say(
             "Skills that other projects installed from it stay there. Tell the user; in "
@@ -3442,12 +3819,12 @@ def remove(args: argparse.Namespace, start: Path) -> int:
 
 def _remove_command(args: argparse.Namespace, key: str) -> str:
     option, _, name = key.partition("/")[2].partition(":")
-    more = ["--repo", args.repo] if args.repo != "." else []
-    return command("remove", source_items.source_of(key), f"--{option}", name, *more)
+    words = [source_items.source_of(key), f"--{option}", name, *_in_repo(args)]
+    return command("remove", *words)
 
 
 def _items_meant(
-    words: str,
+    args: argparse.Namespace,
     record: source_items.Record,
     sources: tuple[list[dict[str, Any]], list[dict[str, Any]]],
     start: Path,
@@ -3456,18 +3833,16 @@ def _items_meant(
     """What was installed from the source with this name or address. With only one of
     its entries, it goes when no other entry of the source stays."""
     project = docs_sources.project_of(start)
-
-    def places(sources: list[dict[str, Any]]) -> list[Place]:
-        folders = [Path(s["path"]) if "path" in s else None for s in sources]
-        return [Place(_raw(s), f) for s, f in zip(sources, folders, strict=True)]
-
-    named, left = places(sources[0]), places(sources[1])
+    named, left = ([_place_of(s, base) for s in some] for some in sources)
     address: list[Place] = []
-    with suppress(Problem):
-        address = [find_place(words, None, start, base)]
+    names: set[str] = set()
+    if not args.ref:  # that is only one of its entries
+        names = _called(args.name, map(source_items.source_of, record.items))
+        with suppress(Problem):
+            address = [find_place(args.name, None, start, base)]
     found = []
     for key, about in record.items.items():
-        by_name = source_items.source_of(key).casefold() == words.strip().casefold()
+        by_name = source_items.source_of(key) in names
         gone = any(_item_is_at(about, place, project) for place in named)
         stays = any(_item_is_at(about, place, project) for place in left)
         direct = any(_item_is_at(about, place, project) for place in address)
@@ -3491,14 +3866,14 @@ def _take_out(
             plan = source_items.plan_removal(root, keys, keep)
             if plan.digest != args.apply:
                 raise Problem("the project changed just now; make the plan again")
-            late = source_items.take_out(root, plan)
-        gone = sum(fate == "delete" for fate in plan.fates.values()) - len(late)
+            plan.fates |= source_items.take_out(root, plan)
+        gone = sum(fate == "delete" for fate in plan.fates.values())
         say(f"Removed {listed(keys)}: {gone} files deleted")
         kept = {p: f for p, f in plan.fates.items() if f.startswith("kept")}
-        for path in (*kept, *late):
-            say(f"  {kept.get(path, 'kept, changed here')}: {quoted(path)}")
+        for path, fate in kept.items():
+            say(f"  {fate}: {quoted(path)}")
         if skills:
-            _say_after_skills(root, plan, skills, [*kept, *late])
+            _say_after_skills(root, plan, skills, [*kept])
         if len(skills) < len(keys):
             _say_after_components(root, plan, before, keys, keep)
         return True
@@ -3508,7 +3883,9 @@ def _take_out(
     for path in source_items.others_in(root, plan, keys):
         say(f"  kept, not from the source: {quoted(path)}")
     for source in entries:
-        say(f"  its entry goes too: {source['label']}, {docs_sources.use_of(source)}")
+        use = docs_sources.use_of(source)
+        version = f" at {source['ref']}" if "ref" in source else ""
+        say(f"  its entry goes too: {source['label']}{version}, {use}")
     uses = _lines_that_use(root, plan)
     if uses:
         say(f"  STILL USED, by a search for imports and paths: {len(uses)} lines")
@@ -3520,7 +3897,8 @@ def _take_out(
             "this is not the plan that was approved: the files or the record changed. "
             "Show the user what is different and ask again"
         )
-    words = ["remove", args.name, *(["--repo", args.repo] if args.repo != "." else [])]
+    words = ["remove", args.name, *_in_repo(args)]
+    words += ["--ref", args.ref] if args.ref else []
     words += [word for name in args.skill for word in ("--skill", name)]
     words += [word for name in args.component for word in ("--component", name)]
     words += ["--all-projects"] if args.all_projects else []
@@ -3545,8 +3923,8 @@ def _take_out(
             "",
             f"NEXT STEP: ask the user, because Git has no copy of "
             f"{listed(list(map(quoted, loose)), 4)}: only the source could bring it back, at "
-            "the commit of the record. Nothing in the project uses it. Two ways, the first is "
-            "recommended:",
+            "the commit of the record. The search found no use of it in the project. Two "
+            "ways, the first is recommended:",
             f"  1. Delete: `{go}`",
             f"  2. {keep_them}",
         )
@@ -3566,10 +3944,13 @@ def _lines_that_use(root: Path, plan: source_items.Plan) -> list[str]:
         for path, fate in plan.fates.items()
         if fate == "delete" and not path.startswith(f"{source_items.AGENT}/")
     ]
-    if not gone:
-        return []
+    return _lines_with(root, gone) if gone else []
+
+
+def _lines_with(root: Path, paths: list[str]) -> list[str]:
+    """The lines of the project that import these files or name them."""
     files, _ = scan()["list_files"](root, (root / ".git").exists())
-    return components.uses_of(root, [path.as_posix() for path in files], gone)
+    return components.uses_of(root, [path.as_posix() for path in files], paths)
 
 
 def _not_in_git(root: Path, paths: list[str]) -> list[str]:
@@ -3581,7 +3962,15 @@ def _not_in_git(root: Path, paths: list[str]) -> list[str]:
     with suppress(Problem):
         listed_ = _git(root, "status", "--porcelain", "-z", "--ignored", "--", *paths)
         rows = [row[3:] for row in listed_.split("\0") if row]
-        return [p for p in paths if any(p == r or p.startswith(r) for r in rows if r)]
+        # `status` is silent about new files when the project's settings say so, and
+        # about a file with a mark such as skip-worktree.
+        known = _git(root, "ls-files", "-v", "-z", "--", *paths).split("\0")
+        return [
+            p
+            for p in paths
+            if f"H {p}" not in known
+            or any(p == r or p.startswith(r) for r in rows if r)
+        ]
     return paths
 
 
@@ -3624,9 +4013,13 @@ def _say_after_components(
             else ""
         )
         gone = shlex.join(["rm", "--", *(str(root / path) for path in changed)])
+        if uses := _lines_with(root, changed):
+            say(f"  STILL USED, what was changed here and stays: {len(uses)} lines")
+            say(*(f"    {line}" for line in uses[: components.MAX_USES]))
         say(
             "  The files that were changed here are the project's own code now."
-            f"{only} Does the user want them gone too? Then `{gone}`"
+            f"{only} Does the user want them gone too? "
+            f"{'Replace these uses first, then' if uses else 'Then'} `{gone}`"
         )
         if texts := [
             p for p, f in plan.fates.items() if f == source_items.LICENSE_STAYS
@@ -3666,8 +4059,20 @@ def _drop_copies(
     cache = Path(docs_sources.copy_folder(Path.home(), "x")).parent
     folders = {Path(s["copy"]) for s in sources if s.get("copy") not in used | {None}}
     for source in sources if looks else ():
-        folder = Path(source["path"]) if "path" in source else None
-        folders.add(store_of(Place(_raw(source), folder), project))
+        folders.add(store_of(_place_of(source, project), project))
+
+    def where(source: dict[str, Any]) -> str:
+        return str(source.get("path", source["location"]))
+
+    # Those of a look with --ref or a link, when no entry of the source is left.
+    gone = [where(s) for s in sources]
+    gone = [w for w in gone if not any(_same_address(w, where(s)) for s in left)]
+    for file in cache.glob("*/.git/look.json") if looks and gone else ():
+        with suppress(OSError, ValueError, KeyError, TypeError):  # of an older version
+            state = json.loads(file.read_text(encoding="utf-8"))
+            mine = state["project"] == str(project)
+            if mine and any(_same_address(state["where"], w) for w in gone):
+                folders.add(file.parents[1])
     for folder in sorted(folders):
         if folder.parent != cache or folder.is_symlink() or not folder.is_dir():
             continue
@@ -3684,7 +4089,7 @@ def _drop_copies(
                 _git(folder, "config", "--local", "--remove-section", section)
             say(f"Kept the copy {folder}: another project uses it")
         else:
-            shutil.rmtree(folder)
+            docs_search.delete(folder)
             say(f"Deleted the copy {folder}")
 
 
@@ -3721,6 +4126,10 @@ def main(argv: list[str] | None = None) -> int:
     options["add"].add_argument("--name", help="Short name for reports")
     options["add"].add_argument("--description", help="What is in it, when to read it")
     options["remove"].add_argument("name", help="Name or address of the source")
+    options["remove"].add_argument(
+        "--ref",
+        help="Only the entry at this version; HEAD is the one without a version",
+    )
     options["add"].add_argument(
         "--copy",
         action="append",

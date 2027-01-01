@@ -340,6 +340,11 @@ class ValidationTests(unittest.TestCase):
         data["issue"] = "owner/repo#12"
         self.assertEqual(contract.parse_contract(data), data)
 
+    def test_a_contract_that_is_nested_too_deep_raises(self):
+        for text in ("[" * 100_000, f"[{'9' * 5000}]"):
+            with self.assertRaisesRegex(contract.ContractError, "invalid JSON in x"):
+                contract._load_text(text, "x")
+
     def test_invalid_contracts_raise(self):
         def with_(**changes):
             data = self.valid()
@@ -607,7 +612,9 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(
             contract.resolve_name(names, f".prime/agent/contracts/{names[0]}"), names[0]
         )
-        for ref in ("nope", "in", "missing.json"):
+        # A slug with the ending of its file is no file of another name.
+        self.assertEqual(contract.resolve_name(names, "login.json"), names[1])
+        for ref in ("nope", "in", "missing.json", "2026-12-09-login.json"):
             with self.subTest(ref=ref), self.assertRaises(contract.ContractError):
                 contract.resolve_name(names, ref)
         with self.assertRaisesRegex(contract.ContractError, "ambiguous"):
@@ -618,6 +625,26 @@ class NewAddSetTests(Base):
     def setUp(self):
         super().setUp()
         init_repo(self.repo)
+
+    def test_one_criterion_asks_for_the_other_parts_of_the_request(self):
+        said = "This form is for a request with one part."
+        out = self.here("new", "demo", "--title", "T", "--criterion", "a")[1]
+        self.assertIn(said, out)
+        self.assertIn("contract.py add demo --from -`", out)
+        # The command that it names makes the contract one with all parts.
+        part = {"for": "r1", "text": "b works", "check": "make b"}
+        plan = {"request": ["do b"], "criteria": [part]}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(plan))):
+            code, out, err = self.here("add", "demo", "--from", "-")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn(said, out)
+        self.set("demo", "c1", "passed")
+        self.assertEqual(self.report()["open"], ["c2"])
+        self.set("demo", "c2", "passed")
+        self.assertTrue(self.report()["ok"])
+        # Who names several has thought of the parts.
+        more = ("--criterion", "a", "--criterion", "b")
+        self.assertNotIn(said, self.here("new", "two", "--title", "T", *more)[1])
 
     def test_new_writes_date_prefixed_contract(self):
         path = self.new("demo", "behavior works", "tests pass")
@@ -2239,6 +2266,27 @@ class EnvironmentFileTests(Base):
         self.write(f"{folder}/Dockerfile", "FROM ours\n")
         self.assertIn("c3 was stated", "\n".join(self.report("own")["warnings"]))
 
+    def test_a_removed_skill_does_not_say_what_it_runs_on_either(self):
+        folder = self.install({"Dockerfile": "FROM x\n"})
+        self.write("compose.yaml", "services: {}\n")
+        commit_all(self.repo)
+        self.start()
+        (self.repo / folder / "Dockerfile").unlink()
+        (self.repo / ".prime/agent/project-sources.json").unlink()
+        self.assertEqual(self.report()["gaps"], [])
+        (self.repo / "compose.yaml").unlink()
+        self.assertIn("compose.yaml changed, but not ENV", self.report()["gaps"][0])
+
+    def test_a_removed_skill_does_not_say_what_it_runs_on(self):
+        folder = self.install({"Dockerfile": "FROM x\n", "page.html": "<h1>x</h1>\n"})
+        commit_all(self.repo)
+        self.start()
+        shutil.rmtree(self.repo / folder)
+        (self.repo / ".prime/agent/project-sources.json").unlink()
+        self.assertEqual(self.report()["gaps"], [])
+        git(self.repo, "add", "-A")
+        self.assertEqual(self.report("demo", "--staged")["gaps"], [])
+
     def test_staged_looks_only_at_the_staged_files(self):
         self.start()
         git(self.repo, "add", contract.CONTRACTS_DIR)
@@ -2585,6 +2633,26 @@ class LookTests(Base):
         self.assertEqual(self.gaps("--staged"), [])
         self.edit("ours", f"{folder}/B.tsx")
         self.assertTrue(self.gaps()[0].startswith(f"{folder}/B.tsx changed, but"))
+
+    def test_a_skill_that_is_removed_is_no_interface_of_the_project(self):
+        record = ".prime/agent/project-sources.json"
+        folder = self.install({"B.tsx": "export const B = () => <p>b</p>\n"})
+        self.write("src/Own.tsx", "export const Own = () => <p>o</p>\n")
+        commit_all(self.repo)
+        self.set("demo", "c2", "passed")
+        for left in ({"version": 1, "items": {}, "files": {}}, None):
+            with self.subTest(left=left):
+                (self.repo / folder / "B.tsx").unlink(missing_ok=True)
+                if left is None:
+                    (self.repo / record).unlink()
+                else:
+                    self.write(record, json.dumps(left))
+                self.assertEqual(self.gaps(), [])
+                git(self.repo, "add", "-A")
+                self.assertEqual(self.gaps("--staged"), [])
+        # A page of the project that goes still asks for a look.
+        (self.repo / "src/Own.tsx").unlink()
+        self.assertTrue(self.gaps()[0].startswith("src/Own.tsx changed, but"))
 
     def test_a_project_can_switch_it_off(self):
         self.edit("one")

@@ -163,6 +163,9 @@ def _trusted_open(
                         sticky_needs_protected_child = False
                 elif sticky_needs_protected_child:
                     raise VersionError("sticky ancestor lacks a protected subtree")
+            except VersionError as exc:
+                os.close(child)
+                raise VersionError(f"/{'/'.join(traversed)}: {exc}") from exc
             except BaseException:
                 os.close(child)
                 raise
@@ -189,14 +192,14 @@ def _binary_header(path, *, mount_anchor=None):
                 _runtime_mount(fd, reader)
                 current = os.fstat(reader)
                 if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                    raise VersionError("prime-agent executable changed while opening")
+                    raise VersionError("executable changed while opening")
                 return os.read(reader, 16)
             finally:
                 os.close(reader)
         finally:
             os.close(fd)
     except OSError as exc:
-        raise VersionError("cannot safely inspect prime-agent executable") from exc
+        raise VersionError(f"cannot safely inspect {path}") from exc
 
 
 def _native_binary(path):
@@ -243,25 +246,33 @@ def trusted_launcher(name="prime-agent"):
             os.stat(os.path.join(directory, name), follow_symlinks=False)
         except OSError:
             continue
-        try:
-            fd = _trusted_open(directory, directory=True)
-        except OSError as exc:
-            raise VersionError("cannot safely inspect PATH directory") from exc
+        candidate = os.path.join(directory, name)
         try:
             try:
-                os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
+                fd = _trusted_open(directory, directory=True)
             except OSError as exc:
-                raise VersionError("cannot safely inspect PATH candidate") from exc
-            candidate = os.path.join(directory, name)
-            if name == "prime-agent":
-                _native_binary(candidate)
-            elif not _binary_header(candidate).startswith(b"\x7fELF"):
-                raise VersionError("unsupported uv executable layout")
-            return candidate
-        finally:
-            os.close(fd)
+                raise VersionError("cannot safely inspect PATH directory") from exc
+            try:
+                try:
+                    os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise VersionError("cannot safely inspect PATH candidate") from exc
+                if name == "prime-agent":
+                    _native_binary(candidate)
+                elif not _binary_header(candidate).startswith(b"\x7fELF"):
+                    raise VersionError("unsupported uv executable layout")
+                return candidate
+            finally:
+                os.close(fd)
+        except VersionError as exc:
+            raise VersionError(
+                f"cannot use {candidate} ({exc}); setup needs the program itself, not "
+                "a link, and only you or root may be able to change it and its "
+                f"folders. Put such a {name} first on PATH or remove this one, then "
+                "run setup again"
+            ) from exc
     return None
 
 
@@ -509,7 +520,9 @@ def check_version(binary=None):
         binary = _native_binary(binary)
     code, result = _query_version(binary, "prime-agent")
     if code or not re.fullmatch(rb"(?:prime-agent\s+)?0\.10\.10\s*", result):
-        raise VersionError("prime-agent version is not supported; expected 0.10.10")
+        raise VersionError(
+            f"{binary} is not prime-agent 0.10.10, which this setup needs"
+        )
     return "0.10.10"
 
 
@@ -524,5 +537,6 @@ def check_uv(binary, *, pinned=False):
         result,
     )
     if code or match is None or (pinned and match.group(1) != b"0.14.0"):
-        raise VersionError("uv version is invalid or does not match the pinned release")
+        need = " 0.14.0, which this setup needs" if pinned else ""
+        raise VersionError(f"{binary} does not say that it is uv{need}")
     return match.group(1).decode("ascii")

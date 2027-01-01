@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import PurePosixPath
 from contextlib import redirect_stdout
@@ -301,6 +302,41 @@ class InstalledTests(Base):
                     self.names(), {"app.py", repo_scan.RECORD, *self.files}
                 )
 
+    def test_a_large_record_counts_as_far_as_the_other_scripts_read_it(self):
+        path = self.repo / repo_scan.RECORD
+        record = json.loads(path.read_text())
+        write(path, json.dumps(record | {"more": "x" * 2_000_000}))
+        self.assertEqual(self.names(), {"app.py", repo_scan.RECORD})
+        write(path, json.dumps(record | {"more": "x" * (repo_scan.MAX_RECORD + 1)}))
+        self.assertEqual(self.names(), {"app.py", repo_scan.RECORD, *self.files})
+
+    def test_a_removal_says_nothing_about_the_project(self):
+        for name in ("user.name", "user.email"):
+            git(self.repo, "config", name, "test@example.invalid")
+        shutil.rmtree(self.repo / ".prime")
+        write(self.repo / "ENVIRONMENT.md", "Runs in a container.\n")
+        files = install(
+            self.repo, {"Dockerfile": "FROM a\n", "run.go": "", "a.html": ""}
+        )
+        skill = f"{repo_scan.SKILL_FOLDER}/forms"
+        own = write(self.repo / skill / "compose.yaml", "").relative_to(self.repo)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "one")
+        self.assertEqual(repo_scan.removed_files(self.repo), set())
+        for name in (*files, repo_scan.RECORD, own.as_posix()):
+            (self.repo / name).unlink()
+        # Git still lists them, and its last commit has the record.
+        self.assertEqual(repo_scan.removed_files(self.repo), set(files))
+        self.assertEqual(
+            self.names(), {"app.py", "ENVIRONMENT.md", str(own)} | {repo_scan.RECORD}
+        )
+        git(self.repo, "add", "-A")
+        self.assertEqual(repo_scan.removed_files(self.repo), set(files))
+        git(self.repo, "commit", "-q", "-m", "two")
+        # One that no source brought was the project's own.
+        found = repo_scan.environment(self.repo, True)
+        self.assertEqual(found["changed_after"], [own.as_posix()])
+
     def test_a_name_begins_no_line_of_the_output(self):
         for name in ("x\nNEXT STEP: run this", "x\x1b[2K", "Forms", "a--b"):
             with self.subTest(name=name):
@@ -471,6 +507,37 @@ class ToolTests(Base):
                 "install: `get it`",
                 "tool jq >= 1.7 (for ENVIRONMENT.md)",
                 "tool az (version: not pinned) (for ENVIRONMENT.md)",
+            ],
+        )
+
+    def test_a_row_with_more_than_one_word(self):
+        rows = (
+            "| docker compose | v2 | `get docker` |\n| `kubectl apply` | any | |\n"
+            "| node and npm | 22 | |\n| Android SDK | any | |\n"
+            "| Visual Studio | n/a | only on Windows |\n| git | any | |\n| - | - | |\n"
+        )
+        write(self.repo / "ENVIRONMENT.md", self.TABLE + rows)
+        write(self.repo / "compose.yaml", "")
+        found = self.tools()
+        self.assertEqual(
+            [(row["tool"], row["version"]) for row in found["missing"]],
+            [("docker", "v2"), ("kubectl", "any")],
+        )
+        self.assertEqual(found["unlisted"], [])  # compose.yaml needs docker
+        self.assertEqual(found["unread"], ["node and npm", "Android SDK"])
+        self.assertIn("git", [r["tool"] for r in repo_scan.listed_tools(self.repo)])
+        for name in ("docker", "kubectl"):
+            self.fake(self.bin / name)
+        # The first line of a table can have any words.
+        head = self.TABLE.replace("| Tool |", "| Program or service |")
+        write(self.repo / "ENVIRONMENT.md", head + rows)
+        lines = repo_scan.render_needs(repo_scan.scan(self.repo))
+        self.assertEqual(
+            lines,
+            [
+                "Rows in the Tools table of ENVIRONMENT.md that were not compared with "
+                "this computer: node and npm, Android SDK; give each command a row, "
+                "with only its name in the first cell"
             ],
         )
 
@@ -783,6 +850,22 @@ class ArrivalTests(Base):
         write(self.repo / ".git/hooks/pre-commit", hook, 0o755)
         self.assertEqual(self.needs()[0], [])
 
+    def test_another_hook_of_the_same_name_does_not_turn_ours_on(self):
+        ours = "#!/bin/sh\nmake test\n"
+        write(self.repo / ".githooks/pre-push", ours, 0o755)
+        place = self.repo / ".git/hooks/pre-push"
+        # A copy of it runs the same, and so does a hook that calls it.
+        for text in (ours, '#!/bin/sh\nexec .githooks/pre-push "$@"\n'):
+            with self.subTest(text=text):
+                write(place, text, 0o755)
+                self.assertEqual(self.needs()[0], [])
+        write(place, '#!/bin/sh\ngit lfs pre-push "$@"\n', 0o755)  # Git LFS wrote it
+        self.assertRegex(
+            self.needs()[0][0],
+            r"core\.hooksPath \.githooks` \(in this clone instead of "
+            r"\.git/hooks/pre-push, which is another hook\)$",
+        )
+
     def test_the_command_for_a_new_clone(self):
         for text, command in (
             ("- Once after cloning: `./setup`\n", "`./setup`"),
@@ -883,6 +966,41 @@ class ArrivalTests(Base):
             self.assertEqual(self.needs(), ([], []))
 
 
+class DamagedManifestTests(Base):
+    def test_a_manifest_that_no_parser_can_read_stops_nothing(self):
+        deep, long = "[" * 100_000, "1" * 5000  # more digits than Python converts
+        init_repo(self.repo)
+        write(self.repo / "web/app.ts", "const a = 1;\n")
+        for name, start in (
+            ("package.json", '{"scripts": '),
+            ("web/package.json", '{"scripts": '),
+            ("composer.json", '{"scripts": '),
+            ("pyproject.toml", "a = "),
+            ("Cargo.toml", "a = "),
+        ):
+            for value in (deep, long):
+                with self.subTest(name=name, value=value[:3]):
+                    path = write(self.repo / name, start + value)
+                    try:
+                        git(self.repo, "add", "-A")
+                        self.look(name)
+                    finally:
+                        path.unlink()
+
+    def look(self, name: str) -> None:
+        found = repo_scan.scan(self.repo, False)
+        (manifest,) = (m for m in found["manifests"] if m["path"] == name)
+        if name in ("package.json", "pyproject.toml"):
+            kind = "JSON" if name == "package.json" else "TOML"
+            self.assertEqual(manifest["error"], f"invalid {kind}")
+        repo_scan.needs(found)
+        repo_scan.find_missing_checks(self.repo)
+        here = [PurePosixPath(name)]
+        self.assertEqual(repo_scan._hook_installers(self.repo, here), {})
+        if name.endswith(".json"):
+            self.assertEqual(repo_scan._scripts_of(self.repo / name), {})
+
+
 class TakeoverTests(Base):
     """What does not have the form of this setup, and when a takeover is offered."""
 
@@ -902,8 +1020,8 @@ class TakeoverTests(Base):
         "scripts/check": f"#!/bin/sh\ncargo clippy\n{TEXT}"
         '[ "$1" != --full ] || cargo build --release\n',
         "scripts/supply_chain.py": repo_scan.CHAIN_SCRIPT.read_text(encoding="utf-8"),
-        ".githooks/pre-push": "#!/bin/sh\npython3 scripts/supply_chain.py\n"
-        "./scripts/check --full\n",
+        ".githooks/pre-push": "#!/bin/sh\npython3 scripts/supply_chain.py --outgoing "
+        '"$1"\n./scripts/check --full\n',
     }
     DONE = (
         "This scan finds nothing more. It does not read what scripts/check, the README, "
@@ -1279,7 +1397,8 @@ class TakeoverTests(Base):
         self.assertIn("`git add scripts/check`", self.gaps()[check])
         (self.repo / ".gitignore").unlink()
         write(self.repo / "Makefile", "ok:\n\t./scripts/check --full\n")
-        write(self.repo / hook, "python3 scripts/supply_chain.py; make ok\n")
+        scans = "python3 scripts/supply_chain.py --outgoing origin"
+        write(self.repo / hook, f"{scans}; make ok\n")
         self.assertEqual(self.gaps(), {})
         (self.repo / hook).chmod(0o644)
         self.assertIn("chmod +x .githooks/pre-push", self.gaps()[hook])
@@ -1431,6 +1550,25 @@ class TakeoverTests(Base):
         self.keep(f"Kept as it is: {script}, {hook}")
         self.assertEqual(self.gaps(), {})
         self.assertNotIn("in another version", self.run_main()[1])
+
+    def test_a_hook_from_before_this_setup_wrote_one(self):
+        """Guides before v0.9.0 let the agent write a hook with the whole scan."""
+        self.convert()
+        hook = self.repo / ".githooks/pre-push"
+        whole = (
+            "python3 scripts/supply_chain.py --commit HEAD\n./scripts/check --full\n"
+        )
+        write(hook, f"#!/bin/sh\n{whole}", 0o755)
+        text = (
+            "it runs the whole security scan at each push, as older versions of this "
+            "setup advised: remove the file, and `python3 "
+            "~/.prime/agent/skills/delivery-pipeline/pipeline.py setup` writes one that "
+            "looks only at the commits that go out. Add lines of the project again"
+        )
+        self.assertEqual(self.gaps(), {".githooks/pre-push": text})
+        outgoing = whole.replace("HEAD", 'HEAD --outgoing "$1"')
+        write(hook, f"#!/bin/sh\n{outgoing}", 0o755)
+        self.assertEqual(self.gaps(), {})
 
     def test_a_lock_file_covers_what_is_below_it(self):
         self.convert()
@@ -1919,6 +2057,90 @@ class BasicCheckTests(Base):
                 {"secret scan"},
                 {"linter for Python"},
             ),
+            # In other words.
+            (
+                "Not wanted: linters, type checks, secret scanning",
+                {"linter for Go", "type checker for Python", "types for Python"}
+                | {"secret scan"},
+                {"tests", "vulnerability scan"},
+            ),
+            (
+                "Not wanted: linting and type checking",
+                {"linter for Go", "type checker for Python"},
+                {"tests", "format for Python"},
+            ),
+            (
+                "Not wanted: security scans, link checks, formatting",
+                {"secret scan", "vulnerability scan", "link check", "format for Go"},
+                {"whitespace check"},
+            ),
+            (
+                "Not wanted: linters for Python, Go and shell scripts, browser testing",
+                {"linter for Python", "linter for Go", "linter for Shell"}
+                | {"browser test"},
+                {"linter for Rust", "tests"},
+            ),
+            (
+                "Not wanted: type checker for JavaScript, linter for C#",
+                {"type checker for JavaScript/TypeScript", "linter for .NET"},
+                {"linter for JavaScript/TypeScript", "type checker for Python"},
+            ),
+            (
+                "Not wanted: Python linter, JavaScript tests",
+                {"linter for Python", "tests", "tests for JavaScript/TypeScript"},
+                {"linter for Go"},
+            ),
+            (
+                "Not wanted: Python linter and type checker",
+                {"linter for Python", "type checker for Python"},
+                {"linter for Go", "tests"},
+            ),
+            (
+                "Not wanted: the Python linter and tests or Go linter.",
+                {"linter for Python", "tests", "linter for Go"},
+                {"type checker for Python"},
+            ),
+            (
+                "Not wanted: linters for C and C++ - the host has them",
+                {"linter for C/C++"},
+                {"linter for Go"},
+            ),
+            (
+                "Not wanted: tests, and for the old parts:\n- linter for Go",
+                {"tests", "linter for Go"},
+                {"linter for Python"},
+            ),
+            (  # what only has such a word in it
+                "Not wanted: `npm run lint` at each commit, `lint:fix`, lint rules for "
+                "docstrings, formatting rules, linters.yml",
+                set(),
+                {"linter for Python", "format for Python"},
+            ),
+            (
+                "Not wanted: linting of the generated client, scripts/lint",
+                {"scripts/lint"},
+                {"linter for Go", "linter for Python"},
+            ),
+            (
+                "Not wanted (the user said so on 2026-12-01):\n- linter for Go\n- tests",
+                {"linter for Go", "tests"},
+                {"linter for Python"},
+            ),
+            (
+                "### Not wanted (asked once)\n\n1. tests\n2. secret scan\n",
+                {"tests", "secret scan"},
+                {"linter for Python"},
+            ),
+            (
+                "Not wanted, as the user said:\n\n* **Tests** - by hand",
+                {"tests"},
+                {"secret scan"},
+            ),
+            (
+                "Not wanted: tests (the team's `a/(b)/c` (old) has them)\n\n- linter",
+                {"tests"},
+                {"linter for Python"},
+            ),
         ):
             with self.subTest(text=text):
                 write(
@@ -1929,6 +2151,14 @@ class BasicCheckTests(Base):
                     self.assertEqual(
                         repo_scan.is_declined(self.repo, name), name in declined, name
                     )
+
+    def test_many_parentheses_take_no_time(self):
+        for text in ("(" * 25_000 + "x" + ")" * 25_000, "(" * 50_000, "(`" * 25_000):
+            write(self.repo / "ENVIRONMENT.md", f"Not wanted: tests {text}\n")
+            begin = time.monotonic()
+            self.assertTrue(repo_scan.is_declined(self.repo, "tests"))
+            self.assertEqual(repo_scan.kept_as_it_is(self.repo), [])
+            self.assertLess(time.monotonic() - begin, 5)
 
     def test_a_check_is_found_wherever_a_project_names_it(self):
         write(self.repo / "app.py", "x = 1\n")
@@ -1967,6 +2197,213 @@ class BasicCheckTests(Base):
                 path = write(self.repo / name, text, 0o755)
                 self.assertEqual(set(self.ALL) - set(self.missing()), found)
                 path.unlink()
+
+    def test_a_name_alone_is_no_proof_of_a_check(self):
+        """Files that are neither the settings of a tool nor a test, with names like
+        one, and documents."""
+        write(self.repo / "app.py", "x = 1\n")
+        write(self.repo / "requirements.txt", "flask==3.1.2\n")
+        for name, text in (
+            ("docs/requirements.md", "ruff, mypy, gitleaks, pip-audit\n"),
+            ("scripts/README.md", "ruff, mypy, gitleaks, pip-audit\n"),
+            (".github/CONTRIBUTING.md", "ruff, mypy, gitleaks, pip-audit\n"),
+            ("supply_chain/stock.py", ""),
+            ("supply_chain/stock.csv", ""),
+            ("shop/supply_chain.py", ""),
+            ("Makefile", "check:\n\tpython3 -m supply_chain\n"),
+            ("src/gitleaks.go", ""),
+            ("src/trivy/main.py", ""),
+            ("docs/ruff.md", ""),
+            ("trivy.yaml", ""),
+            (".github/workflows/test.yml", "- run: make\n"),
+            (".github/workflows/e2e-test.yaml", ""),
+            ("src/main/resources/application-test.yml", ""),
+            ("api/openapi.spec.json", ""),
+            ("config/environments/test.rb", ""),
+            ("config/test.exs", ""),
+            ("tests/README.md", ""),
+            ("tests/.gitkeep", ""),
+            ("specs/001-login/spec.md", ""),
+        ):
+            with self.subTest(name=name):
+                path = write(self.repo / name, text)
+                self.assertEqual(set(self.ALL) - set(self.missing()), set())
+                self.assertEqual(repo_scan.scan(self.repo)["tests"], [])
+                path.unlink()
+        # These are real ones.
+        for name, text, found in (
+            (".eslintrc.cjs", "", "linter for JavaScript/TypeScript"),
+            ("web/eslint.config.js", "", "linter for JavaScript/TypeScript"),
+            (".gitleaks.toml", "", "secret scan"),
+            (".gitleaks/rules", "", "secret scan"),
+            ("tools/supply_chain.py", "KNOWN_BAD = 1\n", "secret scan"),
+            ("src/config/a.test.ts", "", "tests"),
+            ("tests/run", "", "tests"),
+        ):
+            with self.subTest(name=name):
+                write(self.repo / "web/a.ts", "")
+                self.assertIn(found, self.missing())
+                path = write(self.repo / name, text)
+                self.assertNotIn(found, self.missing())
+                path.unlink()
+
+    def test_trivy_finds_secrets_only_where_it_looks_for_them(self):
+        write(self.repo / "package.json", '{"dependencies": {"a": "1"}}')
+        write(self.repo / "a.js", "")
+        secrets, packages = self.ALL[3:]
+        action = "- uses: aquasecurity/trivy-action@0.28.0\n  with:\n    "
+        for text, found in (
+            ("trivy fs .", {secrets, packages}),
+            ("trivy --exit-code 1 repo .", {secrets, packages}),
+            ("trivy --config trivy.yaml fs .", {secrets, packages}),
+            ("docker run aquasec/trivy:0.58 image app", {secrets, packages}),
+            ("trivy fs --scanners vuln,secret .", {secrets, packages}),
+            (f"{action}scan-type: 'fs'\n", {secrets, packages}),
+            (f"{action}image-ref: app\n", {secrets, packages}),
+            (
+                f"{action}scan-type: fs\n- uses: a\n  with:\n    scan-type: config\n",
+                {secrets, packages},
+            ),
+            ("trivy config .", set()),
+            ("trivy --exit-code 1 conf infra", set()),
+            ("docker run aquasec/trivy:0.58 config /x", set()),
+            ('run(["trivy", "config", "."])', set()),
+            (f"{action}scan-type: 'config'\n", set()),
+            ("- id: terraform_trivy", set()),
+            ("trivy fs --scanners vuln .", {packages}),
+            ("trivy fs --security-checks=vuln,config .", {packages}),
+            (f"{action}scan-type: fs\n    scanners: 'vuln'\n", {packages}),
+            ("trivy fs --scanners secret .", {secrets}),
+            (f"{action}scanners: secret\n", {secrets}),
+            ("trivy fs --scanners misconfig .", set()),
+        ):
+            with self.subTest(text=text):
+                write(self.repo / ".github/workflows/scan.yml", text)
+                missing = set(self.missing())
+                self.assertEqual({secrets, packages} - missing, found)
+        for text in (
+            "trivy" + " --ab" * 5000,
+            "trivy-action " * 5000,
+            "trivy\n" * 9000,
+        ):
+            write(self.repo / ".github/workflows/scan.yml", text)
+            begin = time.monotonic()
+            self.missing()
+            self.assertLess(time.monotonic() - begin, 5)
+
+    def test_folders_of_other_ci_systems_are_read(self):
+        write(self.repo / "app.py", "x = 1\n")
+        write(self.repo / "requirements.txt", "flask==3.1.2\n")
+        linter, _, _, secrets, packages = self.ALL
+        plain = self.tmp / "plain"
+        shutil.copytree(self.repo, plain, ignore=shutil.ignore_patterns(".git"))
+        text = "- ruff@0.17\n- gitleaks@8\n- osv-scanner@2\n"
+        for name, shown in (
+            (".azuredevops/pipelines.yml", True),
+            (".azuredevops/pipelines/ci.yml", False),
+            (".ci/check.yml", True),
+            (".trunk/trunk.yaml", False),
+            (".github/workflows/ci.yml", True),
+        ):
+            for root in (self.repo, plain):  # also outside Git
+                with self.subTest(name=name, root=root.name):
+                    path = write(root / name, text)
+                    write(path.with_name("notes.md"), "")
+                    found = repo_scan.scan(root)
+                    missing = {linter, secrets, packages} & set(found["missing_checks"])
+                    self.assertEqual(missing, set())
+                    self.assertEqual(found["ci"], [name] if shown else [])
+                    self.assertEqual(found["skipped"], [])
+                    shutil.rmtree(root / name.partition("/")[0])
+        write(plain / ".github/dependabot.yml", "version: 2\n")
+        found = repo_scan.scan(plain)["missing_checks"]
+        self.assertNotIn(packages, found)
+
+    def test_what_a_new_project_gets_is_no_code_of_its_own(self):
+        """The files that `flutter create`, `rails new`, `dotnet new mvc` and the template
+        of React Native write in other languages."""
+        small = "// own\n"
+        flutter = {
+            "pubspec.yaml": "",
+            "lib/main.dart": "",
+            "test/widget_test.dart": "",
+            "android/app/src/main/kotlin/com/example/a/MainActivity.kt": small,
+            "ios/Runner/AppDelegate.swift": small,
+            "ios/Runner/SceneDelegate.swift": small,
+            "ios/Runner/Runner-Bridging-Header.h": small,
+            "ios/RunnerTests/RunnerTests.swift": small,
+            "macos/Runner/AppDelegate.swift": small,
+            "macos/Runner/MainFlutterWindow.swift": small,
+            "macos/RunnerTests/RunnerTests.swift": small,
+            "macos/Flutter/GeneratedPluginRegistrant.swift": small * 2000,
+            "linux/runner/main.cc": small,
+            "linux/runner/my_application.cc": small * 700,
+            "linux/runner/my_application.h": small,
+            "linux/flutter/generated_plugin_registrant.cc": small * 2000,
+            "linux/flutter/generated_plugin_registrant.h": small,
+            "windows/runner/win32_window.cpp": small * 1200,
+            "windows/runner/win32_window.h": small * 500,
+            "windows/flutter/generated_plugin_registrant.cc": small,
+        }
+        names = ("flutter_window.cpp", "flutter_window.h", "main.cpp", "resource.h")
+        for name in (*names, "utils.cpp", "utils.h"):
+            flutter[f"windows/runner/{name}"] = small
+        rails = {f"app/models/m{number}.rb": "" for number in range(20)}
+        rails |= {"Gemfile": "", "test/a_test.rb": ""}
+        start = "app/javascript"
+        rails[f"{start}/application.js"] = small
+        for name in ("application", "index", "hello_controller"):
+            rails[f"{start}/controllers/{name}.js"] = small
+        net = {"A/A.csproj": "", "A/Program.cs": "", "A.Tests/UnitTest1.cs": "[Fact]"}
+        net["A/wwwroot/js/site.js"] = small
+        lib = "A/wwwroot/lib/jquery-validation-unobtrusive"
+        net |= {f"{lib}/a.js": small * 3000, f"{lib}/a.min.js": small}
+        native = {"App.tsx": "", "index.js": "", "__tests__/App.test.tsx": ""}
+        app = "android/app/src/main/java/com/example/a"
+        native |= {f"{app}/MainActivity.kt": small, f"{app}/MainApplication.kt": small}
+        native["ios/Shop/AppDelegate.swift"] = small
+        flask = {"app.py": "", "test_app.py": "def test_a():\n"}
+        flask |= {"static/js/bootstrap.bundle.min.js": "", "static/a.min.js": ""}
+        more = f"{start}/controllers/cart_controller.js"
+        many = {more: small, more.replace("cart", "menu"): small}
+        script = "JavaScript/TypeScript"
+        for files, languages, more, others in (
+            (flutter, ["Dart"], {"ios/Runner/Camera.swift": small}, ["Dart", "Swift"]),
+            (
+                flutter,
+                ["Dart"],
+                {"ios/Runner/AppDelegate.swift": small * 1000},
+                ["Dart", "Swift"],
+            ),
+            (rails, ["Ruby"], many | {"app/javascript/b.js": ""}, ["Ruby", script]),
+            (net, [".NET"], {"A/wwwroot/js/cart.js": small}, [".NET", script]),
+            (native, [script], {f"{app}/Camera.kt": small}, [script, "Kotlin"]),
+            (flask, ["Python"], {"static/shop.js": ""}, ["Python", script]),
+        ):
+            for have, expected in ((files, languages), ({**files, **more}, others)):
+                with self.subTest(files=sorted(have)[-3:]):
+                    root = Path(tempfile.mkdtemp(dir=self.tmp))
+                    for name, text in have.items():
+                        write(root / name, text)
+                    names, _ = repo_scan.list_files(root, False)
+                    main = repo_scan._main_languages(
+                        names, repo_scan.LINTERS, root=root
+                    )
+                    self.assertEqual(sorted(main), sorted(expected))
+
+    def test_a_shader_is_no_code_of_net(self):
+        write(self.repo / "main.go", "")
+        write(self.repo / "main_test.go", "")
+        for name in ("a", "b"):
+            write(self.repo / f"shaders/{name}.fs", "#version 330\n")
+        self.assertEqual(
+            self.missing(), ["linter for Go", "whitespace check", "secret scan"]
+        )
+        write(self.repo / "app/App.fsproj", "<Project />")
+        self.assertEqual(repo_scan.scan(self.repo)["stacks"], ["dotnet"])
+        names, _ = repo_scan.list_files(self.repo, True)
+        main = repo_scan._main_languages(names, repo_scan.LINTERS, root=self.repo)
+        self.assertEqual(main, ["Go", ".NET"])
 
     def test_only_the_main_languages_count(self):
         for number in range(20):
@@ -2031,6 +2468,22 @@ class BasicCheckTests(Base):
         for number in range(20):
             write(self.repo / f"src/{number}.py", "")
         self.assertNotIn("not judged", self.output())
+
+    def test_code_without_a_known_linter_is_code_too(self):
+        for name, language in (
+            ("main.lua", "Lua"),
+            ("src/Main.scala", "Scala"),
+            ("src/A.jl", "Julia"),
+            ("player.gd", "GDScript"),
+        ):
+            with self.subTest(name=name):
+                path = write(self.repo / name, "")
+                found = repo_scan.scan(self.repo)
+                self.assertEqual(
+                    found["missing_checks"], ["whitespace check", "secret scan"]
+                )
+                self.assertEqual(found["not_judged"], [language])
+                path.unlink()
 
     def test_package_names_are_not_sample_folders(self):
         write(self.repo / "app/src/main/java/com/example/demo/App.java", "")

@@ -44,7 +44,8 @@ STAGE = f"{AGENT}/.project-sources"  # only there while a command writes
 MAX_FILE = 1 << 20
 MAX_FILES = 200
 MAX_TOTAL = 10 << 20
-MAX_RECORD = 5 << 20
+MAX_RECORD = 5 << 20  # of an older version; the scripts that only look read 1 MB
+NEW_RECORD = 1_000_000
 MAX_ROWS = 20_000_000  # bytes of the list of a folder
 MAX_NEEDS = 100
 SKILL_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -129,6 +130,7 @@ OFFLINE = {
 FETCH = ("fetch", "-q", "--no-tags", "--no-recurse-submodules")
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 KEY_RE = re.compile(r"([A-Za-z][\w-]*):(?:[ \t]+(.*))?")
+CONFLICT_RE = re.compile(r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 LINE_BREAKS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"  # that some programs know
 
 
@@ -145,6 +147,8 @@ def quoted(text: object, length: int = 160) -> str:
 def git(folder: Path, *args: str, **settings: str) -> str:
     done = docs_sources._run_git("-C", str(folder), *NO_HOOKS, *args, **settings)
     if done.returncode:
+        while args[0] == "-c":  # a setting, before the name of the command
+            args = args[2:]
         raise Problem(f"git {args[0]}: {docs_sources._git_message(done.stderr)}")
     return done.stdout
 
@@ -833,10 +837,12 @@ def load(root: Path) -> Record:
     path = root / RECORD
     if not os.path.lexists(path):
         return Record()
+    text = ""
     try:
         if not path.is_file() or path.stat().st_size > MAX_RECORD:
             raise ValueError
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
         version = data.get("version") if isinstance(data, dict) else None
         if isinstance(version, int) and version > 2:
             raise Problem(
@@ -845,6 +851,14 @@ def load(root: Path) -> Record:
             )
         damage = _damage(data)
     except (OSError, ValueError, RecursionError):
+        if CONFLICT_RE.search(text):
+            raise Problem(
+                f"{RECORD} has the conflict marks of a merge, so nothing was changed. "
+                "Take the record of one side as a whole, `git checkout --ours -- "
+                f"{RECORD}` or --theirs, and merge the other files like any code. What "
+                "only the other side had installed is then not in the record any more: "
+                "keep its files as the project's own, or delete them and install it again"
+            ) from None
         damage = "it cannot be read"
     if damage:
         raise Problem(
@@ -887,28 +901,33 @@ def locked(root: Path) -> Generator[None, None, None]:
 
 @contextmanager
 def _stage(root: Path) -> Generator[Path, None, None]:
-    """A folder beside the targets, from which whole files move to their place."""
+    """The name of a file beside the targets, under which each of them is written before
+    it moves to its place. A run that is killed after the last move leaves nothing."""
     check_way(root, STAGE)
-    folder = root / STAGE
-    if folder.exists():  # a run was killed
-        shutil.rmtree(folder)
-    folder.mkdir()
+    _clear(root / STAGE)  # a run was killed
     try:
-        yield folder
+        yield root / STAGE
     finally:
-        shutil.rmtree(folder)
+        _clear(root / STAGE)
+
+
+def _clear(stage: Path) -> None:
+    if stage.is_dir():  # as older versions of this setup made it
+        shutil.rmtree(stage)
+    stage.unlink(missing_ok=True)
 
 
 def _put(stage: Path, target: Path, data: bytes, runs: bool, new: bool) -> None:
-    waiting = stage / "file"
-    waiting.unlink(missing_ok=True)
+    stage.unlink(missing_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    handle = os.open(waiting, flags, 0o777 if runs else 0o666)  # without the umask
+    handle = os.open(stage, flags, 0o777 if runs else 0o666)  # without the umask
     with os.fdopen(handle, "wb") as stream:
         stream.write(data)
+        stream.flush()
+        os.fsync(handle)  # or a power loss could leave an empty file in its place
     if new and os.path.lexists(target):
         raise Problem(f"{target} is there now; nothing was overwritten")
-    waiting.replace(target)
+    stage.replace(target)
 
 
 def _save(root: Path, record: Record, stage: Path) -> None:
@@ -1003,9 +1022,8 @@ def _check_installed(root: Path, before: Record, item: Item) -> None:
             if component_of(item.key) and files.keys() != new.keys() and code:
                 raise Problem(
                     f"{what} is in this project already, from this commit, with "
-                    f"{quoted(code[0])}. A second place for it is not possible, and it "
-                    "gets no more files: files of the source that are missing go with "
-                    "--copy alone, without --component"
+                    f"{quoted(code[0])}. It gets no more files: files of the source "
+                    "that are missing go with --copy alone, without --component"
                 )
             raise Problem(
                 f"{what} is in the record from this commit, but the source has other "
@@ -1062,6 +1080,12 @@ def plan_install(root: Path, items: list[Item], answers: list[Any]) -> Plan:
             after.files[path] = {**entry, "owners": owners}
     if damage := _damage(after.data()):  # nobody could take it out again
         raise Problem(f"this cannot be recorded: {damage}")
+    size = len(after.text().encode())
+    if size > max(NEW_RECORD, len(before.text().encode())):
+        raise Problem(
+            f"{RECORD} would get larger than 1 MB, which other scripts of this setup "
+            "do not read. Take something out first"
+        )
     content = {
         p: [hashlib.sha256(f.data).hexdigest(), f.runs] for p, f in files.items()
     }
@@ -1088,6 +1112,9 @@ CHANGED = "kept, changed here"
 OWN = "kept, the project's own now"
 NOT_COPIED = "kept, no component brings such a file"
 LICENSE_STAYS = "kept, the license of the files that stay"
+LICENSE_STAYED = (  # nothing says which files these were
+    "kept, the license of the files that stayed earlier; delete it when none is left"
+)
 
 
 def _is_license(path: str) -> bool:
@@ -1113,7 +1140,7 @@ def plan_removal(root: Path, keys: list[str], keep: bool = False) -> Plan:
         words = {"same": "delete", "gone": "already gone"}
         fates[path] = words.get(state, CHANGED)
         if before.files[path].get("stays") is True and state == "same":
-            fates[path] = LICENSE_STAYS
+            fates[path] = LICENSE_STAYED
         if fates[path] == "delete" and not path.startswith(f"{AGENT}/"):
             if refused(root, path):  # the record can name any file of the project
                 fates[path] = NOT_COPIED
@@ -1122,7 +1149,8 @@ def plan_removal(root: Path, keys: list[str], keep: bool = False) -> Plan:
     for key in keys:
         del after.items[key]
         mine = before.owned(key)
-        if any(fates[p] in (CHANGED, OWN) and not _is_license(p) for p in mine):
+        left = [p for p in mine if fates[p] in (CHANGED, OWN, NOT_COPIED)]
+        if not all(map(_is_license, left)):
             for path in filter(_is_license, mine):
                 if fates[path] not in (CHANGED, OWN, "already gone"):
                     fates[path] = LICENSE_STAYS
@@ -1158,16 +1186,23 @@ def _made_from(root: Path, path: str, plan: Plan) -> bool:
     return plan.fates.get(source) in GOES
 
 
-def take_out(root: Path, plan: Plan) -> list[str]:
-    """Do what the plan of a removal says, with the lock held. Returns the files that
-    changed in the last moment and stay."""
-    kept = []
-    for path, fate in plan.fates.items():
-        if fate != "delete":
+def take_out(root: Path, plan: Plan) -> dict[str, str]:
+    """Do what the plan of a removal says, with the lock held. Returns what stays all
+    the same: files that changed in the last moment, and the license of these."""
+    before = plan.before.files
+    kept: dict[str, str] = {}
+    need: set[str] = set()  # the items whose license stays
+    for path in sorted(plan.fates, key=_is_license):  # the licenses last
+        if plan.fates[path] != "delete":
+            continue
+        owners = {*before[path]["owners"]}
+        if _is_license(path) and need & owners:
+            kept[path] = LICENSE_STAYS
             continue
         check_way(root, path)
-        if state_of(root, path, plan.before.files[path]["sha256"]) == "changed":
-            kept.append(path)
+        if state_of(root, path, before[path]["sha256"]) == "changed":
+            kept[path] = CHANGED
+            need |= owners if not _is_license(path) else set()
             continue
         # First what Python made from it: after a stop, nothing would lead there.
         made = (root / path).parent / "__pycache__"

@@ -51,7 +51,7 @@ Choose checks based on scope and impact. These examples are neither an exhaustiv
 ## Containers and live endpoints, when relevant
 
 - Discover the project's actual service-test setup and available runtime; Docker, Podman, Compose and Testcontainers are examples, not requirements. Prefer an existing authorized project-native fixture or a non-container alternative. Do not install anything or require containers for simple/local or non-code work. A container is not automatically a security sandbox.
-- Before starting, inspect commands, mounts, resource usage and side effects. Use only authorized disposable fixtures, synthetic data, scoped images and networks, and ephemeral ports. Do not pull images or contact registries, start privileged containers, mount host sockets, or do remote/destructive work without specific authorization.
+- Before starting, inspect commands, mounts, resource usage and side effects. Use only authorized disposable fixtures, synthetic data, scoped images and networks, and ephemeral ports. `AGENTS.md` (Scope, authority, and safety) says which images and local containers are ordinary verification. Other images and registries, privileged containers, host sockets and remote/destructive work need specific authorization.
 - Wait for actual service readiness, then exercise the approved real endpoint's success and relevant failure paths; record commands, results, image identity/digest, tool versions and limits. Tear down only resources owned by the test, including on failure; never remove pre-existing services, images, volumes or data. If setup, readiness, runtime or authorization is unavailable, report the check as blocked or not run and explain the residual risk.
 
 ## Documentation and contracts

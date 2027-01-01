@@ -418,6 +418,22 @@ def _sidecar(native):
         ) from exc
 
 
+def _check_published(native, launcher):
+    """Accept the folder of a run that stopped just before it added the command."""
+    folder = os.path.dirname(native)
+    try:
+        header = version._binary_header(native, mount_anchor=os.path.dirname(folder))
+        if not header.startswith(b"\x7fELF"):
+            raise core.SetupError("its program is not a native one")
+        version.check_version(native)
+        _sidecar(native)
+    except (core.SetupError, version.VersionError) as exc:
+        raise core.SetupError(
+            f"{folder} is there without its command {launcher}, and setup cannot use "
+            f"it: {exc}. Move this folder away or delete it, then run setup again"
+        ) from exc
+
+
 def _verify_launcher(launcher):
     """Only recognize known wrappers; management always invokes the ELF."""
     if version._binary_header(launcher).startswith(b"\x7fELF"):
@@ -579,12 +595,9 @@ def bootstrap(home):
         if launcher and uv:
             return native
         machine = _platform()
-        if launcher is None and (
-            _exists(root, ".local/bin/prime-agent")
-            or _exists(root, ".local/share/prime-agent")
-        ):
+        if launcher is None and _exists(root, ".local/bin/prime-agent"):
             raise core.SetupError(
-                "Prime Agent destination already exists; refusing replacement"
+                f"{local_launcher} already exists; refusing replacement"
             )
         if uv is None and _exists(root, ".local/bin/uv"):
             raise core.SetupError("uv destination already exists; refusing replacement")
@@ -592,18 +605,26 @@ def bootstrap(home):
         final_native = os.path.join(local, "share", "prime-agent", "prime-agent")
         if launcher is None:
             _reject_alternate(final_native)
+        # A run that stopped before its last step left everything but the command.
+        kept = launcher is None and _exists(root, ".local/share/prime-agent")
+        if kept:
+            _check_published(final_native, local_launcher)
+            native = final_native
 
         # Verify both downloads before any executable is unpacked or published.
-        prime_data = _download(PRIME_ARTIFACTS[machine]) if launcher is None else None
+        fresh = launcher is None and not kept
+        prime_data = _download(PRIME_ARTIFACTS[machine]) if fresh else None
         uv_data = _download(UV_ARTIFACTS[machine]) if uv is None else None
         started = True
         bindir = _target_dir(home, root, ".local/bin")
         dirs.append(bindir)
-        if prime_data is not None:
+        if launcher is None:
             share = _target_dir(home, root, ".local/share")
             dirs.append(share)
             stage_name, stage_fd, stage_info = _stage(share)
             stages.append((share, stage_name, stage_fd, stage_info))
+            _write_launcher(stage_fd)
+        if prime_data is not None:
             _mkdir(stage_fd, "release")
             release = core._dir(stage_fd, "release", reject_repo=True)
             try:
@@ -616,7 +637,6 @@ def bootstrap(home):
             except version.VersionError as exc:
                 raise core.SetupError(str(exc)) from exc
             _sidecar(native)
-            _write_launcher(stage_fd)
         if uv_data is not None:
             uv_stage_name, uv_stage_fd, uv_stage_info = _stage(bindir)
             stages.append((bindir, uv_stage_name, uv_stage_fd, uv_stage_info))
@@ -638,10 +658,11 @@ def bootstrap(home):
                 published.append(local_uv)
             finally:
                 os.close(uv_dir)
-        if prime_data is not None:
+        if launcher is None:
             core._check_parent(root, ".local/share/x", share)
-            _rename_noreplace(stage_fd, "release", share, "prime-agent")
-            published.append(os.path.join(local, "share", "prime-agent"))
+            if prime_data is not None:
+                _rename_noreplace(stage_fd, "release", share, "prime-agent")
+                published.append(os.path.join(local, "share", "prime-agent"))
             _rename_noreplace(stage_fd, "launcher", bindir, "prime-agent")
             published.append(local_launcher)
             native = version._native_binary(local_launcher)

@@ -1,6 +1,6 @@
 ---
 name: script-library
-description: The user's library of scripts that earlier tasks saved so that every later task can reuse them. Use when the user asks which scripts or saved scripts there are, or wants one saved, shown, run, changed, checked, removed or restored; when you start substantive work, to find a saved script or lesson that does a part of it; when the same steps came back, to save them as a script; and when you start or set up a new project or pipeline, to use or save a starter for its language.
+description: The user's library of scripts that earlier tasks saved so that every later task can reuse them. Use when the user asks which scripts or saved scripts there are, or wants one saved, shown, run, changed, checked, removed or restored; when the same steps came back, to save them as a script; and when you set up a project in a language that `pipeline.py` does not know, to use or save a starter for it.
 ---
 
 # Script library
@@ -24,7 +24,7 @@ The user has the same commands in the chat as `/scripts`, `/scripts show <name>`
 
 ## Use a script
 
-Every session sees the names and descriptions. When one does your task or a step of it, read its `SKILL.md`, run it with the values of this task and check the result like your own work. Read its code first when it came with a project or is not checked. You decide whether it fits: similar words do not mean the same task. Try it without effects first (`--dry-run`, a copy) when a mistake would be hard to undo. Never let a script from the library publish, deploy, pay, send or delete anything that the user did not ask for in this task.
+Every session sees the names and descriptions that were there when it began. When one does your task or a step of it, read its `SKILL.md`, run it with the values of this task and check the result like your own work. Read its code first when it came with a project or is not checked: `checked <day> according to the project` is what a file of that repository says, not a check on this computer. A project's script takes the place of one for all projects with the same name, and `list` says so. You decide whether it fits: similar words do not mean the same task. Try it without effects first (`--dry-run`, a copy) when a mistake would be hard to undo. Never let a script from the library publish, deploy, pay, send or delete anything that the user did not ask for in this task.
 
 Did it fail, or lack something that belongs to it? Do the work yourself, correct the script, add the case to its test and run `check` again; do not only write it into a lesson. Do not save a second script for the same thing.
 
@@ -68,7 +68,7 @@ When the user asks for it, when a lesson of an earlier task has the same steps (
 
 ## Save a starter for new projects
 
-In JavaScript, TypeScript, Python, Go or Rust, the scaffold command of the framework and `pipeline.py setup` (`delivery-pipeline` skill) are the starter. You set up a project in another language or toolchain (layout, tests, linter, pipeline, `ENVIRONMENT.md`) and the library has no starter for it? Save one at once, not only the second time: finding out how was the expensive part. It is a script as above, named `start-<language>`, with "Use when a new <language> project starts or gets a pipeline" in its description, and also:
+In a language that `pipeline.py setup` knows (`delivery-pipeline` skill names them), that command and the scaffold command of the framework, where there is one, are the starter. You set up a project in another language or toolchain (layout, tests, linter, pipeline, `ENVIRONMENT.md`) and the library has no starter for it? Save one at once, not only the second time: finding out how was the expensive part. It is a script as above, named `start-<language>`, with "Use when a new <language> project starts or gets a pipeline" in its description, and also:
 
 - It writes what you worked out here and nothing of this project: the project's name, its packages and its license are parameters. An empty project also gets one small example with its test, so that its checks pass from the start. Keep longer files as templates in `assets/`; the check does not run tests from there.
 - It works in an empty folder and in an existing repository: it never changes a file that exists but names it, and a second run changes nothing.

@@ -32,6 +32,7 @@ from test_project_sources import KIT  # noqa: E402
 from test_source_items import MIT, Items  # noqa: E402
 
 RECORD = source_items.RECORD
+MAX = components.MAX_TEXT
 FORM = """import { useForm } from "react-hook-form"
 import { cn } from "@/lib/utils"
 import { Button } from "@/registry/new-york/ui/button"
@@ -185,6 +186,38 @@ class CopyTests(Parts):
         words = ("add", KIT, "--component", "form", "--apply", digest)
         self.ok("look", KIT)
         self.assertIn("this is not the plan", self.stops(*words))
+
+    def test_the_project_changes_just_before_the_copy(self) -> None:
+        self.source()
+        digest = self.plan("add", KIT, "--component", "form")
+        words = ("add", KIT, "--component", "form", "--apply", digest)
+        field, locked = "src/components/ui/field.tsx", source_items.locked
+
+        def late(root: Path) -> object:
+            self.write(self.project, {field: "mine\n"})
+            return locked(root)
+
+        with mock.patch.object(source_items, "locked", late):
+            output = self.refused(*words)
+        self.assertIn("the project changed just now; make the plan again", output)
+        self.assertEqual(self.in_project(), {field})
+
+    def test_what_an_earlier_version_found_changes_nothing(self) -> None:
+        self.source()
+        digest = self.plan("add", KIT, "--component", "form")
+        self.add("form")
+        whole, record = self.tree(), self.record()
+        record["items"]["kit/component:form"]["needs"] = ["package left-pad"]
+        text = json.dumps(record, indent=2, ensure_ascii=False, sort_keys=True)
+        self.write(self.project, {RECORD: f"{text}\n"})
+        words = ("add", KIT, "--component", "form")
+        self.assertIn("nothing to change", self.ok(*words))
+        (self.project / "src/components/ui/rows.ts").unlink()  # it was stopped
+        self.add("form")
+        self.assertEqual(self.record(), record)
+        del whole[RECORD]
+        self.assertLessEqual(whole.items(), self.tree().items())
+        self.assertNotEqual(digest, self.plan(*words[:3], "field"))
 
     def test_a_stopped_copy_is_finished_by_the_same_command(self) -> None:
         self.source()
@@ -369,6 +402,47 @@ class CopyTests(Parts):
                 if goal.startswith("back/"):
                     self.assertIn("the code of the project is in back (", output)
 
+    def test_a_python_package_with_its_own_list_of_packages(self) -> None:
+        self.parts |= {
+            "src/kit/__init__.py": "",
+            "src/kit/a.py": "from kit.models import M\n",
+            "src/kit/models.py": "M = 1\n",
+        }
+        self.remote("other/kit", self.parts)
+        package = {"__init__.py": "", "requirements.txt": "", "db.py": "x = 1\n"}
+        for number, (about, top, main, goal, module) in enumerate(
+            (
+                ("by its name", "app", "from app.db import x\n", "app/kit", "app.kit"),
+                (
+                    "import",
+                    "app",
+                    "import json, os\nimport app.db\n",
+                    "app/kit",
+                    "app.kit",
+                ),
+                ("by a dot", "app", "from .db import x\n", "app/kit", "app.kit"),
+                ("deeper", "back/app", "from . import db\n", "back/app/kit", "app.kit"),
+                ("in one", "up/app", "from .db import x\n", "up/app/kit", "up.app.kit"),
+                # A folder that a service starts by itself, such as AWS SAM.
+                ("started", "hello", "import db, hello_lib\n", "hello/kit", "kit"),
+                ("a module", "app", "from app import x\n", "app/kit", "kit"),
+            )
+        ):
+            with self.subTest(about):
+                project = self.home / f"work/list-{number}"
+                files = {f"{top}/{name}": text for name, text in package.items()}
+                files |= {f"{top}/main.py": main, "README.md": "x\n"}
+                files |= {"up/__init__.py": ""} if top[:3] == "up/" else {}
+                files |= {"app/app.py": "x = 1\n"} if about == "a module" else {}
+                self.write(project, {**files})
+                self.git(project, "init", "-q")
+                self.save(project)
+                output = self.ok("add", KIT, "--copy", f"src/kit={goal}", repo=project)
+                self.assertEqual(
+                    re.findall(r"import to change: \S+ (.*)", output),
+                    [f"'kit.models' -> '{module}.models'"] if module != "kit" else [],
+                )
+
     def test_imports_that_name_what_typescript_makes(self) -> None:
         self.parts |= {
             "src/pick.ts": 'import "./days.js"\nimport "./deep/index.js"\n',
@@ -384,6 +458,125 @@ class CopyTests(Parts):
         output = self.printed(output, "--copy src/days.ts")
         self.assertNotIn("MISSING", output)
         self.assertNotIn("import to change", output)
+
+    def test_partials_of_sass(self) -> None:
+        self.parts |= {
+            "s/form.scss": '@use "vars" as v;\n@use "bootstrap/scss/functions";\n'
+            '@import "list", "./parts/row";\n@use "sass:math";\n',
+            "s/_vars.scss": "$a: 1;\n",
+            "s/vars.ts": "1\n",  # no style sheet means this
+            "s/list/_index.scss": '@forward "one";\n',
+            "s/list/_one.scss": "a{}\n",
+            "s/parts/_row.scss": "a{}\n",
+            "s/Form.vue": '<style lang="scss" src="./form.scss"></style>\n',
+        }
+        self.remote("other/kit", self.parts)
+        output = self.ok("add", KIT, "--copy", "s/Form.vue=src/x/Form.vue")
+        names = ("form.scss", "_vars.scss", "list/_index.scss", "list/_one.scss")
+        for name in (*names, "parts/_row.scss"):
+            self.assertIn(f"--copy s/{name}=src/x/{name}", output)
+        output = self.printed(output, "--copy s/_vars.scss=")
+        self.assertNotIn("MISSING files", output)
+        self.assertNotIn("import to change", output)
+        self.assertNotIn("lead nowhere", output)
+        self.assertIn("MISSING packages: bootstrap\n", output)
+        copies = ("s/form.scss=src/x/form.scss", "s/_vars.scss=src/y/_vars.scss")
+        output = self.ok("add", KIT, *[x for c in copies for x in ("--copy", c)])
+        self.assertIn("src/x/form.scss:1 'vars' -> '../y/_vars.scss'\n", output)
+
+    def test_a_part_that_somebody_adapted_is_followed_as_it_is_now(self) -> None:
+        self.parts["r/exp.tsx"] = 'import "@/registry/ui/form"\n'
+        needs = {"registryDependencies": ["@kit/form"]}
+        self.source(entry("exp", "r/exp.tsx") | needs)
+        self.add("form")
+        here = {
+            "src/components/ui/form.tsx": 'import "@/components/ui/button"\n',
+            "src/components/ui/field.tsx": "export const Field = 1\n",
+        }
+        self.write(self.project, here)
+        before = self.record()
+        plan = self.ok("add", KIT, "--component", "exp")
+        place, came = "src/components/ui", "is there already, from kit/component:form"
+        self.assertEqual(re.findall(r" new: (.*)", plan), [f"{place}/exp.tsx"])
+        for name in ("form.tsx", "rows.ts", "field.tsx"):
+            self.assertIn(f"    stays: {place}/{name} {came}\n", plan)
+        self.assertIn(f"'{place}/form.tsx' is there and was changed here; it", plan)
+        # It has other imports now, and needs the package no more.
+        self.assertEqual(len(re.findall(r"import to change: ", plan)), 1, plan)
+        self.assertNotIn("imports that lead nowhere", plan)
+        done = self.add("exp")
+        self.assertIn(
+            "Copied the component exp: 1 files, 3 were there already (kit/", done
+        )
+        self.assertEqual(
+            (self.project / f"{place}/form.tsx").read_text(encoding="utf-8"),
+            here[f"{place}/form.tsx"],
+        )
+        about = self.record()["items"]["kit/component:exp"]["needs"]
+        self.assertIn("package react-hook-form", about)
+        self.assertEqual(len(self.record()["files"]), len(before["files"]) + 1)
+
+    def test_a_part_that_stays_in_another_state_makes_a_question(self) -> None:
+        self.parts |= {
+            "r/exp.tsx": 'import { more } from "@/registry/ui/rows"\n',
+            "r/far.tsx": "export const far = 1\n",
+            "r/more.py": "from .rows import more\n",
+            "r/rows.py": "more = 1\n",
+        }
+        rows = placed("registry/ui/rows.ts", "components/ui/rows.ts", "registry:lib")
+        self.parts["r/old.tsx"] = self.parts["r/exp.tsx"]
+        old = placed("r/old.tsx", "components/ui/old.tsx")
+        self.source(
+            *(entry("exp", "r/exp.tsx", rows), entry("far", "r/far.tsx", rows, old)),
+            entry("old", old),
+        )
+        self.add("form")
+        self.add("old")
+        self.do("add", KIT, "--copy", "r/rows.py=src/py/rows.py")
+        kit = self.server / "other/kit"
+        more = {"registry/ui/rows.ts": "export const more = 1\n", "r/rows.py": "2\n"}
+        self.write(kit, {**more})
+        self.save(kit)
+        self.ok("look", KIT)
+        plan = self.ok("add", KIT, "--component", "exp")
+        place = "src/components/ui"
+        self.assertIn(
+            f"  MAY NOT FIT: {place}/exp.tsx imports {place}/rows.ts, which an earlier copy "
+            "brought in another state and which stays\n",
+            plan,
+        )
+        self.assertIn("ASK THE USER, because: a file that stays may not fit", plan)
+        done = self.add("exp")
+        self.assertIn(
+            f"Look whether these fit together: {place}/exp.tsx imports {place}/rows.ts",
+            done,
+        )
+        self.assertIn("'registry/ui/rows.ts' of the source", done)
+        # Nothing new imports it: nothing to ask. What is there fits already.
+        plan = self.ok("add", KIT, "--component", "far")
+        self.assertIn(f"stays: {place}/rows.ts is there already, with another", plan)
+        self.assertIn(f"stays: {place}/old.tsx is there already, from kit/comp", plan)
+        self.assertNotIn("MAY NOT FIT", plan)
+        self.assertNotIn("ASK THE USER", plan)
+        # Files that are named one by one: the plan itself has nothing of the old one.
+        plan = self.ok("add", KIT, "--copy", "r/more.py=src/py/more.py")
+        self.assertIn("NOT FIT: src/py/more.py imports src/py/rows.py, which", plan)
+        plan = self.ok("add", KIT, "--copy", "r/exp.tsx=src/components/ui/more.tsx")
+        self.assertIn(f"NOT FIT: {place}/more.tsx imports {place}/rows.ts, which", plan)
+        # Somebody brought it to the state of the source by hand.
+        before = (self.project / place / "rows.ts").read_bytes()
+        self.write(self.project, {f"{place}/rows.ts": more["registry/ui/rows.ts"]})
+        plan = self.ok("add", KIT, "--copy", "r/exp.tsx=src/components/ui/more.tsx")
+        self.assertNotIn("MAY NOT FIT", plan)
+        plan = self.ok("add", KIT, "--component", "far")
+        self.assertIn(f"{place}/rows.ts is there already, with the same content", plan)
+        self.write(self.project, {f"{place}/rows.ts": before})
+        # The own file of the project is as the project wants it.
+        self.do("remove", "kit", "--component", "form", "--keep-files")
+        self.do("remove", "kit", "--component", "exp")
+        plan = self.ok("add", KIT, "--component", "exp")
+        self.assertIn(f"stays: {place}/rows.ts is there already, with other con", plan)
+        self.assertNotIn("MAY NOT FIT", plan)
 
     def test_what_git_ignores_in_a_local_source_stays_there(self) -> None:
         kit = self.write(
@@ -416,6 +609,22 @@ class CopyTests(Parts):
         commit = self.record()["items"]["kit/component:a"]["commit"]
         self.assertTrue(commit.startswith("sha256:"), "HEAD has another state of it")
 
+    def test_a_clone_that_lacks_contents(self) -> None:
+        self.source()
+        kit, clone = self.server / "other/kit", self.home / "work/kit"
+        words = ("-q", "--filter=blob:none", f"file://{kit}", str(clone))
+        self.git(self.base, "clone", *words)
+        copy = ("add", str(clone), "--copy", "registry/ui/rows.ts=src/x/rows.ts")
+        head = self.git(clone, "rev-parse", "HEAD")
+        self.assertIn(f"commit {head[:19]}. Nothing", self.ok(*copy))
+        self.write(kit, {"registry/ui/rows.ts": "other\n"})
+        self.save(kit)
+        self.git(clone, "fetch", "-q")
+        self.git(clone, "reset", "-q", "--soft", "origin/main")
+        output = self.ok(*copy)
+        self.assertIn("commit sha256:", output)
+        self.assertIn("note: these files are not committed like this", output)
+
     def test_a_folder_on_this_computer_is_a_source(self) -> None:
         kit = self.write(self.home / "work/kit", self.parts)
         self.write(kit, {"registry.json": json.dumps({"items": self.items})})
@@ -428,6 +637,97 @@ class CopyTests(Parts):
             "this is the project itself",
             self.stops("add", str(self.project), "--copy", "src/page.tsx=src/b.tsx"),
         )
+
+    def test_what_a_folder_on_this_computer_has(self) -> None:
+        kit = self.write(
+            self.home / "work/kit",
+            {
+                "d/run.py": "x = 1\n",
+                "d/b.ts": "1\n",
+                "big/a.ts": b"x" * ((1 << 20) + 1),
+                "out/a.ts": "1\n",
+                "LICENSE": MIT,
+            },
+        )
+        (kit / "d/run.py").chmod(0o755)
+        secret = self.write(self.home / "private", {"a.ts": "secret\n"}) / "a.ts"
+        (kit / "out/b.ts").symlink_to(secret)
+        head = self.repository(kit, {})
+        words = ("add", str(kit), "--copy")
+        self.assertIn(
+            "'big/a.ts' cannot be read or is larger than 1 MiB, so it cannot be copied",
+            self.stops(*words, "big=src/big"),
+        )
+        for copy in ("out=src/out", "out/b.ts=src/out/b.ts"):
+            output = self.stops(*words, copy)
+            self.assertIn("'out/b.ts' is a link, so it cannot be copied", output)
+        # As in the last commit: then the record names it.
+        self.assertNotIn("not committed", self.ok(*words, "d=src/d"))
+        self.do(*words, "d=src/d")
+        self.assertEqual(self.record()["items"]["kit/component:d"]["commit"], head)
+        for name, runs in (("run.py", True), ("b.ts", False)):
+            mode = (self.project / "src/d" / name).stat().st_mode
+            self.assertEqual(bool(mode & 0o100), runs, name)
+        self.do("remove", "kit")
+        self.write(kit, {"d/b.ts": "2\n"})  # the same name with other content
+        self.assertIn("note: these files are not committed", self.ok(*words, "d=src/d"))
+        self.do(*words, "d=src/d")
+        commit = self.record()["items"]["kit/component:d"]["commit"]
+        self.assertRegex(commit, r"sha256:[0-9a-f]{64}")
+
+    def test_a_catalog_on_this_computer_that_is_not_read(self) -> None:
+        item = {"name": "x", "type": "registry:ui"}
+        item["files"] = [{"path": "r/a.ts", "type": "registry:ui"}]
+        good = json.dumps({"name": "kit", "items": [item]})
+        secret = self.write(self.home / "private", {"registry.json": good})
+        kit = self.write(self.home / "work/kit", {"r/a.ts": "1\n", "LICENSE": MIT})
+        words = ("add", str(kit), "--component", "x")
+        file = kit / "registry.json"
+        for about, text in (
+            ("good", good),
+            ("a link", ""),
+            ("large", good + " " * (5 << 20)),
+        ):
+            with self.subTest(about):
+                file.unlink(missing_ok=True)
+                if text:
+                    file.write_text(text)
+                else:
+                    file.symlink_to(secret / "registry.json")
+                self.ok("look", str(kit))
+                if about == "good":
+                    self.assertIn("new: src/components/ui/a.ts", self.ok(*words))
+                else:
+                    self.assertNotIn("new:", self.stops(*words))
+
+    def test_the_same_files_twice(self) -> None:
+        self.remote("other/kit", self.parts)
+        words = ("add", KIT, "--copy", "registry/ui/rows.ts=src/x/rows.ts")
+        self.do(*words)
+        before = self.tree()
+        output = self.ok(*words)
+        self.assertIn(
+            "Installed already, nothing to change: kit/component:rows", output
+        )
+        self.assertEqual(self.tree(), before)
+        # Another file of this name gets a number, and is found again by it.
+        words = ("add", KIT, "--copy", "registry/ui/field.tsx=src/y/rows.ts")
+        self.do(*words)
+        self.do("remove", "kit", "--component", "rows")
+        self.assertIn("to change: kit/component:rows-2", self.ok(*words))
+
+    def test_too_many_or_too_large_files(self) -> None:
+        many = {f"many/{number}.ts": "1\n" for number in range(201)}
+        large = {"large/a.ts": "1\n", "large/b.ts": "x" * ((1 << 20) + 1)}
+        self.parts |= {**many, **large, "many/a.exe": "x\n"}
+        self.source(entry("large", "large/b.ts"))
+        for words, text in (
+            (("--copy", "many=src/many"), "these are 201 files; the limit is 200"),
+            (("--copy", "large=src/a"), "'large/b.ts' is larger than 1 MiB, so it can"),
+            (("--component", "large"), "'large/b.ts' is larger than 1 MiB, so the it"),
+        ):
+            with self.subTest(words=words):
+                self.assertIn(text, self.stops("add", KIT, *words))
 
     def test_a_theme_has_only_styles(self) -> None:
         self.source(
@@ -501,6 +801,26 @@ class PlaceTests(Parts):
         )
         self.assertIn("lib/kit/form.tsx", self.where())
 
+    def test_into_a_folder_above_the_app(self) -> None:
+        self.source()
+        web = self.project / "apps/web"
+        self.write(web, {"package.json": "{}"})
+        words = ("--component", "field", "--into")
+        for into, place in (
+            *((".", "apps/web/"), ("", "apps/web/"), ("x/..", "apps/web/")),
+            *(("..", "apps/"), ("../", "apps/"), ("../lib", "apps/lib/")),
+            *(("../..", ""), ("../../src", "src/")),
+        ):
+            with self.subTest(into=into):
+                self.assertEqual(
+                    self.where(*words, into, repo=web),
+                    [f"{place}components/ui/field.tsx"],
+                )
+        for into in ("/", "//", "/etc", "../../..", "../../../x", "a\\b"):
+            with self.subTest(into=into):
+                output = self.stops("add", KIT, *words, into, repo=web)
+                self.assertIn("--into: name a folder inside the project", output)
+
     def test_targets_of_the_item(self) -> None:
         self.parts |= {"r/a.tsx": "1\n", "r/b.ts": "1\n", "r/c.ts": "1\n"}
         self.source(
@@ -516,6 +836,23 @@ class PlaceTests(Parts):
         self.assertIn("new: tools/b.ts\n", output)
         self.assertIn("new: src/c/c.ts\n", output)
         self.assertIn("a file may run or be served by its place", output)
+
+    def test_targets_with_the_name_of_a_folder(self) -> None:
+        self.parts |= {"r/a.tsx": "1\n", "r/b.ts": "1\n", "r/c.svg": "<svg/>\n"}
+        self.source(
+            entry(
+                "x",
+                placed("r/a.tsx", "@ui/x/a.tsx"),
+                placed("r/b.ts", "@other/b.ts"),
+                placed("r/c.svg", "public/x/c.svg", "registry:file"),
+            )
+        )
+        names = {"aliases": {"ui": "@/kit", "components": "@/c"}}
+        self.write(self.project, {"components.json": json.dumps(names)})
+        output = self.ok("add", KIT, "--component", "x")
+        self.assertIn("new: src/kit/x/a.tsx\n", output)
+        self.assertIn("new: src/other/b.ts\n", output)
+        self.assertIn("new: public/x/c.svg; may run or be served by its", output)
 
     def test_an_unsafe_target_stops(self) -> None:
         for goal in ("../x.tsx", "/etc/x.tsx", "~/../x.tsx", "a/../../../x.tsx"):
@@ -577,6 +914,15 @@ class PlaceTests(Parts):
             "add", KIT, "--copy", "registry/ui/rows.ts=src/Components/x/rows.ts"
         )
         self.assertIn("the project spells the folder", output)
+        rows, field = "registry/ui/rows.ts=src/", "registry/ui/field.tsx=src/"
+        for places, text in (
+            (("Parts/a.ts", "parts/b.ts"), "are one folder on some computers"),
+            (("x/a.ts", "x/a.ts/b.ts"), "'src/x/a.ts' would be a file and a folder"),
+            (("x/a.ts", "x/A.ts"), "are one file on some computers"),
+        ):
+            with self.subTest(places=places):
+                copies = ("--copy", rows + places[0], "--copy", field + places[1])
+                self.assertIn(text, self.stops("add", KIT, *copies))
 
     def test_what_is_left_out(self) -> None:
         names = {
@@ -610,6 +956,28 @@ class PlaceTests(Parts):
         ):
             output = self.stops("add", KIT, "--copy", f"kit/a.ts={goal}")
             self.assertIn("cannot be the place of a component", output)
+        # Nothing but the settings of shadcn says that an app is here.
+        self.write(self.project, {"web/components.json": "{}", "web/src/x.ts": ""})
+        output = self.stops("add", KIT, "--copy", "kit/a.ts=web/src/main.ts")
+        self.assertIn("tools load it by themselves", output)
+        self.ok("add", KIT, "--copy", "kit/a.ts=web/src/parts/main.ts")
+
+    def test_a_test_in_an_item_of_a_catalog_is_left_out(self) -> None:
+        self.parts |= dict.fromkeys(
+            ("r/form.test.tsx", "r/b.test.tsx", "r/tests/form.ts"), "x\n"
+        )
+        helper = placed("r/tests/form.ts", "components/ui/help.ts")
+        case = placed("r/b.test.tsx", "components/ui/case.tsx")
+        item = entry("x", "registry/ui/rows.ts", "r/form.test.tsx", case, helper)
+        self.source(item)
+        output = self.ok("add", KIT, "--component", "x")
+        self.assertEqual(
+            re.findall(r"new: (\S+)", output),
+            ["src/components/ui/rows.ts", "src/components/ui/help.ts"],
+        )
+        self.assertIn(
+            "left out, it is a test: 'r/form.test.tsx', 'r/b.test.tsx'\n", output
+        )
 
     def test_two_files_for_one_place(self) -> None:
         self.parts["r/rows.ts"] = "2\n"
@@ -872,6 +1240,45 @@ class PlaceTests(Parts):
             words = ("--copy", f"kit/{name}=src/kit/{name}")
             self.assertIn(text, self.stops("add", KIT, *words))
 
+    def test_nothing_in_a_copied_folder_is_dropped_without_a_word(self) -> None:
+        commit = self.repository(self.home / "work/sub", {"a": "1\n"})
+        for where in ("repository", "clone", "folder"):
+            with self.subTest(where=where):
+                name = f"other/{where}"
+                kit, words = self.server / name, ("--copy", "d=src/d")
+                address = self.remote(name, {"LICENSE": MIT, "d/ok.ts": "1\n"})
+                self.write(kit, {"d/a\\b.ts": "1\n", "d/a\nb.ts": "1\n"})
+                self.save(kit)
+                sub = ("--add", "--cacheinfo", f"160000,{commit},d/sub")
+                self.git(kit, "update-index", *sub)
+                self.git(kit, "commit", "-q", "-m", "x")
+                (kit / "d/sub/.git").mkdir(parents=True)
+                if where == "clone":
+                    address = str(self.home / "work/clone")
+                    self.git(self.base, "clone", "-q", str(kit), address)
+                elif where == "folder":
+                    address = str(kit)
+                    shutil.rmtree(kit / ".git")
+                    self.write(kit, {"d/node_modules/x.ts": "1\n"})
+                output = self.ok("add", address, *words)
+                self.assertEqual(re.findall(r"new: (\S+)", output), ["src/d/ok.ts"])
+                for odd in ("'d/a b.ts'", "'d/a\\\\b.ts'"):
+                    self.assertRegex(
+                        output, f"left out, its name is un.*{re.escape(odd)}"
+                    )
+                if where == "repository":
+                    self.assertRegex(output, "left out, .*'d/sub'")
+                if where == "folder":
+                    self.assertIn("a folder that tools fill: 'd/node_modules/'", output)
+                place = kit if where != "clone" else Path(address)
+                (place / "d/link.ts").symlink_to("ok.ts")
+                if where != "folder":
+                    self.git(place, "add", "d/link.ts")
+                    self.git(place, "commit", "-q", "-m", "x")
+                self.ok("look", address)
+                output = self.stops("add", address, *words)
+                self.assertIn("'d/link.ts' is a link, so it cannot be copied", output)
+
     def test_several_apps_in_one_repository(self) -> None:
         self.source()
         (self.project / "tsconfig.json").unlink()
@@ -889,6 +1296,98 @@ class PlaceTests(Parts):
         with redirect_stdout(io.StringIO()) as out:
             project_sources.main(found[1].split()[2:])
         self.assertIn("new: apps/two/src/components/ui/form.tsx", out.getvalue())
+
+    def test_the_same_component_for_two_apps(self) -> None:
+        self.source(entry("form-2", "registry/ui/rows.ts"))
+        (self.project / "tsconfig.json").unlink()
+        app: dict[str, str | bytes] = {"components.json": "{}", "package.json": "{}"}
+        one, two = (self.project / "apps" / name for name in ("one", "two"))
+        for place in (one, two):
+            self.write(place, {**app, "src/a.ts": "1\n"})
+        words = ("add", KIT, "--component", "form")
+        self.do(*words, repo=one)
+        plan = self.ok(*words, repo=two)
+        self.assertIn("new: apps/two/src/components/ui/form.tsx", plan)
+        self.assertIn(
+            "note: the project has form already, with 'apps/one/src/components/ui/field.tsx' "
+            "and 2 more. This is another copy, with the name form-3\n",  # not form-2, an item
+            plan,
+        )
+        before = self.tree()
+        done = self.do(*words, repo=two)
+        self.assertIn("Copied the component form-3: 3 files", done)
+        for repo in (one, two):
+            self.assertIn("nothing to change", self.ok(*words, repo=repo))
+        about = self.record()["items"]
+        self.assertEqual(
+            about["kit/component:form-3"]["needs"], about["kit/component:form"]["needs"]
+        )
+        # Each goes by itself, and the other one keeps its files.
+        self.do("remove", "kit", "--component", "form")
+        self.assertIn("nothing to change", self.ok(*words, repo=two))
+        self.do(*words, repo=one)
+        self.do("remove", "kit", "--component", "form-3")
+        self.assertEqual(self.tree(), before)
+        self.do(*words, repo=two)
+        # With another state at the source, both are named as what they are.
+        kit = self.server / "other/kit"
+        self.write(kit, {"registry/ui/form.tsx": "2\n"})
+        self.save(kit)
+        self.ok("look", KIT)
+        for repo, name in ((one, "form"), (two, "form-3")):
+            output = self.stops(*words, repo=repo)
+            self.assertIn(
+                f"the component {name} is installed already, from com", output
+            )
+            self.assertIn(f"remove kit --component {name}", output)
+
+    def test_an_app_of_nx(self) -> None:
+        self.source()
+        (self.project / "tsconfig.json").unlink()
+        shutil.rmtree(self.project / "src")
+        self.write(
+            self.project,
+            {
+                "nx.json": "{}",
+                "tsconfig.base.json": '{"compilerOptions": {"paths": {"@o/ui": ["x"]}}}',
+                "apps/shop/project.json": "{}",
+                "apps/shop/tsconfig.json": '{"extends": "../../tsconfig.base.json"}',
+                "apps/shop/src/main.tsx": "1\n",
+            },
+        )
+        shop = self.project / "apps/shop"
+        words = ("--component", "form")
+        self.assertIn(
+            "apps/shop/src/components/ui/form.tsx", self.where(*words, repo=shop)
+        )
+        words = ("--copy", "registry/ui/form.tsx=apps/shop/src/x/form.tsx")
+        output = self.ok("add", KIT, *words)
+        self.assertIn("the code of the project is in apps/shop/src (", output)
+        words = ("--copy", "registry/ui/rows.ts=apps/shop/src/main.ts")
+        self.assertIn("tools load it by themselves", self.stops("add", KIT, *words))
+
+    def test_a_repository_with_packages_and_no_settings_for_components(self) -> None:
+        self.source()
+        (self.project / "tsconfig.json").unlink()
+        shutil.rmtree(self.project / "src")
+        self.assertIn("components/ui/form.tsx", self.where())  # a new project
+        names = [f"apps/a{number}" for number in range(6)]
+        for count in (1, 6):
+            for name in names[:count]:
+                files = {"package.json": "{}", "src/a.ts": "1\n"}
+                self.write(self.project / name, {**files})
+            with self.subTest(count=count):
+                output = self.stops("add", KIT, "--component", "form")
+                self.assertIn("nothing says which of them this is for", output)
+                self.assertEqual("and 1 more" in output, count == 6)
+                self.assertIn("with --into", output)
+                found = re.findall(r"`(python3 [^`]*)`", output)
+                self.assertEqual(len(found), min(count, 5))
+                with redirect_stdout(io.StringIO()) as out:
+                    project_sources.main(shlex.split(found[0])[2:])
+                self.assertIn("new: apps/a0/src/components/ui/form.tsx", out.getvalue())
+        words = ("--component", "form", "--into", ".")
+        self.assertIn("components/ui/form.tsx", self.where(*words))
 
 
 class NeedTests(Parts):
@@ -909,6 +1408,35 @@ class NeedTests(Parts):
         self.assertNotIn("retro", output)
         self.assertIn("MISSING parts of shadcn/ui: badge, chart\n", output)
         self.assertIn("the source has items with these names too: chart.", output)
+
+    def test_an_item_that_is_twice_or_has_its_content_in_a_file(self) -> None:
+        inside = {"name": "built", "type": "registry:ui"}
+        content = 'import "@/lib/utils"\n'
+        file = {"path": "gone/built.tsx", "type": "registry:ui", "content": content}
+        lost = {**inside, "name": "lost", "files": [{"path": "gone/lost.tsx"}]}
+        self.parts |= {
+            "built.json": json.dumps({**inside, "files": [file]}),
+            "alone.json": json.dumps({**inside, "name": "alone", "files": [file]}),
+            "lost.json": json.dumps(lost),
+            "other.json": json.dumps({**inside, "name": "x", "files": [file]}),
+        }
+        self.source(
+            *(entry("rows", "registry/ui/rows.ts"), entry("rows", "r/rows.ts")),
+            entry("built", "gone/built.tsx"),
+            entry("lost", "gone/lost.tsx"),
+        )
+        output = self.stops("add", KIT, "--component", "rows")
+        self.assertIn("registry.json has the item 'rows' twice; copy its files", output)
+        for name in ("built", "alone"):  # the second one is in no list
+            self.do("add", KIT, "--component", name, "--into", f"src/{name}")
+            place = f"src/{name}/components/ui/built.tsx"
+            self.assertEqual((self.project / place).read_text(), content)
+            about = self.record()["items"][f"kit/component:{name}"]
+            self.assertEqual(about["from"], {place: f"{name}.json"})
+        output = self.stops("add", KIT, "--component", "lost")
+        self.assertIn("the item 'lost' names files that the source does not", output)
+        output = self.stops("add", KIT, "--component", "other")  # of another name
+        self.assertIn("registry.json has no item 'other'", output)
 
     def test_packages_of_files_that_stay_are_not_missing(self) -> None:
         self.source(
@@ -1212,6 +1740,7 @@ class RemoveTests(Parts):
         output = self.ok("remove", "kit")
         self.assertIn("ask the user, because Git has no copy of 'src/", output)
         self.assertIn("  1. Delete: `python3 ", output)
+        self.assertIn("The search found no use of it in the project", output)
         self.assertNotIn("Replace the uses", output)
         self.save(self.project)
         output = self.ok("remove", "kit")
@@ -1310,6 +1839,102 @@ class RemoveTests(Parts):
         )
         done = self.do("remove", "kit")  # the same lines when the files are gone
         self.assertEqual(re.findall(r"^    (\S+) imports", done, re.M), found)
+
+    def test_uses_in_mocks_styles_and_over_two_lines(self) -> None:
+        self.parts |= {
+            "s/_vars.scss": "$a: 1;\n",
+            "s/list/_index.scss": "",
+            "s/form.scss": "",
+            "s/form.ts": "1\n",
+        }
+        self.remote("other/kit", self.parts)
+        self.do("add", KIT, "--copy", "s=src/s")
+        uses: dict[str, str | bytes] = {
+            "src/a.scss": '@use "s/vars" as v;\n',
+            "src/b.scss": '@import "x", "./s/vars";\n',
+            "src/c.scss": '@forward "s/list";\n',
+            "src/d.vue": '<style lang="scss">\n@use "@/s/vars";\n</style>\n',
+            "src/deep/e.scss": '@use "s/vars.scss";\n',  # from a folder of the settings
+            "src/f.vue": '<style\n  src="./s/form.scss"\n></style>\n',
+            "src/g.test.ts": 'vi.mock("./s/form", () => ({}))\n',
+            "src/h.ts": 'import(\n  /* webpackChunkName: "f" */ "./s/form"\n)\n',
+        }
+        none: dict[str, str | bytes] = {
+            "src/x.ts": '/* import "./s/form" */\n',
+            "src/y.scss": '@use "s/form/vars";\n@use "sass:list";\n',
+        }
+        self.write(self.project, uses | none)
+        self.save(self.project)
+        output = self.ok("remove", "kit")
+        found = re.findall(r"^    (\S+?):\d+ imports", output, re.M)
+        self.assertEqual(found, sorted(uses))
+        done = self.do("remove", "kit")
+        self.assertEqual(re.findall(r"^    (\S+?):\d+ imports", done, re.M), found)
+
+    def test_uses_by_the_exports_of_a_package(self) -> None:
+        self.source()
+        exports = {
+            ".": "./src/index.ts",
+            "./widgets/*": {"types": "./dist/*.d.ts", "import": "./src/parts/*.tsx"},
+            "./widgets/own/*": "./src/own/*.tsx",
+            "./rows": ["./src/parts/rows.ts"],
+            "./built/*": "./dist/parts/*.js",
+            "./*.js": "./src/own/*.tsx",
+        }
+        about = {"name": "@w/ui", "exports": exports}
+        uses = {
+            "a": "@w/ui/widgets/form",
+            "b": "@w/ui/rows",
+            "c": "@w/ui/built/form",  # of a build that Git does not have
+            "d": "@w/one",
+        }
+        none = {
+            "x1": "@w/ui/widgets/own/form",
+            "x2": "@w/ui/form.js",  # by its end alone, it would be the new one
+            "x3": "@w/ui",
+            "x4": "@w/ui/widgets/other",
+        }
+        self.write(
+            self.project,
+            {
+                "packages/ui/package.json": json.dumps(about),
+                "packages/ui/src/index.ts": "1\n",
+                "packages/ui/src/own/form.tsx": "1\n",
+                "packages/one/package.json": json.dumps(
+                    {"name": "@w/one", "exports": "./src/parts/one.ts"}
+                ),
+                **{f"web/{n}.ts": f'import "{x}"\n' for n, x in (uses | none).items()},
+            },
+        )
+        self.do("add", KIT, "--copy", "registry/ui=packages/ui/src/parts")
+        rows = "registry/ui/rows.ts=packages/one/src/parts/one.ts"
+        self.do("add", KIT, "--copy", rows)
+        self.save(self.project)
+        output = self.ok("remove", "kit")
+        found = re.findall(r"^    web/(\w+)\.ts:1 imports", output, re.M)
+        self.assertEqual(found, sorted(uses), output)
+
+    def test_what_still_uses_a_changed_file_is_named_before_its_deletion(self) -> None:
+        self.source()
+        self.add("form")
+        self.write(
+            self.project,
+            {
+                "src/components/ui/form.tsx": "mine\n",
+                "src/page.tsx": 'import "@/components/ui/form"\n',
+            },
+        )
+        self.save(self.project)
+        done = self.do("remove", "kit")
+        self.assertNotIn("BROKEN", done)
+        use = "    src/page.tsx:1 imports '@/components/ui/form'\n"
+        self.assertIn(
+            f"STILL USED, what was changed here and stays: 1 lines\n{use}", done
+        )
+        self.assertLess(
+            done.index(use), done.index("Does the user want them gone too?")
+        )
+        self.assertIn("Replace these uses first", done)
 
     def test_a_file_that_has_another_name_now(self) -> None:
         self.source()
@@ -1488,6 +2113,59 @@ class ImportTests(unittest.TestCase):
             ["https://x.example/a.js", "npm:a@1", "data:text/javascript"],
         )
 
+    def test_imports_over_several_lines_and_beside_comments(self) -> None:
+        text = (
+            'const a = lazy(() => import(/* webpackChunkName: "a" */ "./a"))\n'
+            "const b = import(\n  // soon\n  './b'\n)\n"
+            'import c /* or "./x1" */ from "./c" // "/*"\n'
+            '/* import "./x2" */ import "./d"\n'
+            '/*\nimport "./x3"\n*/ import "./e"\n'
+            '{/* <A from="./x4" /> */}\n{/*\n  from "./x5"\n*/}\n'
+            'const f = "/*", g = require("./f"), h = "*/"\n'
+            'path.replace(/\\/*$/, "")\nconst i = require("./g")\n/** A note. */\n'
+            '/* never closed\nimport "./h"\n'
+        )
+        rows = components.imports_in("a.tsx", text)
+        self.assertEqual(
+            [(row.line, row.spec) for row in rows],
+            [(1, "./a"), (4, "./b"), (6, "./c"), (7, "./d"), (10, "./e")]
+            + [(15, "./f"), (17, "./g"), (20, "./h")],
+        )
+        sheet = (
+            '/* @import "./x.css"; */\n/*\n@import "./y.css";\n*/\n@import "./a.css";'
+        )
+        self.assertEqual(self.specs("a.css", sheet), ["./a.css"])
+
+    def test_mocks_and_the_tags_of_vue(self) -> None:
+        text = (
+            'vi.mock("./a", () => ({}))\njest.requireActual<typeof A>("./b")\n'
+            'vi.importActual("./c")\njest.fn("./x")\nvi.stubEnv("NODE_ENV", "x")\n'
+            'server.mock("./x")\nrequire.resolve("./d")\n'
+        )
+        self.assertEqual(self.specs("a.test.ts", text), ["./a", "./b", "./c", "./d"])
+        text = (
+            '<script setup src="./a.ts"></script>\n<template src="./a.html" />\n'
+            '<style\n  lang="scss"\n  src="./a.scss"\n></style>\n<img src="./x.png">\n'
+        )
+        rows = components.imports_in("a.vue", text)
+        self.assertEqual(
+            [(row.line, row.spec) for row in rows],
+            [(1, "./a.ts"), (2, "./a.html"), (5, "./a.scss")],
+        )
+        self.assertEqual(self.specs("a.ts", text), [])
+
+    def test_style_sheets_of_sass(self) -> None:
+        text = (
+            '@use "a" as x;\n@use "sass:math";\n@forward "b/c" show d;\n'
+            "@import 'd', \"e\", 'f.css';\n// @use \"x\"\n@use it well\n"
+        )
+        rows = components.imports_in("a.scss", text)
+        self.assertEqual(
+            [(row.how, row.spec) for row in rows],
+            [("use", "a"), ("forward", "b/c")]
+            + [("import", "d"), ("import", "e"), ("import", "f.css")],
+        )
+
     def test_how_a_file_is_named_from_another_one(self) -> None:
         layout = components.Layout("", "src", "", {"$lib/": "src/lib"}, {})
         for place, spec, said in (
@@ -1533,6 +2211,10 @@ class ImportTests(unittest.TestCase):
                 found = components._json_with_comments(file)
                 self.assertLess(time.monotonic() - start, 2)
         self.assertEqual(found, {"a": [1, 2]})
+        for text in ('"\\' * 2_400, "/*" * 2_400, "from\n" * 1_000, "<style " * 700):
+            start = time.monotonic()
+            components.imports_in("a.vue", f"*/{text}\n" * (MAX // len(text)))
+            self.assertLess(time.monotonic() - start, 5, text[:9])
         text = "from ....." * 10_000
         start = time.monotonic()
         components.imports_in("a.py", "\n".join(["from ....."] * 10_000) + text[:4_000])

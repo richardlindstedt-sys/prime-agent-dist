@@ -11,7 +11,9 @@ import decimal
 import json
 import os
 from pathlib import Path
+import re
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -48,6 +50,11 @@ REFERENCE = {
 }
 MAX_PROTOCOL_BYTES = 1024 * 1024
 MAX_HARNESS_BYTES = core.MAX_FILE
+LOCK = "harness_state.json.lock"
+# The runtime clears the lock of a process that is gone, but not a newer one.
+LOCK_SECONDS = 10
+LOCK_OWNER = re.compile(rb"([0-9]+) \S+\n")
+TEMPORARY = re.compile(r"harness_state\.json\.([0-9]+)\.[0-9a-f]{32}\.tmp")
 
 
 def _strict_json(raw):
@@ -229,22 +236,54 @@ def _runtime_source():
     raise core.SetupError("trusted Prime Agent 0.10.10 runtime package was not found")
 
 
+def _dead_lock_age(parent):
+    """Seconds since a process that is gone made the lock, or None if that is unsure."""
+    try:
+        lock = core._dir(parent, LOCK)
+        try:
+            age = time.time() - os.fstat(lock).st_mtime
+            owner = core._read(lock, "owner")
+        finally:
+            os.close(lock)
+    except (core.SetupError, OSError):
+        return None
+    if owner is None or not owner[0]:
+        # Stopped before it wrote its number, for which it needs only a moment.
+        return age if age > LOCK_SECONDS else None
+    match = LOCK_OWNER.fullmatch(owner[0])
+    return age if age >= 0 and match and core._process_gone(match[1]) else None
+
+
 def _runtime_artifacts(root):
+    """Refuse a lock or temporary file that a running program may still use.
+
+    Return the seconds until the runtime clears the lock of a killed one by itself.
+    """
     parent, _ = core._parent(root, "harness/harness_state.json")
     if parent is None:
-        return
+        return 0
+    wait = 0
     try:
-        names = set(core._listdir(parent))
-        if any(
-            n == "harness_state.json.lock"
-            or (n.startswith("harness_state.json.") and n.endswith(".tmp"))
-            for n in names
-        ):
+        for name in sorted(core._listdir(parent)):
+            if name == LOCK:
+                age = _dead_lock_age(parent)
+                if age is not None:
+                    wait = max(0, LOCK_SECONDS + 0.1 - age)
+                    continue
+            elif name.startswith("harness_state.json.") and name.endswith(".tmp"):
+                left = TEMPORARY.fullmatch(name)
+                if left and core._process_gone(left[1]):
+                    continue
+            else:
+                continue
             raise core.SetupError(
-                "existing harness lock or temporary file; inspect it manually"
+                f"{core._where(parent, name)}: a program may be using this lock or "
+                "temporary file of the harness; stop Prime Agent, and delete it if it "
+                "stays, then run setup again"
             )
     finally:
         os.close(parent)
+    return wait
 
 
 def _runtime_worker(home, specs, action, remove=()):
@@ -496,7 +535,6 @@ def _run_kernel(home, specs, action, remove=()):
             + ")"
         )
         kernel_home = "/dev/null"
-        kernel_agent = "/dev/null"
     else:
         cell = (
             package_load
@@ -512,7 +550,6 @@ def _run_kernel(home, specs, action, remove=()):
             + ")"
         )
         kernel_home = os.fspath(home)
-        kernel_agent = str(Path(home) / ".prime/agent")
     requests = (
         json.dumps({"type": "execute", "id": "installer", "code": cell})
         + "\n"
@@ -521,7 +558,9 @@ def _run_kernel(home, specs, action, remove=()):
     )
     env = {
         "HOME": kernel_home,
-        "PRIME_AGENT_CODING_AGENT_DIR": kernel_agent,
+        # Not the folder of the user: with refinements switched off in its settings,
+        # the runtime saves nothing. The worker names the folder of the state itself.
+        "PRIME_AGENT_CODING_AGENT_DIR": "/dev/null",
         "PATH": "/usr/bin:/bin",
         "TMPDIR": "/dev/null",
         "TMP": "/dev/null",
@@ -533,6 +572,10 @@ def _run_kernel(home, specs, action, remove=()):
         "PI_OFFLINE": "1",
         "LANG": "C",
     }
+    # Ctrl+C would kill the kernel while it holds its lock. So it waits until the
+    # entries are written, which takes about a second.
+    held = {signal.SIGINT, signal.SIGTERM} if action == "direct" else set()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
     try:
         code, output = _protocol(
             [sys.executable, "-I", "-B", "-c", bootstrap], requests, env
@@ -553,3 +596,5 @@ def _run_kernel(home, specs, action, remove=()):
             raise core.SetupError("harness kernel failed")
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise core.SetupError("harness kernel failed") from exc
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)

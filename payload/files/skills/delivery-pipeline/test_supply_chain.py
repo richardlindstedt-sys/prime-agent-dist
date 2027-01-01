@@ -8,11 +8,14 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -452,6 +455,34 @@ class CheckTests(Base):
         self.assertEqual(code, 2, out)
         self.assertIn("did not find a token in a binary file", out)
 
+    def test_the_advice_for_a_false_positive_names_the_commit_that_it_needs(self):
+        (self.repo / "test.p12").write_bytes(b"\0TOKEN = ")
+        self.commit()
+        found = git(self.repo, "rev-parse", "HEAD:test.p12")
+        empty = self.remote("empty.git")
+        needs = (
+            "  An entry in .betterleaksignore counts only after you commit that file."
+        )
+        # An entry without a commit changes nothing for these two.
+        self.write(".betterleaksignore", f"{found}\n")
+        for options in ((), ("--outgoing", empty)):
+            with self.subTest(options=options):
+                code, out = self.run_check(*options)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(out.splitlines().count(needs), 1, out)
+        # The look at the files as they are reads it at once.
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 0, out)
+        self.write(".betterleaksignore", "")
+        code, out = self.run_check("--worktree")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(needs, out)
+        self.write(".betterleaksignore", f"{found}\n")
+        self.commit()
+        code, out = self.run_check("--outgoing", empty)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(needs, out)
+
     def test_a_kind_of_file_is_accepted_by_its_git_id(self):
         (self.repo / "test.p12").write_bytes(b"\0TOKEN = ")
         self.commit()
@@ -672,6 +703,128 @@ class CheckTests(Base):
         self.assertIn(f"found in {everything} commits", out)
         said = "a push address did not answer, so all commits count as new to it"
         self.assertIn(said, out)
+
+    def test_a_fork_that_is_ahead_and_shares_an_old_tag(self):
+        git(self.repo, "tag", "v1")
+        self.write("leak", "1")
+        self.commit()
+        leak = self.head()
+        url = self.remote("fork.git")
+        git(self.repo, "push", "-q", "--tags", url, "main")
+        git(self.base, "clone", "-q", url, "other")
+        git(self.base / "other", "commit", "-q", "--allow-empty", "-m", "theirs")
+        git(self.base / "other", "push", "-q", "origin", "main")
+        git(self.repo, "remote", "add", "fork", url)
+        self.write("work", "1")
+        self.commit()
+        names = git(self.repo, "for-each-ref")
+        # Nothing was fetched from it, and of what it has only the tag is here.
+        for where in ("fork", url):
+            with self.subTest(where=where):
+                self.assertEqual(self.outgoing(where, leak), (0, 1))
+                self.assertEqual(git(self.repo, "for-each-ref"), names)
+        self.assertEqual(self.outgoing("fork", self.head()), (1, 1))
+
+    def test_a_merge_takes_a_line_over_into_a_renamed_file(self):
+        rows = [f"row {n}\n" for n in range(40)]
+        self.write("old.py", "".join(rows))
+        self.write("other.py", "x = 1\n")
+        self.commit()
+        git(self.repo, "checkout", "-q", "-b", "theirs")
+        self.write("old.py", "".join([*rows[:20], "theirs\n", *rows[20:]]))
+        self.commit()
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "mv", "old.py", "new name.py")
+        self.commit()
+        git(self.repo, "merge", "-q", "--no-commit", "theirs")
+        self.write("other.py", "x = 2\n")
+        self.commit()
+        git(self.repo, "remote", "add", "origin", self.remote("shared.git"))
+        git(self.repo, "push", "-q", "origin", "theirs")
+        leak = {"rule_id": "x", "attributes": {"git.sha": self.head()}}
+        # The last line is one that only the merge has.
+        for path, line, code in (("new name.py", 21, 0), ("other.py", 1, 1)):
+            with self.subTest(path=path):
+                place = {"path": path, "start_line": line, "end_line": line}
+                self.plan(leaks=[leak | {"location": place}])
+                result, out = self.run_check("--outgoing", "origin")
+                self.assertEqual(result, code, out)
+
+    def git_program(self, lines):
+        """Put a `git` before the real one that does these lines of shell first."""
+        program = self.base / "bin/git"
+        program.write_text(f'#!/bin/sh\n{lines}\nexec {shutil.which("git")} "$@"\n')
+        program.chmod(0o755)
+
+    def test_an_older_git_downloads_nothing_for_the_question(self):
+        url = self.remote("large.git")
+        git(self.base / "large.git", "config", "uploadpack.allowFilter", "true")
+        # A name for a file, which a partial clone knows and does not have.
+        git(
+            self.repo,
+            "tag",
+            "file",
+            git(self.repo, "rev-parse", "HEAD:requirements.txt"),
+        )
+        for name, more in (("plain", ()), ("with-file", ("file",))):
+            with self.subTest(name=name):
+                git(self.repo, "push", "-q", url, "main", *more)
+                partial = ("clone", "-q", "--filter=blob:none", "--no-checkout")
+                git(self.base, *partial, f"file://{url}", name)
+                self.write(name, "1")
+                self.commit()
+                git(self.repo, "push", "-q", url, f"main:refs/heads/{name}")
+                before = git(self.base / name, "count-objects", "-v")
+                os.chdir(self.base / name)
+                # Git before 2.45 does not know this variable.
+                self.git_program("unset GIT_NO_LAZY_FETCH")
+                self.assertEqual(self.outgoing("origin"), (0, 0))
+                (self.base / "bin/git").unlink()
+                if not more:
+                    after = git(self.base / name, "count-objects", "-v")
+                    self.assertEqual(after, before)
+
+    def test_an_ssh_that_waits_for_a_password_ends_with_the_question(self):
+        # It would go on reading the terminal, and with the echo switched off.
+        ssh, started = self.base / "ssh", self.base / "started"
+        ssh.write_text(f"#!/bin/sh\necho $$ >{started}\nexec sleep 60\n")
+        ssh.chmod(0o755)
+        git(self.repo, "remote", "add", "origin", "ssh://host/app.git")
+        with (
+            mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": str(ssh)}),
+            mock.patch.object(supply_chain, "ASK_SECONDS", 1),
+        ):
+            code, out = self.run_check("--outgoing", "origin")
+        self.assertEqual(code, 0, out)
+        self.assertIn("the remote did not answer", out)
+        pid = int(started.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        self.fail("ssh still runs")
+
+    def test_a_folder_of_another_owner_that_the_user_allows(self):
+        # As in a container: Git then asks the user's own settings for this folder.
+        self.git_program("export GIT_TEST_ASSUME_DIFFERENT_OWNER=1")
+        code, out = self.run_check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("git config --global --add safe.directory", out)
+        settings = self.base / "gitconfig"
+        settings.write_text('[safe]\n\tdirectory = "*"\n')
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(settings)}):
+            for options in ((), ("--worktree",), ("setup",)):
+                with self.subTest(options=options):
+                    code, out = self.run_check(*options)
+                    self.assertEqual(code, 0, out)
+        # Nothing else of these settings counts.
+        settings.write_text('[safe]\n\tdirectory = "*"\n[core]\n\tbare = x\n')
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(settings)}):
+            code, out = self.run_check()
+        self.assertEqual(code, 0, out)
 
     def test_every_push_address_counts(self):
         start = self.head().strip()
@@ -1036,9 +1189,22 @@ class CheckTests(Base):
         code, out = self.run_check("--outgoing", "origin")
         self.assertEqual(code, 1, out)
         self.assertIn("FAILED: malware: alpha 2.0", out)
-        # A run without --outgoing checks them; so does a push without that line.
-        self.plan(parts="requirements", groups={"pkg:pypi/alpha@2.0": bad})
+        # So it is in a run without --outgoing, where nothing else about packages stops.
         self.assertEqual(self.run_check()[0], 1)
+        self.write("pyproject.toml", '[project]\ndependencies = ["beta"]\n')
+        self.commit()
+        self.plan(parts="requirements", groups={"pkg:pypi/alpha@2.0": bad})
+        for options in ((), ("--worktree",)):
+            with self.subTest(options=options):
+                code, out = self.run_check(*options)
+                self.assertEqual(code, 0, out)
+                said = (
+                    "ENVIRONMENT.md says Not wanted: vulnerability scan, so the packag"
+                )
+                self.assertIn(said, out)
+                self.assertIn("  1 known vulnerabilities are not shown\n", out)
+                self.assertIn("  packages not checked: pyproject.toml: beta;", out)
+        # Without that line, they stop a push and the full check.
         for text in (
             "Not wanted: secret scan\n",
             "Not wanted: vulnerability scan for docs\n",
@@ -1049,6 +1215,7 @@ class CheckTests(Base):
                 self.write("ENVIRONMENT.md", text)
                 self.commit()
                 self.assertEqual(self.run_check("--outgoing", "origin")[0], 1)
+                self.assertEqual(self.run_check()[0], 1)
 
     def test_a_list_of_vulnerabilities_that_was_kept_can_do(self):
         kept = self.base / "cache/osv/osv-scalibr/PyPI/all.zip"
@@ -1338,6 +1505,20 @@ class CheckTests(Base):
         self.write("osv-scanner.toml", head + 'reason = "why"\n')
         self.commit()
         self.assertIn("GHSA-1 is no longer needed", self.run_check()[1])
+
+    def test_settings_of_the_scanner_without_exceptions(self):
+        override = '[[PackageOverrides]]\nname = "alpha"\nignore = true\n'
+        for text, code, expected in (
+            (override, 0, "[[PackageOverrides]] does not count here"),
+            ("# No exceptions yet.\n", 0, "OK: commit"),
+            ("IgnoredVulns = 1\n", 2, "no readable [[IgnoredVulns]]"),
+        ):
+            with self.subTest(text=text):
+                self.write("osv-scanner.toml", text)
+                self.commit()
+                result, out = self.run_check()
+                self.assertEqual(result, code, out)
+                self.assertIn(expected, out)
 
     def test_a_missing_version_elsewhere_is_only_named(self):
         # A Go module in another folder of the repository, and a Gradle wrapper.
@@ -1738,6 +1919,68 @@ class CheckTests(Base):
         self.assertNotEqual(script.read_text(), "mine")
         self.assertEqual(workflow.read_text(), "mine")
 
+    def test_setup_names_the_root_for_its_next_command(self):
+        (self.repo / "inner").mkdir()
+        for folder, said in ((self.repo, "`, which"), (self.repo / "inner", "` in '/")):
+            shutil.rmtree(self.repo / "scripts", ignore_errors=True)
+            with contextlib.chdir(folder):
+                _, out = self.run_check("setup")
+            self.assertIn(f"scripts/supply_chain.py --worktree{said}", out)
+
+    def test_a_manifest_that_is_nested_too_deep_has_no_content(self):
+        path = self.repo / "package.json"
+        for text in ("[" * 100_000, f"[{'9' * 5000}]"):
+            path.write_text(text)
+            self.assertEqual(supply_chain._load(path), {})
+
+    def test_nothing_runs_a_script_of_the_project_with_this_name(self):
+        self.write("scripts/supply_chain.py", "print('mine')\n")
+        self.write("scripts/check", "#!/bin/sh\n")
+        (self.repo / "scripts/check").chmod(0o755)
+        code, out = self.run_check("setup", "--github", "--hook")
+        self.assertEqual(code, 1, out)
+        self.assertIn("kept: scripts/supply_chain.py already exists", out)
+        said = "not written: .github/workflows/supply-chain.yml, .githooks/pre-push, "
+        self.assertIn(said, out)
+        self.assertIn("Give it another name, then repeat this", out)
+        self.assertNotIn("Next:", out)
+        for name in (".github", ".githooks", "scripts/.gitattributes"):
+            self.assertFalse((self.repo / name).exists(), name)
+        # An older copy of this check knows what the hook asks for.
+        self.write("scripts/supply_chain.py", 'parser.add_argument("--outgoing")\n')
+        code, out = self.run_check("setup", "--hook")
+        self.assertEqual(code, 1, out)
+        self.assertIn("written: .githooks/pre-push\n", out)
+
+    def test_setup_writes_nothing_outside_of_the_repository(self):
+        outside = self.base / "shared"
+        outside.mkdir()
+        (self.repo / "scripts").symlink_to(outside)
+        code, out = self.run_check("setup", "--github")
+        self.assertEqual(code, 1, out)
+        said = "not written: scripts/supply_chain.py: a link leads out of this repo"
+        self.assertIn(said, out)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.repo / ".github").exists())
+        # A link to another folder of the repository is no problem.
+        (self.repo / "scripts").unlink()
+        (self.repo / "tools").mkdir()
+        (self.repo / "scripts").symlink_to("tools")
+        code, out = self.run_check("setup")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.repo / "tools/supply_chain.py").is_file())
+        # Hooks that several projects share stay as they are; the script gets newer.
+        self.write("tools/supply_chain.py", "# an older version\n")
+        (outside / "pre-push").write_text(
+            "#!/bin/sh\npython3 scripts/supply_chain.py\n"
+        )
+        (self.repo / ".githooks").symlink_to(outside)
+        self.write("tools/check", "#!/bin/sh\n")
+        (self.repo / "tools/check").chmod(0o755)
+        code, out = self.run_check("setup", "--update")
+        self.assertIn("written: scripts/supply_chain.py\n", out)
+        self.assertEqual([path.name for path in outside.iterdir()], ["pre-push"])
+
     def test_the_workflow_checks_the_main_branch(self):
         git(self.repo, "checkout", "-q", "-b", "feature/x")
         self.run_check("setup", "--github")
@@ -1785,6 +2028,7 @@ exit [int](Test-Path broken)
 """
 # Stands in for scripts/supply_chain.py: a file "leak" is a secret.
 FAKE_SCAN = """\
+# Knows --outgoing.
 import os, sys
 with open(os.environ["LOG"], "a") as log:
     print("scan", *sys.argv[1:], sys.stdin.read(), file=log)
@@ -2441,8 +2685,153 @@ class ProjectFileTests(Base):
         self.write("app/pyproject.toml", "[tool.poetry.dependencies]\npython = '3'\n")
         self.assertEqual(self.missing(), [])
         self.write("app/setup.py", "setup(install_requires=['a'])")
-        self.assertIn("app/setup.py: its packages; needs", self.missing()[0])
+        self.assertIn("app/setup.py: a; needs", self.missing()[0])
         self.assertEqual(self.missing(("pkg:pypi/a@1", "app/requirements.txt")), [])
+
+    def test_the_packages_of_a_setup_file_by_their_names(self):
+        tests = ("pkg:pypi/t@1", "requirements-dev.txt")  # pinned, for the tests only
+        needs = "; needs requirements.txt with `==`"
+        listed = "from setuptools import setup\nNEEDED = ['A_b>=1', 'c[x]; os_name']\n"
+        for name, text, missing in (
+            ("setup.py", "setup(install_requires=['t', 'a>1'])", "a"),
+            ("setup.py", "setup(extras_require={'x': ['t'], 'y': ['a', 'b']})", "a, b"),
+            (
+                "setup.py",
+                "setup(extras_require={'x': 'a'}, install_requires='b')",
+                "a, b",
+            ),
+            ("setup.py", f"{listed}setup(install_requires=NEEDED)", "a-b, c"),
+            ("setup.py", "setup(install_requires=[])", ""),
+            # Computed: as before, one package that was read has to do.
+            ("setup.py", "setup(install_requires=open('needs').read())", ""),
+            ("setup.py", f"{listed}NEEDED += x\nsetup(install_requires=NEEDED)", ""),
+            ("setup.py", "setup(**{'install_requires': ['a']})", ""),
+            ("setup.py", "setup(install_requires=['a']", ""),
+            ("setup.cfg", "[options]\ninstall_requires =\n  # why\n  t\n  a>1\n", "a"),
+            ("setup.cfg", "[options.extras_require]\nx = t; a\ny =\n  b\n", "a, b"),
+            ("setup.cfg", "[options]\ninstall_requires = file: needs.txt\n", ""),
+            ("setup.cfg", "install_requires = a\n", ""),
+        ):
+            with self.subTest(text=text):
+                self.write(name, text)
+                expected = [f"{name}: {missing}{needs}"] if missing else []
+                self.assertEqual(self.missing(tests), expected)
+                (self.repo / name).unlink()
+        self.write("setup.py", "setup(install_requires=open('needs').read())")
+        self.assertEqual(self.missing(), [f"setup.py: its packages{needs}"])
+        # A package of this repository is none to look for.
+        self.write("setup.py", "setup(name='app', install_requires=['My_core'])")
+        self.write("core/setup.cfg", "[metadata]\nname = my-core\n")
+        self.assertEqual(self.missing(), [])
+
+    def test_the_packages_of_a_pipfile_by_their_names(self):
+        self.write(
+            "Pipfile",
+            '[packages]\na = "*"\nhere = {path = "."}\n'
+            'own = {git = "https://example.com/own"}\n[dev-packages]\nT_x = "*"\n',
+        )
+        # Pinned, for the tests only.
+        found = self.missing(("pkg:pypi/t-x@1", "requirements-dev.txt"))
+        self.assertEqual(found, ["Pipfile: a; needs Pipfile.lock"])
+        # Syft reads only "default", not the packages for the development.
+        lock = self.repo / "Pipfile.lock"
+        pins = {
+            "default": {"a": {"version": "==1"}},
+            "develop": {"t-x": {"version": "==2"}},
+        }
+        lock.write_text(json.dumps(pins))
+        supply_chain.make_readable(self.repo)
+        self.assertEqual(
+            json.loads(lock.read_text())["default"], pins["default"] | pins["develop"]
+        )
+
+    def test_requirements_files_that_windows_wrote(self):
+        # `pip freeze > requirements.txt` in PowerShell. pip reads these, Syft does not.
+        for code in ("utf-16", "utf-8-sig"):
+            with self.subTest(code=code):
+                file = self.repo / "requirements.txt"
+                file.write_bytes("a>=1\r\nb==1\r\n".encode(code))
+                found = self.missing(("pkg:pypi/b@1", "requirements.txt"))
+                self.assertEqual(
+                    found, ["requirements.txt: a; needs an exact version (`==`)"]
+                )
+                self.assertEqual(file.read_bytes()[:4], b"a>=1")
+
+    def test_a_package_that_the_cargo_workspace_renames(self):
+        self.write(
+            "Cargo.toml",
+            '[workspace.dependencies]\nfoo = { package = "real-foo", version = "1" }\n'
+            'bar = "1"\n[dependencies]\nfoo.workspace = true\n',
+        )
+        member = "[dependencies]\nfoo = { workspace = true }\nbar.workspace = true\n"
+        self.write("crates/one/Cargo.toml", member)
+        bar = ("pkg:cargo/bar@1.0", "Cargo.lock")
+        foo = ("pkg:cargo/real-foo@1.0", "Cargo.lock")
+        self.assertEqual(self.missing(foo, bar), [])
+        self.assertEqual(
+            [line.split(";")[0] for line in self.missing(bar)],
+            ["Cargo.toml: real-foo", "crates/one/Cargo.toml: real-foo"],
+        )
+
+    def test_prose_beside_requirements_files_lists_no_packages(self):
+        prose = (
+            "Notes\n\nThese files name our packages.\nPython >= 3.11 is needed.\n"
+            "https://example.com/a?b==c\n"
+        )
+        self.write("requirements/notes.txt", prose)
+        self.write("docs/requirements.txt", "The customer wants:\n- a login (fast)\n")
+        self.assertEqual(self.missing(), [])
+        left_out = ": this text lists no packages, so it was left out"
+        self.assertEqual(
+            supply_chain._named_only(self.repo),
+            [
+                f"  {name}{left_out}"
+                for name in ("docs/requirements.txt", "requirements/notes.txt")
+            ],
+        )
+        # A list of packages with a mistake in it is none of these.
+        for text in (
+            *("a\nb\n", "a>=1\nb c d\n", "a[x] ; os_name == 'nt'\n", "a==1 b\n"),
+            # conda writes the first, and the others have a mistake
+            "# platform: linux-64\nnumpy=1.21.2=py39h20f2e39_0\ndjango=2.0.1=py39_0\n",
+            "a   1.21.2   py39h20f2e39_0   conda-forge\n",
+            *(
+                "a --no-binary=a -v\nb\n",
+                "a=2.0\n",
+                "a\nb c\n",
+                "a, b, c, d, e\n",
+                "a^2.0\n",
+            ),
+        ):
+            with self.subTest(text=text):
+                self.write("requirements/base.txt", text)
+                self.assertEqual(len(self.missing()), 1)
+                self.assertNotIn(left_out, supply_chain._named_only(self.repo)[1])
+                shutil.rmtree(self.repo / "requirements")
+
+    def test_packages_for_other_systems_name_the_way_out(self):
+        rows = """["a", "b>=1; sys_platform == 'win32'"]"""
+        self.write("pyproject.toml", f"[project]\ndependencies = {rows}\n")
+        self.write("requirements.txt", "a==1\n")
+        a = ("pkg:pypi/a@1", "requirements.txt")
+        (said,) = self.missing(a)
+        self.assertTrue(said.startswith("pyproject.toml: b; not in requirements.txt"))
+        self.assertIn("`uv pip compile --universal pyproject.toml -o requireme", said)
+        self.assertIn("--unlocked-ok pyproject.toml", said)
+        text = (self.repo / "pyproject.toml").read_text()
+        self.write("back end/pyproject.toml", text)
+        self.write("back end/requirements.txt", "a==1\n")
+        (said,) = self.missing(a, ("pkg:pypi/a@1", "back end/requirements.txt"))[1:]
+        command = re.search(r"`(uv pip [^`]+)`", said)[1]
+        self.assertEqual(shlex.split(command)[4], "back end/pyproject.toml")
+        self.assertEqual(shlex.split(command)[6], "back end/requirements.txt")
+        shutil.rmtree(self.repo / "back end")
+        # Not for a package that every system needs.
+        self.write("pyproject.toml", '[project]\ndependencies = ["a", "c"]\n')
+        self.assertNotIn("--universal", self.missing(a)[0])
+        self.write("pyproject.toml", "")
+        self.write("setup.py", f"setup(install_requires={rows})")
+        self.assertIn("--unlocked-ok setup.py", self.missing(a)[0])
 
     def test_requirements_files_are_judged_one_by_one(self):
         text = (

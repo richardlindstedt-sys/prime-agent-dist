@@ -74,10 +74,12 @@ packages, so that no push brings in one that is known to be vulnerable or malici
 vulnerability then stops the push only in a version that the remote does not have yet,
 and malware in any. `--worktree` compares the same way with the last commit. So a new
 vulnerability in an old package does not stop other work, and the command that releases
-or deploys runs the full check first and stops when it fails. A "Not wanted:" line of
-ENVIRONMENT.md that names the vulnerability scan leaves the packages out at a push. A
-vulnerability in a package of a Linux distribution that has no fix for it yet is listed
-but does not stop a check: no image can avoid it.
+or deploys runs the full check first and stops when it fails. A vulnerability in a
+package of a Linux distribution that has no fix for it yet is listed but does not stop a
+check: no image can avoid it.
+
+A project that wants only the secret scan has the line `Not wanted: vulnerability scan`
+in its ENVIRONMENT.md. Of its packages, only known malware then stops a check.
 
 `setup --github` also writes a workflow for GitHub, for a user who wants it, and says
 that ENVIRONMENT.md then needs the line `Wanted: hosted CI`. `setup --hook` writes a hook
@@ -92,8 +94,10 @@ release page.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import codecs
+import configparser
 import hashlib
 import io
 import json
@@ -113,10 +117,11 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+import warnings
 from collections import Counter, deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -298,12 +303,10 @@ KINDS = {
     ".fsproj": "nuget",
     ".vbproj": "nuget",
 }
+SETUP_FILES = ("setup.py", "setup.cfg")
 # These files are not read in detail, only whether they ask for packages at all.
 _GRADLE = r"\b(implementation|api|compileOnly|runtimeOnly|testImplementation)\b"
 ASKS = {
-    "setup.py": r"\b(install|extras)_require",
-    "setup.cfg": r"\b(install|extras)_require",
-    "Pipfile": r"^\[(dev-)?packages\]\s*\n+\s*[^\[\s]",
     "Gemfile": r"^\s*gem\b",
     "pubspec.yaml": r"^(dev_)?dependencies:",
     "mix.exs": r"\{:\w+,",
@@ -448,6 +451,12 @@ ABOVE = {
 # One lock file in the folder of the workspace also covers these projects below it.
 SHARED_LOCK = ("pubspec.yaml", "mix.exs")
 LOCAL = ("file:", "link:", "portal:", "workspace:", "npm:", ".", "/", "~")
+# What the first bytes of a text say about its encoding.
+BYTE_ORDER_MARKS = {
+    codecs.BOM_UTF8: "utf-8-sig",
+    codecs.BOM_UTF16_LE: "utf-16",
+    codecs.BOM_UTF16_BE: "utf-16",
+}
 # Syft reads requirements/base.txt only under a name with "requirements" in it.
 RENAMED = ".as-requirements.txt"
 # The other images that Syft reads: by name, and a file of Singularity.
@@ -663,6 +672,7 @@ def _environment(scratch: Path) -> dict[str, str]:
     """The caller's environment without settings that change what is checked."""
     dropped = ("GIT_", "BETTERLEAKS_", "GITLEAKS_", "SYFT_", "OSV_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(dropped)}
+    env |= _allowed_folders(env)
     return env | {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -683,20 +693,31 @@ def _run(
     stdin: str = "",
     timeout: int = TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
+    pipe = subprocess.PIPE
     try:
-        return subprocess.run(  # noqa: S603 - fixed commands, no shell
+        with subprocess.Popen(  # noqa: S603 - fixed commands, no shell
             command,
             cwd=cwd,
             env=env,
-            capture_output=True,
+            stdin=pipe,
+            stdout=pipe,
+            stderr=pipe,
             text=True,
             errors="replace",
-            input=stdin,
-            timeout=timeout,
-            check=False,
-        )
+        ) as process:
+            try:
+                out, err = process.communicate(stdin, timeout)
+            except BaseException:
+                # An ssh that Git started and that still asks for a password would go on
+                # reading the terminal.
+                with suppress(OSError):
+                    children = ["pkill", "-P", str(process.pid)]
+                    subprocess.run(children, check=False)  # noqa: S603 - fixed command
+                process.kill()
+                raise
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CheckError(f"{Path(command[0]).name} did not run: {exc}") from None
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
 def _git(
@@ -719,6 +740,22 @@ def _users_own(env: dict[str, str]) -> dict[str, str]:
     kept = ("GIT_ASKPASS", "GIT_CONFIG", "GIT_SSH", "GIT_SSL")
     own = {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG")}
     return own | {k: v for k, v in os.environ.items() if k.startswith(kept)}
+
+
+def _allowed_folders(env: dict[str, str]) -> dict[str, str]:
+    """The setting with the folders of other owners in which the user lets Git work,
+    such as a checkout in a container. Git stops there without it."""
+    listed = ("config", "-z", "--get-all", "safe.directory")
+    try:
+        # Not from inside a repository: its own settings must not allow anything.
+        folders = _git(Path(os.sep), _users_own(env), *listed).split("\0")[:-1]
+    except CheckError:
+        return {}  # There is no such setting.
+    found = {"GIT_CONFIG_COUNT": str(len(folders))}
+    for number, folder in enumerate(folders):
+        found[f"GIT_CONFIG_KEY_{number}"] = "safe.directory"
+        found[f"GIT_CONFIG_VALUE_{number}"] = folder
+    return found
 
 
 def _cache() -> Path:
@@ -890,9 +927,16 @@ def _jwt_role(token: str) -> str:
 
 def _present(root: Path, env: dict[str, str], shas: list[str]) -> set[str]:
     """Those that are in this repository; a partial clone would download the others."""
-    env = env | {"GIT_NO_LAZY_FETCH": "1"}
+    ask = ("cat-file", "--batch-check")
     names = "".join(f"{sha}\n" for sha in shas)
-    lines = _git(root, env, "cat-file", "--batch-check", stdin=names).splitlines()
+    # Git before 2.45 does not know the first of these, and with the second it stops at
+    # a name of a file that the clone lacks.
+    offline = env | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+    try:
+        listed = _git(root, offline, *ask, stdin=names)
+    except CheckError:
+        listed = _git(root, env, *ask, stdin=names)
+    lines = listed.splitlines()
     return {line.split()[0] for line in lines if not line.endswith(" missing")}
 
 
@@ -948,7 +992,10 @@ def _address_has(
     old = {ref: fetched + ref.removeprefix("refs/heads/") for ref in absent}
     # The remote's branch went on, or is another one now: a secret may have left it.
     moved = [ref for ref in absent if old[ref] in refs]
-    wanted = moved or ([] if here else absent)
+    # With none of its branches here, only these say where the new commits begin: a tag
+    # that is here can be old.
+    branch_here = any(sha in here and "refs/heads/" in ref for sha, ref in tips)
+    wanted = moved or ([] if branch_here else absent)
     if not wanted:
         return sorted(here), ""
     try:
@@ -983,6 +1030,20 @@ def _outgoing(
     return f"{_git(root, env, *newest, *edge).strip()}..{commit}", new, edge
 
 
+def _before_rename(
+    root: Path, env: dict[str, str], parent: str, sha: str, path: str
+) -> list[str]:
+    """The lines that a file of this commit has in a parent under another name."""
+    renamed = ("diff-tree", "-r", "-z", "--name-status", "--diff-filter=R")
+    renamed += ("--find-renames=10%", parent, sha)
+    try:
+        rows = _git(root, env, *renamed).split("\0")  # similarity, old, new, and so on
+        old = dict(zip(rows[2::3], rows[1::3], strict=False)).get(path)
+        return _git(root, env, "show", f"{parent}:{old}").split("\n") if old else []
+    except CheckError:  # A shallow clone can lack the parent.
+        return []
+
+
 def _only_merged(root: Path, env: dict[str, str], item: dict[str, Any]) -> bool:
     """Whether a merge commit only took the finding over from one of its parents."""
     place = item.get("location", {})
@@ -997,8 +1058,8 @@ def _only_merged(root: Path, env: dict[str, str], item: dict[str, Any]) -> bool:
     for commit in (sha, *parents):
         try:
             texts.append(_git(root, env, "show", f"{commit}:{path}").split("\n"))
-        except CheckError:  # This one does not have the file.
-            texts.append([])
+        except CheckError:  # This one has no such file, or under another name.
+            texts.append(_before_rename(root, env, commit, sha, path))
     merged, *before = texts
     found = "\n".join(["", *merged[start - 1 : end], ""])
     return bool(found.strip()) and any(
@@ -1580,6 +1641,10 @@ def check_secrets(
         )
         report.lines += built.lines
         report.failures += built.failures
+    if report.failures and not options.worktree:  # `tree` has the files of the commit
+        report.lines.append(
+            "  An entry in .betterleaksignore counts only after you commit that file."
+        )
     return report
 
 
@@ -1601,9 +1666,9 @@ def _files(tree: Path) -> Iterator[Path]:
 def _load(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
-        is_json = path.suffix == ".json" or path.name == "composer.lock"
+        is_json = path.name.endswith((".json", "composer.lock", "Pipfile.lock"))
         data = json.loads(text) if is_json else tomllib.loads(text)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # also nested too deep to be read
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -1629,6 +1694,71 @@ def _python_rows(data: dict[str, Any]) -> list[str]:
     return [row for row in rows if isinstance(row, str)]
 
 
+def _setup_file(path: Path) -> dict[str, Any]:
+    """What stands in a setup.py or setup.cfg, such as `name` and `install_requires`.
+    What a program computes is left out."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix == ".cfg":
+        settings = configparser.RawConfigParser()
+        try:
+            settings.read_string(text)
+        except configparser.Error:
+            return {}
+
+        def rows(value: str) -> list[str]:
+            return value.split("\n" if "\n" in value else ";")
+
+        tables = {name: dict(settings[name]) for name in settings.sections()}
+        found: dict[str, Any] = tables.get("metadata", {}) | tables.get("options", {})
+        if "install_requires" in found:
+            found["install_requires"] = rows(found["install_requires"])
+        if extras := tables.get("options.extras_require"):
+            found["extras_require"] = {k: rows(v) for k, v in extras.items()}
+        return found
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # about the code of the project
+            module = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    nodes, found = list(ast.walk(module)), {}
+    used = Counter(node.id for node in nodes if isinstance(node, ast.Name))
+    given = {
+        node.targets[0].id: node.value
+        for node in module.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+    }
+    for call in nodes:
+        if not isinstance(call, ast.Call):
+            continue
+        # `setup(...)` or `setuptools.setup(...)`
+        if "setup" not in (getattr(call.func, x, "") for x in ("id", "attr")):
+            continue
+        for keyword in call.keywords:
+            value = keyword.value
+            # A list with a name counts when nothing else changes or uses it.
+            if isinstance(value, ast.Name) and used[value.id] == 2:
+                value = given.get(value.id, value)
+            with suppress(ValueError, TypeError):
+                found[str(keyword.arg)] = ast.literal_eval(value)
+    return found
+
+
+def _setup_rows(path: Path) -> list[str] | None:
+    """The requirements in a setup.py or setup.cfg. None: a program computes some."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    found = _setup_file(path)
+    rows: list[str] = []
+    for name in ("install_requires", "extras_require"):
+        value = found.get(name, None if re.search(rf"\b{name}\b", text) else [])
+        for some in value.values() if isinstance(value, dict) else [value]:
+            some = some.split("\n") if isinstance(some, str) else some
+            if not isinstance(some, (list, tuple, set)):
+                return None
+            rows += map(str, some)
+    return None if any(row.lstrip().startswith("file:") for row in rows) else rows
+
+
 def _python_names(data: dict[str, Any]) -> set[str]:
     project, poetry = _table(data, "project"), _table(data, "tool", "poetry")
     names = {_python_name(row) for row in _python_rows(data)}
@@ -1652,6 +1782,9 @@ def _python_names(data: dict[str, Any]) -> set[str]:
 def _wanted(path: Path) -> set[str] | None:
     """Names of the packages that a project file asks for. None: some, unnamed."""
     key = path.name if path.name in LOCKS else path.suffix
+    if key in SETUP_FILES:
+        rows = _setup_rows(path)
+        return None if rows is None else {_python_name(row) for row in rows} - {""}
     if key in ASKS:
         text = path.read_text(encoding="utf-8", errors="replace")
         return None if re.search(ASKS[key], text, re.M) else set()
@@ -1667,10 +1800,22 @@ def _wanted(path: Path) -> set[str] | None:
     elif key == "composer.json":
         for kind in ("require", "require-dev"):
             names |= {name.lower() for name in _table(data, kind) if "/" in name}
+    elif key == "Pipfile":
+        for kind in ("packages", "dev-packages"):
+            for name, value in _table(data, kind).items():
+                if not (
+                    isinstance(value, dict) and {"path", "file", "git"} & value.keys()
+                ):
+                    names.add(_python_name(name))
     elif key == "Cargo.toml":
+        above = (_load(folder / "Cargo.toml") for folder in path.parents)
+        workspace = next((x for x in above if "workspace" in x), {})
+        shared = _table(workspace, "workspace", "dependencies")
         for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
             for name, value in _table(data, kind).items():
                 detail = value if isinstance(value, dict) else {}
+                if detail.get("workspace"):  # which can give it another name
+                    detail = _table(shared, name)
                 if "path" not in detail and "git" not in detail:
                     names.add(str(detail.get("package") or name).lower())
     return names
@@ -1718,17 +1863,42 @@ def _is_requirements(path: Path) -> bool:
     return path.suffix == ".txt" and (folder or "requirements" in path.name)
 
 
+def _lists_packages(text: str) -> bool:
+    """Whether a file with a name for requirements holds some, and no prose. Prose has a
+    sentence, and no line with a version, a source or a condition. Any other line that
+    pip cannot read is a mistake, which the check has to name."""
+    rows = [re.sub(r"(^|\s)#.*", "", row).strip() for row in text.splitlines()]
+    name = r"[\w.-]+(\s*\[[^]]*\])?\s*"
+    version = r"\(?((===?|[<>!~]=|[<>])\s*[\w.*+!-]+[\s,]*)+\)?(;.*|--\w.*|\\)?"
+    # conda writes `numpy=1.21.2=py39h20f2e39_0`, or the same in columns.
+    conda = r"=.*|\d[\w.]*\s+\S*\d\S*(\s+\S+)?"
+    surely = rf"{name}({version}|{conda}|--\w.*|@\s.*|;.*)|-{{1,2}}[a-zA-Z].*"
+    sentence = r"(\S+\s+){3,}\S+"
+    return any(re.fullmatch(surely, row) for row in rows) or not any(
+        re.fullmatch(sentence, re.sub(r"[,;]\s+", ",", row)) for row in rows
+    )
+
+
 def make_readable(tree: Path) -> None:
     """Give the files of this copy of the project names that Syft reads."""
     for path in list(_files(tree)):
-        if _is_requirements(path) and "requirements" not in path.name:
-            path.rename(path.with_name(path.name + RENAMED))
+        if _is_requirements(path):
+            raw = path.read_bytes()
+            # PowerShell writes these, and pip reads them.
+            for mark, code in BYTE_ORDER_MARKS.items():
+                if raw.startswith(mark):
+                    path.write_text(raw.decode(code, errors="replace"), "utf-8")
+            if "requirements" not in path.name:
+                path.rename(path.with_name(path.name + RENAMED))
         # npm takes this one instead of package-lock.json, which has the same form.
         if path.name == "npm-shrinkwrap.json":
             shutil.copyfile(path, path.with_name("package-lock.json"))
         # Syft reads only "packages", not those for the development.
         if path.name == "composer.lock" and (data := _load(path)).get("packages-dev"):
             data["packages"] = [*(data.get("packages") or []), *data["packages-dev"]]
+            path.write_text(json.dumps(data), encoding="utf-8")
+        if path.name == "Pipfile.lock" and (data := _load(path)).get("develop"):
+            data["default"] = _table(data, "develop") | _table(data, "default")
             path.write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -1739,6 +1909,10 @@ def not_checked(
     parts, allowed = list(parts), [Path(path) for path in accepted]
     own, found = _own_packages(tree), []
     own_names = {(kind, name) for kind, name, _ in own}
+    setups = [x for x in _files(tree) if x.name in SETUP_FILES]
+    own_names |= {
+        ("pypi", _python_name(str(_setup_file(x).get("name") or ""))) for x in setups
+    }
     for path in _files(tree):
         name = Path(str(path.relative_to(tree)).removesuffix(RENAMED))
         if any(name.is_relative_to(prefix) for prefix in allowed):
@@ -1746,6 +1920,8 @@ def not_checked(
         key = path.name if path.name in LOCKS else path.suffix
         if _is_requirements(path):
             text = path.read_text(encoding="utf-8", errors="replace")
+            if not _lists_packages(text):
+                continue
             rows = text.replace("\\\n", " ").splitlines()
             wanted: set[str] | None = {_python_name(row) for row in rows} - {""}
             kind, folders, need = "pypi", [], "needs an exact version (`==`)"
@@ -1774,6 +1950,19 @@ def not_checked(
             missing = [] if read else ["its packages"]
         else:
             missing = sorted(n for n in wanted - read if (kind, n) not in own_names)
+        if missing and "not in requirements.txt" in need:
+            setup_file = key in SETUP_FILES
+            asked = _setup_rows(path) if setup_file else _python_rows(_load(path))
+            # pip-compile leaves out what this system or this Python does not need.
+            some = {_python_name(row) for row in asked or [] if ";" in row}
+            if some & set(missing):
+                lock = shlex.quote(str(name.with_name("requirements.txt")))
+                this = shlex.quote(str(name))
+                need = (
+                    "not in requirements.txt. Is it for other systems or versions of "
+                    f"Python? `uv pip compile --universal {this} -o {lock}` writes the "
+                    f"packages of all; `--unlocked-ok {this}` accepts it as it is"
+                )
         if missing:
             more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
             found.append(f"{name}: {', '.join(missing[:5])}{more}; {need}")
@@ -2362,10 +2551,19 @@ def _exceptions(tree: Path) -> tuple[dict[str, str], list[str]]:
     path = tree / "osv-scanner.toml"
     if not path.is_file():
         return {}, []
-    entries = _load(path).get("IgnoredVulns")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        data = {"IgnoredVulns": None}
+    entries = data.get("IgnoredVulns", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise CheckError("osv-scanner.toml has no readable [[IgnoredVulns]] entries")
     accepted, unused = {}, []
+    if "PackageOverrides" in data:
+        unused.append(
+            "  osv-scanner.toml: [[PackageOverrides]] does not count here: name each "
+            "ID in an [[IgnoredVulns]] entry"
+        )
     for entry in entries:
         name, until = str(entry.get("id")), entry.get("ignoreUntil")
         day = until.date() if isinstance(until, datetime) else until
@@ -2485,15 +2683,17 @@ def _rows(value: Any) -> list[Any]:
 
 
 def _named_only(tree: Path) -> list[str]:
-    """A note for each requirements file that may not name all packages."""
+    """A note for each requirements file that names none, or may not name all."""
     lines = []
     for path in _files(tree):
         if not _is_requirements(path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        name = str(path.relative_to(tree)).removesuffix(RENAMED)
+        if not _lists_packages(text):
+            lines.append(f"  {name}: this text lists no packages, so it was left out")
         # pip-compile and `uv export` write these into a file of all packages.
-        if "--hash" not in text and "# via" not in text:
-            name = str(path.relative_to(tree)).removesuffix(RENAMED)
+        elif "--hash" not in text and "# via" not in text:
             lines.append(
                 f"  {name}: only the packages that it names were checked, not those "
                 "that they bring along"
@@ -2560,7 +2760,8 @@ def check_packages(
 ) -> Report:
     """`before`: copies of the commits whose packages are known. A vulnerability then
     fails only in the others, and malware in any. `changed`: the files that a push
-    changes. `malware_only`: the project does not want the vulnerability scan."""
+    changes. `malware_only`: the project does not want the vulnerability scan, so what
+    it could not check is only named."""
     report, push = Report(), options.outgoing is not None
     # A project without this check gets no lines about what only this check does.
     pipeline_here = (tree / "scripts/supply_chain.py").is_file()
@@ -2603,7 +2804,9 @@ def check_packages(
             report.lines += without + _named_only(tree)
             problems = [f"packages not checked: {line}" for line in missing]
             problems += [f"unsafe installs: {line}" for line in unsafe]
-            if not push:
+            if malware_only:
+                report.lines += [f"  {x}" for x in problems]
+            elif not push:
                 report.failures += problems
             # Only a known bad package stops a push: a project can have no lock file,
             # and the exact versions in its project files are checked then.
@@ -2618,7 +2821,7 @@ def check_packages(
                     f"{SETUP_HINT}"
                 )
             purls |= _pins(tree, parts)
-            if unsafe and not push:
+            if unsafe and not push and not malware_only:
                 report.lines.append(
                     "  Unsafe installs: without these settings, a version gets here "
                     "before anybody can know that it is malicious, or runs its scripts."
@@ -2884,7 +3087,13 @@ def check(options: argparse.Namespace) -> int:
                 files = ["--", *(entry.partition("\t")[2] for entry in entries)]
         _git(root, index, "checkout-index", f"--prefix={tree}/", *files)
         # A project can decline the vulnerability scan, but not the one for malware.
-        malware_only = bool(changed) and _declined(tree, "vulnerability scan")
+        malware_only = _declined(tree, "vulnerability scan")
+        if malware_only and not push:
+            print(
+                "ENVIRONMENT.md says Not wanted: vulnerability scan, so the packages "
+                "are checked for malware only.",
+                flush=True,
+            )
         if changed:
             more = f" and {len(changed) - 3} more files" if len(changed) > 3 else ""
             what = "checked too"
@@ -3319,6 +3528,7 @@ def setup(options: argparse.Namespace) -> int:
         rules, hint = _for_clones(root, env)
         files |= rules
     code, written = 0, False
+    script, *others = files
     for name, content in files.items():
         path = root / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
@@ -3343,6 +3553,12 @@ def setup(options: argparse.Namespace) -> int:
                 how = f"add the line `{content.strip()}` to it"
             print(f"kept: {name} already exists and is different; {how}")
             code = 1
+        elif not path.parent.resolve().is_relative_to(root.resolve()):
+            print(
+                f"not written: {name}: a link leads out of this repository there. Put "
+                "a folder of the repository in the place of the link, then repeat this"
+            )
+            code = 1
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
@@ -3350,6 +3566,13 @@ def setup(options: argparse.Namespace) -> int:
                 path.chmod(0o755)
             print(f"written: {name}")
             written = True
+        if name == script and code and others and "--outgoing" not in (text or ""):
+            print(f"not written: {', '.join(others)}, which would run {script}")
+            if text is not None:
+                print(
+                    "Is it a script of your own? Give it another name, then repeat this"
+                )
+            return code
     if options.github:
         print(
             "The workflow runs on GitHub only where the user wants hosted CI: unless "
@@ -3382,14 +3605,16 @@ def setup(options: argparse.Namespace) -> int:
         "releases or deploys run it first and stop when it fails."
     )
     locks = [path.relative_to(root) for path in _files(root) if path.name in GUARDS]
-    if settings := _missing_settings(root, locks, [])[0]:
+    settings = _missing_settings(root, locks, [])[0]
+    if settings and not _declined(root, "vulnerability scan"):
         print(
             "This version also checks the settings for safe installs. Correct these:\n"
             + "\n".join(f"  {line}" for line in settings)
         )
+    place = "" if Path.cwd() == root else f" in '{root}'"
     print(
-        "Then run `python3 scripts/supply_chain.py --worktree`, which checks the files "
-        "as they are now."
+        f"Then run `python3 scripts/supply_chain.py --worktree`{place}, which checks the "
+        "files as they are now."
     )
     return code
 

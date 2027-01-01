@@ -77,6 +77,26 @@ class SetupError(Exception):
     """A safe refusal or recoverable setup failure."""
 
 
+def _where(fd, name=None):
+    """Full path of an open folder, or of a name in it, for a message."""
+    try:
+        folder = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        folder = "?"
+    return folder if name is None else os.path.join(folder, name)
+
+
+def _process_gone(pid):
+    """Tell whether no process has this number; when in doubt, one has it."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
+
+
 def _check_not_repo(fd):
     try:
         os.stat(".git", dir_fd=fd, follow_symlinks=False)
@@ -97,9 +117,9 @@ def _writable_by_others(fd, info):
 def _check_ancestor(fd):
     info = os.fstat(fd)
     if info.st_uid not in (0, os.geteuid()):
-        raise SetupError("untrusted owner on target ancestor")
+        raise SetupError(f"{_where(fd)}: untrusted owner on target ancestor")
     if _writable_by_others(fd, info) and not info.st_mode & stat.S_ISVTX:
-        raise SetupError("unsafe writable target ancestor")
+        raise SetupError(f"{_where(fd)}: unsafe writable target ancestor")
 
 
 def _check_attributes(fd):
@@ -158,19 +178,26 @@ def _check_dir(parent, name, expected_fd=None):
 
 
 def _open_dir(parent, name, *, protected, reject_repo, check_mount):
-    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    except NotADirectoryError as exc:
+        raise SetupError(
+            f"{_where(parent, name)}: expected a folder, not a link or a file; "
+            "put the folder itself there"
+        ) from exc
     try:
         if check_mount:
             _check_mount(parent, fd)
         info = os.fstat(fd)
         if protected and (info.st_uid != os.geteuid() or _writable_by_others(fd, info)):
-            raise SetupError(
-                f"unsafe ownership or writable permissions on directory: {name}"
-            )
+            raise SetupError("unsafe ownership or writable permissions on directory")
         if reject_repo:
             _check_not_repo(fd)
             _check_attributes(fd)
         return fd
+    except SetupError as exc:
+        os.close(fd)
+        raise SetupError(f"{_where(parent, name)}: {exc}") from exc
     except BaseException:
         os.close(fd)
         raise
@@ -368,7 +395,10 @@ def _read_fd(fd):
 
 def _check_file(info):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise SetupError("expected a regular, singly-linked file")
+        raise SetupError(
+            "expected a regular file, not a link, a hard link or a folder; "
+            "put the file itself there"
+        )
     if info.st_uid != os.geteuid():
         raise SetupError("expected a file owned by the current user")
     if info.st_mode & 0o7000:
@@ -394,6 +424,8 @@ def _read(root, relative):
             return _read_fd(fd)
         finally:
             os.close(fd)
+    except (SetupError, OSError) as exc:
+        raise SetupError(f"{_where(parent, name)}: {exc}") from exc
     finally:
         os.close(parent)
 
@@ -401,7 +433,10 @@ def _read(root, relative):
 def _read_target(root, relative):
     item = _read(root, relative)
     if item is not None and version.writable_by_others(item[1], item[2]):
-        raise SetupError("selected target file is writable by group or others")
+        raise SetupError(
+            f"{_where(root, relative)}: "
+            "selected target file is writable by group or others"
+        )
     return item
 
 
@@ -523,7 +558,9 @@ def _validate_harness(root):
         return "existing state shape validated; harness installation blocked"
     except (ValueError, TypeError, KeyError) as exc:
         raise SetupError(
-            "malformed or unsupported existing harness state; installation blocked"
+            "~/.prime/agent/harness/harness_state.json is damaged, or a newer version "
+            "wrote it; nothing was installed. Move it away, or start Prime Agent once to "
+            "see whether it can read it, then run setup again"
         ) from exc
 
 

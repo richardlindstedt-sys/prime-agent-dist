@@ -255,9 +255,31 @@ def _was_committed(root: Path, paths: Iterable[str]) -> bool:
     return bool(names) and _git(root, *known) != ""
 
 
+def _since_git(root: Path, path: Path) -> bool:
+    """Whether this changed after the Git directory was made, which a clone does first.
+
+    An unpacked archive can bring a folder that looks like a build, and `git init`
+    makes it an untracked one. This time of a file is not in an archive. The oldest
+    one counts: a later one in the Git directory only lets fewer folders count.
+    """
+    git = _git_folder(root, "")
+    if git is None:
+        return False
+    try:
+        made = [
+            entry.stat(follow_symlinks=False).st_ctime_ns
+            for folder in (git, git / "info")
+            for entry in os.scandir(folder)
+        ]
+        return os.lstat(path).st_ctime_ns > min(made)
+    except OSError:
+        return False
+
+
 @functools.cache  # a long history takes a second
 def made_here(root: Path) -> set[str]:
-    """Which of these folders exist and did not come with the repository.
+    """Which of these folders exist and came neither with the repository nor with an
+    archive.
 
     What was built in the main worktree counts for the others too.
     """
@@ -273,7 +295,8 @@ def made_here(root: Path) -> set[str]:
             if not path.endswith("/") or name not in MADE_HERE - found:
                 continue
             # Serena makes this folder too; only settings in it are the user's work.
-            if name == ".serena" and not (place / path / "project.yml").is_file():
+            proof = "project.yml" if name == ".serena" else ""
+            if not _since_git(place, place / path / proof):
                 continue
             if len(folders.setdefault(name, [])) < 3:  # each one can cost a second
                 folders[name].append(path)
@@ -306,7 +329,9 @@ def choose(root: Path) -> tuple[list[str], dict[str, str]]:
     total = sum(counts.values())
     unwanted = _left_out(root)
     said = trusted(root)
-    folders = set() if said == "no" else made_here(root)
+    # Without need, it does not read a long history.
+    unclear = not said and not RUNS_CODE.keys().isdisjoint(counts)
+    folders = made_here(root) if unclear else set()
     not_built = {name for name, made in RUNS_CODE.items() if not made & folders}
     if said == "yes":
         not_built = set()
@@ -636,8 +661,9 @@ def status(root: Path | None) -> str:
     if NOT_BUILT in others.values():
         lines.append(
             "They come with the first build or installation that leaves a folder in the "
-            "project, unless an earlier commit has that folder too, or with `--trust "
-            "yes` when the user says that they trust it. Then restart the server."
+            "project (one from before `git init` does not count, and none that an "
+            "earlier commit has too), or with `--trust yes` when the user says that "
+            "they trust it. Then restart the server."
         )
     if NAMES_RULES in others.values():
         lines.append(
@@ -647,6 +673,15 @@ def status(root: Path | None) -> str:
     if others:
         lines.append(
             "For these, Serena finds nothing and may not say so: use a search."
+        )
+    unused = "python" in chosen and trusted(root) != "no" and not environment_of(root)
+    found = [x for x in (".venv", "venv") if (root / x / "pyvenv.cfg").is_file()]
+    if unused and found:
+        lines.append(
+            f"Pyright does not use the packages in {found[0]}: only one that was made "
+            "here after the clone or `git init` counts. Make it again, or use `--trust "
+            "yes` when the user says that they trust the project. Then restart the "
+            "server."
         )
     return "\n".join(lines)
 
@@ -659,16 +694,22 @@ def switch(root: Path, name: str, wanted: bool) -> None:
 
 
 def environment_of(root: Path | None) -> str | None:
-    """The programs of the project's Python environment, if it was made here.
+    """The programs of the project's Python environment, if it was made here or the
+    user trusts the project.
 
     Pyright runs its Python to learn where the packages are, so an environment that
     came with the repository does not count.
     """
-    for name in (".venv", "venv") if root and trusted(root) != "no" else ():
+    said = trusted(root) if root else "no"
+    for name in (".venv", "venv") if said != "no" else ():
         folder = (root or BASE) / name
         if (folder / "pyvenv.cfg").is_file() and os.access(
             folder / "bin/python3", os.X_OK
         ):
+            if said == "yes":
+                return str(folder / "bin")
+            if not _since_git(root or BASE, folder):
+                return None
             tracked = _git(root or BASE, "ls-files", "-z", "--", f":(icase){name}")
             if tracked != "" or _was_submodule(root or BASE, folder):
                 return None

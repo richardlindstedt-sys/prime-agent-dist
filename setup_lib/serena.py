@@ -51,6 +51,7 @@ PYTHON = ">=3.12,<3.14"
 BUNDLED_PYTHON = "3.13"
 MARKER = "installed"
 PINNED = ".prime-agent-pinned"  # start_serena.py looks for it too
+VERSION = "0123456789."  # what a folder such as "svelte-lsp-0.18.0" ends with
 # The official archives, as in scripts/ci_tools.py; start_serena.py knows the folder.
 NODE_FOLDER = "PyrightServer/node"
 NODE = {
@@ -187,13 +188,18 @@ def untar(archive, target, top):
             raise core.SetupError(f"unsafe entry in the download: {exc}") from exc
 
 
-def environment(home, *, name, folder, pins, sync, works, env=None, finish=None):
+def environment(
+    home, *, name, folder, pins, sync, works, usable=None, env=None, finish=None
+):
     """Install pins[0] into <folder>/venv; return "unchanged" or "installed".
 
     The marker keeps the hash of all pin files, so an unchanged second run does
     nothing. `sync` are more options of `uv pip sync`, `works(folder)` says whether
     the installation can be used, and `finish(folder)` runs after the packages;
     when it returns False, no marker is written, so that the next run checks again.
+    When `works` needs more than the packages, `usable(folder)` says whether these
+    run: they stay until the new ones are there, so that a failed download does not
+    take them away.
     """
     home = Path(home)
     os.close(core._open_home(home, reject_repo=True))
@@ -247,6 +253,8 @@ def environment(home, *, name, folder, pins, sync, works, env=None, finish=None)
     else:
         uv_venv = [uv, "venv", "--quiet", "--clear", "--python", PYTHON, str(venv)]
         pip = ("pip", "sync", "--quiet", "--python", str(venv), "--require-hashes")
+        # Not with a bundle: its packages need its Python, and nothing is downloaded.
+        works_now = works_now or (usable is not None and usable(folder))
     with tempfile.TemporaryDirectory(prefix="prime-agent-uv-") as cache:
         # Copies, not links into the cache, which goes away.
         uv_env = {**(env or {}), "UV_CACHE_DIR": cache, "UV_LINK_MODE": "copy"}
@@ -392,6 +400,12 @@ def _install_server(home, name, pin, env, npm=None):
         if os.path.lexists(target):
             target.rename(old)
         new.rename(target)
+        # A folder named after its version does not take the place of the last one.
+        stem = target.name.rstrip(VERSION)
+        for path in list(target.parent.iterdir()):
+            same = path.name.rstrip(VERSION) == stem and path != target
+            if same and (path / PINNED).is_file():
+                shutil.rmtree(path, ignore_errors=True)
     except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
         raise core.SetupError(str(exc)) from exc
     finally:

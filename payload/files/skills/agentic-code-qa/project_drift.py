@@ -37,8 +37,9 @@ MAX_NAMES = 400  # of each kind that a change removes
 MAX_LINES = 5000  # of the documentation that can name one of them
 MAX_PLACES = 5
 # Of what `_look` notes. A note of another version is no `before` for what a change
-# brought: 2 adds the checks of whitespace and links, and Bicep, Dockerfile and Blood.
-LOOK_VERSION = 2
+# brought: 2 adds the checks of whitespace and links, and Bicep, Dockerfile and Blood; in 3
+# a name such as `trivy config` or docs/requirements.md is no proof of a check any more.
+LOOK_VERSION = 3
 LONG_LINE = 2000  # characters; such a line is generated
 SPECIAL_RE = re.compile(r"[\\.*+?(){}\[\]|^$]")  # in the patterns of `git grep -E`
 
@@ -815,7 +816,13 @@ def _files(scan: dict[str, Any], state: State) -> list[PurePosixPath]:
     files, _ = scan["list_files"](state.root, is_git)
     if state.staged:
         index = state.files()
-        return [name for name in files if name.as_posix() in index]
+        there = [name for name in files if name.as_posix() in index]
+        gone = {n for n in there if not os.path.lexists(state.root / n)}
+        if gone:  # a sparse checkout has not all, and the first look saw only the rest
+            tags = _git(state.root, "ls-files", "-t", "-z", "--cached") or ""
+            sparse = {line[2:] for line in tags.split("\0") if line.startswith("S ")}
+            there = [n for n in there if n not in gone or n.as_posix() not in sparse]
+        return there
     # Git also lists the deleted ones.
     return [name for name in files if os.path.lexists(state.root / name)]
 

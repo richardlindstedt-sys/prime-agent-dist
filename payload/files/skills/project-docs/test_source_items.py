@@ -17,7 +17,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Iterator
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -33,6 +33,7 @@ from test_project_sources import FORGED, KIT, SKILL, Case  # noqa: E402
 MIT = "MIT License\n\nPermission is hereby granted, free of charge, to any person\n"
 FOLDER = source_items.SKILL_FOLDER
 RECORD = source_items.RECORD
+LICENSES = source_items.LICENSE_FOLDER
 FORMS = SKILL.format(name="forms", about="Builds a form from a schema")
 
 
@@ -902,6 +903,19 @@ class InstallTests(Items):
 
 
 class LocalTests(Items):
+    def test_the_commit_of_a_local_source_is_true(self) -> None:
+        source = self.home / "work/kit"
+        names = ("forms/SKILL.md", "forms/a.md")
+        commit = self.repository(source, {names[0]: FORMS, names[1]: "one\n"})
+        found = source_items.from_folder(source, "forms")
+        self.assertEqual((found.commit, found.notes), (commit, []))
+        self.write(source, {names[1]: "two\n"})  # as long as before
+        found = source_items.from_folder(source, "forms")
+        self.assertRegex(found.commit, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(
+            found.notes, ["these files are not committed like this in the source"]
+        )
+
     def test_a_folder_is_recorded_without_a_path_of_this_computer(self) -> None:
         self.repository(self.home / "kit", self.files)
         commit = self.git(self.home / "kit", "rev-parse", "HEAD")
@@ -1201,6 +1215,54 @@ class RecordTests(Items):
                 self.assertIn("can have brought", self.damaged(record))
         self.assertTrue(victim.exists())
 
+    def test_the_marks_of_a_merge_are_called_that(self) -> None:
+        self.kit()
+        self.installed()
+        text = (self.project / RECORD).read_text()
+        ours, theirs = text, text.replace("forms", "other")
+        both = f"<<<<<<< HEAD\n{ours}=======\n{theirs}>>>>>>> branch\n"
+        self.write(self.project, {RECORD: both})
+        output = self.stops("remove", "kit")
+        for said in (
+            "has the conflict marks of a merge, so nothing was changed",
+            f"`git checkout --ours -- {RECORD}` or --theirs",
+            "merge the other files like any code",
+        ):
+            self.assertIn(said, output)
+        self.assertNotIn("damaged", output)
+        code, shown = self.run_it("list")
+        self.assertEqual((code, "the conflict marks of a merge" in shown), (1, True))
+
+    def test_a_record_without_hashes_or_too_large(self) -> None:
+        self.kit()
+        self.installed()
+        record = self.record()
+        name = f"{FOLDER}/forms/SKILL.md"
+        for wrong in (None, "", "0" * 63, "0" * 65, "G" * 64):
+            with self.subTest(wrong=wrong):
+                record["files"][name]["sha256"] = wrong
+                self.assertIn("it has no hash of ", self.damaged(record))
+        del record["files"][name]["sha256"]
+        self.assertIn("it has no hash of ", self.damaged(record))
+        self.installed_again()
+        with mock.patch.object(source_items, "MAX_RECORD", 100):
+            self.assertIn("it cannot be read", self.damaged(self.record()))
+        (self.project / RECORD).unlink()
+        (self.project / RECORD).mkdir()
+        self.assertIn("it cannot be read", self.stops("remove", "kit"))
+
+    def installed_again(self) -> None:
+        shutil.rmtree(self.project / source_items.AGENT)
+        self.installed()
+
+    def test_a_record_gets_no_larger_than_others_read(self) -> None:
+        self.kit()
+        self.installed()
+        with mock.patch.object(source_items, "NEW_RECORD", 100):
+            output = self.stops("add", KIT, "--skill", "other")
+            self.assertIn("would get larger than 1 MB", output)
+            self.do("remove", "kit")  # which makes it smaller
+
     def test_a_record_that_cannot_be_read_stops_the_command(self) -> None:
         about = {"location": KIT, "commit": "0" * 40, "license": "MIT", "needs": []}
         key = "kit/skill:forms"
@@ -1379,7 +1441,11 @@ class RemoveTests(Items):
         ):
             self.run_it("remove", "kit", "--apply", digest)
         self.assertEqual(len(self.entries()), 1)
-        self.ok("remove", "kit", "--apply", digest)
+        # Whether that plan named this entry, nobody can tell now: another command.
+        output = self.ok("remove", "kit", "--apply", digest)
+        self.assertIn("Still there: kit, reference, in ", output)
+        self.assertEqual(len(self.entries()), 1)
+        self.follow(output)
         self.assertEqual(self.tree().keys(), {"app.py"})
 
     def test_a_stop_after_any_file_is_finished_by_the_same_command(self) -> None:
@@ -1502,6 +1568,372 @@ class RemoveTests(Items):
         words = ("add", address, "--use", "reference", "--description", "x")
         self.assertIn("belongs to what was installed from", self.stops(*words))
         self.ok(*words, "--name", "theirs")
+
+
+class StoppedTests(Items):
+    """The same --apply once more, when its files and the record are gone already."""
+
+    def test_it_takes_no_entry_that_no_plan_showed(self) -> None:
+        """Without its own entry, a worktree follows the file of the main checkout."""
+        self.kit()
+        kit = {"type": "git", "location": KIT, "name": "kit", "use": "reference"}
+        tree, inner = self.home / "work/tree", self.project / "packages/a"
+        self.git(self.project, "worktree", "add", "-q", str(tree))
+        inner.mkdir(parents=True)
+        self.configure(self.project, kit)
+        for repo in (tree, inner):
+            with self.subTest(repo=repo):
+                self.configure(repo, kit)
+                self.ok("look", KIT, repo=repo)
+                self.do("add", KIT, "--skill", "forms", repo=repo)
+                digest = self.plan("remove", "kit", repo=repo)
+                words = ("remove", "kit", "--apply", digest)
+                self.ok(*words, repo=repo)
+                self.assertEqual(self.entries(repo), [])
+                before = self.tree()
+                output = self.ok(*words, repo=repo)
+                self.assertEqual(self.tree(), before)
+                self.assertEqual(self.entries(), [kit])
+                file = self.project / docs_sources.CONFIG
+                shown = f"Still there: kit, reference, in {file}. To take it out: "
+                self.assertIn(shown, output)
+                self.assertIn("did the approved plan say that this entry goes", output)
+
+    def test_a_complete_removal_is_called_complete(self) -> None:
+        self.kit()
+        for words in (("remove", "kit"), ("remove", "kit", "--skill", "forms")):
+            for others in ((), ("other",)):
+                with self.subTest(words=words, others=others):
+                    self.installed(KIT, "forms", *others)
+                    digest = self.plan(*words)
+                    self.ok(*words, "--apply", digest)
+                    before = self.tree()
+                    output = self.ok(*words, "--apply", digest)
+                    self.assertIn("Nothing was changed: nothing of this plan", output)
+                    self.assertNotIn("Still there", output)
+                    self.assertEqual(self.tree(), before)
+                    if (self.project / RECORD).exists():
+                        self.do("remove", "kit")
+
+    def test_entries_in_both_files_are_named_with_their_commands(self) -> None:
+        self.kit()
+        kit = {"type": "git", "location": KIT, "name": "kit", "use": "reference"}
+        self.configure(self.project, kit)
+        self.configure(self.home, {**kit, "ref": "main"})
+        self.installed()
+        plan = self.ok("remove", "kit", "--all-projects")
+        self.assertRegex(plan, r"its entry goes too: kit.* at main, reference\n")
+        digest = self.digest(plan)
+        words = ("remove", "kit", "--all-projects", "--apply", digest)
+        with (
+            mock.patch.object(project_sources, "opened", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.run_it(*words)
+        output = self.ok(*words)
+        self.assertEqual(output.count("Still there: "), 2)
+        self.follow(output, "HEAD")
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(len(self.entries(self.home)), 1)
+        self.follow(self.ok(*words))
+        self.assertEqual(self.entries(self.home), [])
+
+
+class NameTests(Items):
+    def test_names_that_no_component_may_have(self) -> None:
+        for name in (
+            *("src/con.ts", "src/NUL.tsx", "lib./a.ts", "src/a.ts.", "src/a b.ts"),
+            *("button.tsx", "src/.env.ts", "node_modules/a.ts", "src/CLAUDE.md"),
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(source_items.never_copied(name))
+                self.assertTrue(source_items.refused(self.project, name))
+        self.assertEqual(source_items.never_copied("src/ui/button.tsx"), "")
+
+    def test_a_skill_takes_the_name_of_the_entry_at_its_version(self) -> None:
+        self.kit()
+        entries = []
+        for name in ("v1", "v2"):
+            self.git(self.server / "other/kit", "branch", name)
+            kit = {"type": "git", "location": KIT, "use": "reference", "ref": name}
+            entries.append({**kit, "name": f"kit-{name}"})
+        self.configure(self.project, *entries)
+        self.ok("look", KIT, "--ref", "v2")
+        self.do("add", KIT, "--ref", "v2", "--skill", "forms")
+        self.assertEqual(list(self.record()["items"]), ["kit-v2/skill:forms"])
+
+    def test_a_skill_that_is_too_large_does_not_ask_for_the_same_look(self) -> None:
+        self.kit(skills__big__SKILL_md="x")
+        big = SKILL.format(name="big", about="x") + "x" * 1_100_000
+        self.write(self.server / "other/kit", {"skills/big/SKILL.md": big})
+        self.git(self.server / "other/kit", "add", "-A")
+        self.git(self.server / "other/kit", "commit", "-q", "-m", "x")
+        self.ok("look", KIT)
+        output = self.stops("add", KIT, "--skill", "big")
+        self.assertIn("the look did not read 'skills/big'", output)
+        self.ok("look", KIT, "--paths", "skills/big")
+        output = self.stops("add", KIT, "--skill", "big")
+        self.assertIn(
+            "could not read 'skills/big/SKILL.md', which is too large", output
+        )
+
+    def test_an_error_of_git_names_its_command(self) -> None:
+        with self.assertRaisesRegex(source_items.Problem, "^git cat-file: "):
+            words = ("-c", "core.abbrev=9", "cat-file", "-t", "0" * 40)
+            source_items.git(self.project, *words)
+
+
+class LastMomentTests(Items):
+    """What keeps a file of the user when something changes behind a plan."""
+
+    def while_locked(self, change: object) -> object:
+        """Change the project when a command has the lock, before its last check."""
+        locked = source_items.locked
+
+        @contextmanager
+        def late(root: Path) -> Iterator[None]:
+            with locked(root):
+                change()  # type: ignore[operator]
+                yield
+
+        return mock.patch.object(source_items, "locked", late)
+
+    def test_a_change_before_the_last_check_stops_both_ways(self) -> None:
+        self.kit()
+        mine = f"{FOLDER}/forms/SKILL.md"
+        self.ok("look", KIT)
+        words = ("add", KIT, "--skill", "forms")
+        digest = self.plan(*words)
+        self.do("add", KIT, "--skill", "other")
+        record = (self.project / RECORD).read_bytes()
+        shutil.rmtree(self.project / source_items.AGENT)
+        with self.while_locked(lambda: self.write(self.project, {RECORD: record})):
+            output = self.refused(*words, "--apply", digest)
+        self.assertIn("the project changed just now", output)
+        self.assertFalse((self.project / mine).exists())
+        (self.project / RECORD).unlink()
+        self.do(*words)
+        digest = self.plan("remove", "kit")
+        with self.while_locked(lambda: self.write(self.project, {mine: "mine\n"})):
+            output = self.refused("remove", "kit", "--apply", digest)
+        self.assertIn("the project changed just now", output)
+        self.assertEqual(len(self.record()["files"]), 4)
+        self.assertTrue((self.project / f"{FOLDER}/forms/references/a.md").exists())
+
+    def test_a_file_that_changes_while_others_go_stays_with_its_license(self) -> None:
+        self.kit()
+        self.installed()
+        mine = f"{FOLDER}/forms/SKILL.md"
+        real = source_items.take_out
+
+        def late(root: Path, plan: source_items.Plan) -> dict[str, str]:
+            self.write(self.project, {mine: "mine\n"})
+            return real(root, plan)
+
+        with mock.patch.object(source_items, "take_out", late):
+            output = self.do("remove", "kit")
+        self.assertIn("Removed kit/skill:forms: 2 files deleted", output)
+        self.assertIn(f"kept, changed here: '{mine}'", output)
+        self.assertIn("kept, the license of the files that stay: ", output)
+        self.assertIn("sessions still get the skill", output)
+        self.assertEqual((self.project / mine).read_text(), "mine\n")
+        self.assertEqual(len(list((self.project / LICENSES).iterdir())), 1)
+        self.assertFalse((self.project / RECORD).exists())
+
+    def test_a_file_that_appears_while_others_are_written_stays(self) -> None:
+        self.kit()
+        self.ok("look", KIT)
+        mine = f"{FOLDER}/forms/SKILL.md"
+        real = source_items.install
+
+        def late(root: Path, plan: source_items.Plan) -> None:
+            self.write(self.project, {mine: "mine\n"})
+            real(root, plan)
+
+        digest = self.plan("add", KIT, "--skill", "forms")
+        with mock.patch.object(source_items, "install", late):
+            output = self.refused("add", KIT, "--skill", "forms", "--apply", digest)
+        self.assertIn("is there now; nothing was overwritten", output)
+        self.assertEqual((self.project / mine).read_text(), "mine\n")
+
+    def test_no_file_is_taken_over_by_a_plan(self) -> None:
+        about = {"location": KIT, "commit": "1" * 40, "license": "MIT"}
+        place = "src/ui/button.tsx"
+        new = source_items.File(b"new\n")
+
+        def item(name: str, file: source_items.File = new) -> source_items.Item:
+            key = f"kit/component:{name}"
+            return source_items.Item(key, about, {place: file})
+
+        root = self.project
+        both = [item("a"), item("b", source_items.File(b"other\n"))]
+        with self.assertRaisesRegex(source_items.Problem, "with other content"):
+            source_items.plan_install(root, both, [])
+        for text, said in (
+            ("mine\n", "exists already and is not overwritten"),
+            ("new\n", "exists already and stays the project's own"),
+        ):
+            self.write(root, {place: text})
+            with self.assertRaisesRegex(source_items.Problem, said):
+                source_items.plan_install(root, [item("a")], [])
+
+    def test_a_link_beside_the_files_of_python_stays(self) -> None:
+        self.kit()
+        self.installed()
+        outside = self.write(self.home / "elsewhere", {"a": "x"}) / "a"
+        folder = self.project / FOLDER / "forms/scripts/__pycache__"
+        self.write(folder, {"run.cpython-311.pyc": "x"})
+        (folder / "run.cpython-314.pyc").symlink_to(outside)
+        self.do("remove", "kit")
+        self.assertEqual(os.listdir(folder), ["run.cpython-314.pyc"])
+        self.assertEqual(outside.read_text(), "x")
+
+    def test_a_file_that_no_component_brings_keeps_its_license(self) -> None:
+        """Its folder became a package after the copy, so the file is not deleted."""
+        text, code = f"{LICENSES}/kit-{'1' * 12}.txt", "packages/ui/button.tsx"
+        files = {text: "MIT\n", code: "export {}\n"}
+        key = "kit/component:button"
+        about = {"location": KIT, "commit": "1" * 40, "license": "MIT"}
+        record = {
+            "version": 2,
+            "items": {key: about},
+            "files": {
+                name: {
+                    "sha256": source_items.hash_of(content.encode()),
+                    "owners": [key],
+                }
+                for name, content in files.items()
+            },
+        }
+        package = {"packages/ui/package.json": "{}\n"}
+        self.write(self.project, {**files, **package, RECORD: json.dumps(record)})
+        output = self.do("remove", "kit")
+        self.assertIn(f"{source_items.NOT_COPIED}: '{code}'", output)
+        self.assertIn(f"{source_items.LICENSE_STAYS}: '{text}'", output)
+        self.assertTrue((self.project / text).exists())
+
+    def test_two_local_sources_are_kept_apart(self) -> None:
+        for name in ("one", "two"):
+            about = {"SKILL.md": SKILL.format(name=name, about=f"Counts {name}")}
+            self.repository(self.home / "work" / name, about)
+            self.installed(f"../{name}", name)
+        output = self.ok("remove", "../one")
+        self.assertIn("PLAN: remove one/skill:one.", output)
+        self.assertNotIn(f"{FOLDER}/two", output)
+        self.do("remove", "../one")
+        self.assertEqual(list(self.record()["items"]), ["two/skill:two"])
+
+    def test_a_broken_file_with_entries_stops_a_removal(self) -> None:
+        """What else there is of the source, nobody knows then."""
+        self.kit()
+        self.installed()
+        self.write(self.project, {str(docs_sources.CONFIG): "{"})
+        self.assertNotIn("PLAN", self.stops("remove", "kit"))
+
+    def test_an_entry_with_another_name_than_the_record(self) -> None:
+        self.kit()
+        self.installed()
+        kit = {"type": "git", "location": KIT, "name": "House", "use": "reference"}
+        self.configure(self.project, kit)
+        self.do("remove", "House")
+        self.assertEqual(self.tree().keys(), {"app.py"})
+
+    def test_a_removal_everywhere_prints_that_in_its_command(self) -> None:
+        self.kit()
+        self.installed()
+        kit = {"type": "git", "location": KIT, "name": "kit", "use": "reference"}
+        self.configure(self.home, kit)
+        self.do("remove", "kit", "--all-projects")
+        self.assertEqual(self.entries(self.home), [])
+
+    def test_with_a_version_the_skills_go_with_the_last_entry(self) -> None:
+        self.kit()
+        self.git(self.server / "other/kit", "branch", "v1")
+        kit = {"type": "git", "location": KIT, "name": "kit", "use": "reference"}
+        self.configure(self.project, kit, {**kit, "ref": "v1"})
+        self.installed()
+        self.ok("remove", "kit", "--ref", "v1")
+        self.assertEqual(list(self.record()["items"]), ["kit/skill:forms"])
+        output = self.do("remove", "kit", "--ref", "HEAD")
+        self.assertIn("Removed kit/skill:forms: 4 files deleted", output)
+        self.assertEqual(self.tree().keys(), {"app.py"})
+
+
+class TracesTests(Items):
+    """What a run leaves beside the files that it is about."""
+
+    def test_nothing_is_left_after_the_last_move(self) -> None:
+        """Somebody can stop a run at any moment, also then."""
+        folder = self.write(self.project, {f"{source_items.AGENT}/x": ""})
+        with source_items._stage(folder) as stage:
+            target = self.project / "new.txt"
+            source_items._put(stage, target, b"x", runs=False, new=True)
+            self.assertEqual(os.listdir(folder / source_items.AGENT), ["x"])
+
+    def test_the_folder_of_an_older_version_goes(self) -> None:
+        self.kit()
+        self.write(self.project / source_items.STAGE, {"file": "half"})
+        self.installed()
+        self.assertFalse(os.path.lexists(self.project / source_items.STAGE))
+
+    def test_files_are_on_the_disk_before_they_take_their_place(self) -> None:
+        self.kit()
+        synced: list[int] = []
+        sync, replace = os.fsync, Path.replace
+
+        def note(handle: int) -> None:
+            synced.append(os.fstat(handle).st_ino)
+            sync(handle)
+
+        def move(path: Path, target: Path) -> Path:
+            self.assertIn(path.stat().st_ino, synced, target)
+            return replace(path, target)
+
+        with (
+            mock.patch.object(os, "fsync", note),
+            mock.patch.object(Path, "replace", move),
+        ):
+            self.installed()
+        self.assertEqual(len(synced), 5)  # the record, the license and the skill
+
+    def test_the_license_of_files_that_stayed_earlier(self) -> None:
+        """Nobody knows later which files these were, so the text stays and says so."""
+        self.kit()
+        self.installed()
+        self.write(self.project, {f"{FOLDER}/forms/SKILL.md": "mine\n"})
+        self.do("remove", "kit")
+        shutil.rmtree(self.project / FOLDER / "forms")
+        self.installed()
+        output = self.do("remove", "kit")
+        self.assertIn("that stayed earlier; delete it when none is left: '", output)
+
+    def test_looks_with_a_version_go_with_the_source(self) -> None:
+        self.kit()
+        self.git(self.server / "other/kit", "branch", "v1")
+        other = self.home / "work/other"
+        self.repository(other, {"a": ""})
+        cache = self.home / ".cache/prime-agent-docs"
+        self.ok("look", KIT, "--ref", "v1", repo=other)
+        kept = os.listdir(cache)
+        self.ok("look", KIT, "--ref", "v1")
+        self.do("add", KIT, "--ref", "v1", "--skill", "forms")
+        self.ok("look", KIT)
+        self.do("remove", "kit")
+        self.assertEqual(os.listdir(cache), kept)
+
+    def test_a_look_that_a_component_needs_is_private_too(self) -> None:
+        self.kit()
+        words = mock.Mock(location=KIT, ref=None, repo=".")
+        place = project_sources.find_place(KIT, None, self.project, self.project)
+        before = os.umask(0o022)
+        try:
+            project_sources._fresh_look(words, place, self.project)
+            self.assertEqual(os.umask(0o022), 0o022)
+        finally:
+            os.umask(before)
+        store = project_sources.store_of(place, self.project)
+        for path in (store, store / "texts", store / "texts/README.md"):
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path)
 
 
 class CompareTests(Items):
@@ -1658,6 +2090,52 @@ class CompareTests(Items):
         self.assertIn("`ruff format .` would change them", output)  # typed by hand
         self.assertIn("NOTE: Ruff would", self.do("add", KIT, "--skill", "forms"))
 
+    def test_a_tool_that_only_a_makefile_calls(self) -> None:
+        self.kit(**{"skills/forms/a.test.ts": "test()\n"})
+        self.ok("look", KIT)
+        said = "vitest: exclude: "
+        for text, there in (
+            ("test:\n\tnpx vitest run\n", True),
+            ("test:\n\tnpx vitest run --exclude '.prime/**'\n", False),
+            ("vitest:\n\techo x\n", False),
+            ("test:\n\t# vitest\n\techo x\n", False),
+        ):
+            for name in ("Makefile", "justfile"):
+                with self.subTest(text=text, name=name):
+                    self.write(self.project, {name: text})
+                    output = self.ok("add", KIT, "--skill", "forms")
+                    self.assertEqual(said in output, there, output)
+                    (self.project / name).unlink()
+
+    def test_a_setting_in_a_comment_does_not_count(self) -> None:
+        self.kit(**{"skills/forms/test_a.py": "def test_a(): ...\n"})
+        self.ok("look", KIT)
+        pytest, pyright = 'norecursedirs also with ".*"', 'exclude also with "**/.*"'
+        for files, said, there in (
+            (
+                {"pytest.ini": "[pytest]\nnorecursedirs = a\n# testpaths = b\n"},
+                *(pytest, True),
+            ),
+            ({"pytest.ini": "[pytest]\n# norecursedirs = a\n"}, pytest, False),
+            (
+                {
+                    "pyrightconfig.json": '{\n  // "include": ["a"],\n  "exclude": ["b"]}'
+                },
+                *(pyright, True),
+            ),
+            (
+                {"ruff.toml": "", "ty.toml": "# not .prime\na = 1\n"},
+                "ty: exclude",
+                True,
+            ),
+        ):
+            with self.subTest(files=files):
+                self.write(self.project, files)
+                output = self.ok("add", KIT, "--skill", "forms")
+                self.assertEqual(said in output, there, output)
+                for name in files:
+                    (self.project / name).unlink()
+
     def test_ruff_and_older_checks_are_named_for_each_skill(self) -> None:
         """The setting for one skill says nothing about the next one or other tools."""
         self.kit(
@@ -1783,6 +2261,51 @@ class CompareTests(Items):
         self.assertIn("jest: testPath", output)
         for tool in ("knip: ", "ty: ", "eslint: ", "prettier: "):
             self.assertNotIn(tool, output)
+
+    def test_tools_that_only_a_makefile_calls_are_named(self) -> None:
+        self.kit(**{"skills/forms/x.py": "print(1)\n"})
+        self.ok("look", KIT)
+        for name, text, found in (
+            ("Makefile", "lint:\n\tflake8 .\n", True),
+            ("justfile", "lint:\n    uvx flake8 .\n", True),
+            ("Makefile", "LINT = flake8\nlint:\n\t$(LINT) .\n", True),
+            ("Makefile", "lint:\n\tflake8 --exclude .prime .\n", False),
+            ("Makefile", "flake8:\n\tmake -C lint\n\t# flake8 .\n", False),
+        ):
+            with self.subTest(text=text):
+                self.write(self.project, {name: text})
+                output = self.ok("add", KIT, "--skill", "forms")
+                self.assertEqual("flake8: extend-exclude = .prime" in output, found)
+                (self.project / name).unlink()
+
+    def test_projects_of_vitest_take_over_no_settings_by_themselves(self) -> None:
+        """As Vitest 3.2.7, 4.1.12 and 5.1.2 do it: the last extends by default."""
+        self.kit(**{"skills/forms/a.test.ts": "test()\n"})
+        self.ok("look", KIT)
+        out = 'exclude: ["**/node_modules/**", "**/.prime/**"]'
+        for version, projects, found in (
+            ("^3.2.0", '[{ test: { name: "unit" } }]', True),
+            ("^4.1.0", '["packages/*", { test: { name: "unit" } }]', True),
+            ("^3.2.0", "[{ extends: true, test: {} }]", False),
+            ("^3.2.0", f"[{{ test: {{ {out} }} }}]", False),
+            ("^3.2.0", '["packages/*"]', False),
+            ("^5.1.0", '[{ test: { name: "unit" } }]', False),
+        ):
+            for config in (
+                f"{out}, projects: {projects}",
+                f"projects: {projects}, {out}",
+            ):
+                config = f"export default {{ test: {{ {config} }} }}"
+                package = {"devDependencies": {"vitest": version}}
+                files = {
+                    "vitest.config.ts": config,
+                    "package.json": json.dumps(package),
+                }
+                self.write(self.project, files)
+                output = self.ok("add", KIT, "--skill", "forms")
+                said = f"vitest: {out} in `test`, also in each of its `projects`"
+                self.assertEqual(said in output, found, output)
+                self.assertEqual("vitest: " in output, found)
 
 
 class WebsiteTests(Items):

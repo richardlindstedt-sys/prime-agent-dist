@@ -39,8 +39,8 @@ the limits on the command line instead, for example
 | Setting | Value | Effect |
 | --- | --- | --- |
 | `rlmMaxDepth` | `4` | Subagents can start their own subagents, four levels deep. |
-| `defaultSubagentEffort` | `medium` | How hard subagents think, unless the agent chooses otherwise for one. |
-| `factory.enabled` | `true` | Allow factories; none is installed or started. |
+| `defaultSubagentEffort` | `medium` | How readily the agent gives parts of the work to subagents. |
+| `factory.enabled` | `true` | Allow factories. Prime Agent brings three (`builder`, `pr-manager`, `review-sweep`); setup adds and starts none. |
 
 This setup also relies on defaults of Prime Agent, so do not switch these off:
 `harnessRefinements` (the agent can save lessons for later sessions), `agentInbox.enabled`
@@ -50,7 +50,7 @@ This setup also relies on defaults of Prime Agent, so do not switch these off:
 
 | Setting | Value | Effect |
 | --- | --- | --- |
-| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Language servers that run code of the project while they load it (Rust, Java, C#, Ruby, Vue, Svelte, Astro), and its own `.serena/project.yml`, are used once the project was built or its dependencies were installed on your computer, or after `start_serena.py --trust yes` in its folder. Programs named in `.serena/project.yml` are never started, unless you name the folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. PowerShell in a project with a `PSScriptAnalyzerSettings.psd1` in its top folder waits for `--trust yes` alone. Python, shell scripts, TypeScript, Vue, Svelte, Astro, PHP and PowerShell are served once setup installed their pinned language servers. Serena gets `POWERSHELL_TELEMETRY_OPTOUT=1`, `POWERSHELL_UPDATECHECK=Off` and `UVX`, a script that runs the pinned Pyright with the pinned Node.js of setup in place of the one that Serena would download, and at each start a new private temporary folder (`TMPDIR`, below `/tmp` when the usual one has a long name); the next start removes it once that Serena ended. |
+| `mcpServers.serena` | starts `start_serena.py` | Prime Agent starts Serena in the background with every main session, and for a subagent at its first use. Setup adds this entry only when there is none of that name, so your own or changed entry stays. Language servers that run code of the project while they load it (Rust, Java, C#, Ruby, Vue, Svelte, Astro), and its own `.serena/project.yml`, are used once the project was built or its dependencies were installed on your computer after the clone or `git init`, or after `start_serena.py --trust yes` in its folder. The same holds for a `.venv` for Python. Programs named in `.serena/project.yml` are never started, unless you name the folder under `trusted_project_path_patterns` in `~/.local/share/prime-agent-serena/home/serena_config.yml`. PowerShell in a project with a `PSScriptAnalyzerSettings.psd1` in its top folder waits for `--trust yes` alone. Python, shell scripts, TypeScript, Vue, Svelte, Astro, PHP and PowerShell are served once setup installed their pinned language servers. Serena gets `POWERSHELL_TELEMETRY_OPTOUT=1`, `POWERSHELL_UPDATECHECK=Off` and `UVX`, a script that runs the pinned Pyright with the pinned Node.js of setup in place of the one that Serena would download, and at each start a new private temporary folder (`TMPDIR`, below `/tmp` when the usual one has a long name); the next start removes it once that Serena ended. |
 
 ## Web search
 

@@ -25,6 +25,7 @@ MAX_REGISTRY = 5 << 20  # bytes of one file; the shadcn CLI has the same limit
 MAX_ALL = 20 << 20  # of all of them in one source
 MAX_ITEMS = 5_000
 MAX_INCLUDES = 100
+MAX_TRIES = 10_000  # to find out where the paths of a file start
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # A package of the npm registry, with a version or tag; no address, alias or file.
 PACKAGE_RE = re.compile(
@@ -366,12 +367,10 @@ def _add_items(
             catalog.unnamed += 1
     # The paths start in the folder of the file, or in one above it where it was built.
     folders = _folders(file)
+    paths = [part.path for entry in entries for part in entry.parts]
+    some = paths[:: len(paths) * len(folders) // MAX_TRIES + 1]  # of very many
     counts = Counter(
-        folder
-        for folder in folders
-        for entry in entries
-        for part in entry.parts
-        if inside(folder, part.path) in names
+        folder for folder in folders for path in some if inside(folder, path) in names
     )
     base = max(folders, key=lambda folder: (counts[folder], -folders.index(folder)))
     for entry in entries:

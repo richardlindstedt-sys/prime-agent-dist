@@ -15,6 +15,7 @@ import argparse
 import ast
 import contextlib
 import datetime
+import fcntl
 import functools
 import glob
 import grp
@@ -171,11 +172,20 @@ DOCS_NEW = "does not name its project, but is newer than 90 days"
 # What Python's tempfile makes for setup.sh, the programs in scripts and the skills.
 TEMPORARY = re.compile(
     r"(?:prime-(?:agent-setup|agent-serena|agent-uv|agent-npm|agent-web"
-    r"|check(?:-fixtures)?|ci|contract|library|mirror|next|pipeline|qa-bootstrap"
-    r"|supply-chain|tree|ui)-[a-z0-9_]{8}"
+    r"|agent-verify-powershell|check(?:-fixtures)?|ci|contract|kernel|library|mirror"
+    r"|next|offline-python|pipeline|qa-bootstrap|supply-chain|tree|trial|ui)"
+    r"-[a-z0-9_]{8}"
     r"|prime-release[.-][A-Za-z0-9_]{8}"  # tempfile and mktemp -d
     r"|\.prime-(?:qa|security)-stage-[a-z0-9_]{8})"
 )
+# A folder gets this name right before the cleaner deletes it.
+DELETING = ".prime-deleting-"
+# What a killed offline kernel step left, with its process number.
+KERNEL_TEMPORARY = re.compile(
+    r"kernel-venv\.(?:candidate|old)-setup-([0-9]{1,7})"
+    r"|\.cpython-[0-9.]+-linux-\w+-gnu\.([0-9]{1,7})\.(?:new|old)"
+)
+LOCKED = "a running program uses it"
 # Folders that programs use directly, whatever TMPDIR says.
 SYSTEM_TEMPORARY = ("/tmp", "/var/tmp")  # noqa: S108 - only owned folders in them are touched
 TOOLS = (
@@ -202,6 +212,7 @@ DOCKER_PREFIX = "prime-pipeline-"
 DOCKER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 # The record goes last: without it, the others could not be recognized.
 SHELL_FILES = ("rc", "out", "json")
+SERENA_LOGS = re.compile(r"\d{4}-\d\d-\d\d")  # a folder for each day
 SERENA_FILES = {"project.yml", "project.local.yml", "left-out.json", "trusted", "own"}
 
 
@@ -1417,8 +1428,8 @@ def docs_reason(copy, shared_list, shared_mount):
     own list for all projects keep theirs, also when no project used it yet.
     """
     git = owned_dir(copy, ".git")
-    if git is None:
-        return UNKNOWN
+    if git is None:  # the rest of a deletion that was interrupted
+        return None if os.fstat(copy).st_mtime < time.time() - 90 * DAY else DOCS_NEW
     try:
         config, info = owned_file(git, "config", MAX_SHELL_STATE)
     finally:
@@ -1452,14 +1463,22 @@ def note(result, label, size):
 
 
 def sweep(top, label, wanted, reason_to_stay, result, delete):
-    """Delete the `wanted` folders in `top` that have no reason to stay."""
-    for name in sorted(filter(wanted, os.listdir(top))):
+    """Delete the `wanted` folders in `top` that have no reason to stay.
+
+    Each one gets another name first. Without that, the next run could not recognize
+    what is left of it when this one is interrupted.
+    """
+    for name in sorted(os.listdir(top)):
+        begun = name.startswith(DELETING)
+        if not begun and not wanted(name):
+            continue
         try:
             folder = owned_dir(top, name)
         except INPUT_ERRORS:
             continue  # a link, or it belongs to somebody else
         try:
-            reason, size = reason_to_stay(folder), tree_size(folder)
+            reason = None if begun else reason_to_stay(folder)
+            size = tree_size(folder)
             if mount_id(folder) != mount_id(top):
                 reason = UNKNOWN
         except INPUT_ERRORS:
@@ -1471,7 +1490,9 @@ def sweep(top, label, wanted, reason_to_stay, result, delete):
             continue
         try:
             if delete:
-                shutil.rmtree(name, dir_fd=top)
+                last = name if begun else DELETING + name
+                os.rename(name, last, src_dir_fd=top, dst_dir_fd=top)
+                shutil.rmtree(last, dir_fd=top)
             note(result, label, size)
         except OSError:
             result["errors"] += 1
@@ -1510,15 +1531,37 @@ def clean_removed(root_path, result, delete):
         )
 
 
-def clean_temporary(folder, result, delete):
+def locked(folder):
+    """Return why a temporary folder stays, or None.
+
+    start_serena.py keeps `lock` in its folder locked while Serena runs, which can be
+    for days without a change in the folder.
+    """
+    try:
+        lock = os.open("lock", FILE_FLAGS, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return LOCKED
+    finally:
+        os.close(lock)
+    return None
+
+
+def clean_temporary(folder, result, delete, names=TEMPORARY):
     """Delete what a run left that was killed more than a day ago."""
     top = os.open(folder, DIR_FLAGS)
 
     def wanted(name):
-        return TEMPORARY.fullmatch(name) and older(top, name, 1)
+        found = names.fullmatch(name)
+        if not found or not older(top, name, 1):
+            return False
+        return not any(pid and os.path.exists(f"/proc/{pid}") for pid in found.groups())
 
     try:
-        sweep(top, "temporary folders", wanted, lambda _: None, result, delete)
+        sweep(top, "temporary folders", wanted, locked, result, delete)
     finally:
         os.close(top)
 
@@ -1803,17 +1846,16 @@ def clean_ci_tools(base, result, delete):
             for mtime, name in found:
                 if mtime < newest and name not in current:
                     wanted.add(name)
-        if wanted:
-            sweep(
-                top,
-                "old CI tool versions",
-                wanted.__contains__,
-                lambda _: None,
-                result,
-                delete,
-            )
-            if delete:
-                clean_dangling_links(base, top_path, wanted)
+        sweep(
+            top,
+            "old CI tool versions",
+            wanted.__contains__,
+            lambda _: None,
+            result,
+            delete,
+        )
+        if delete and wanted:
+            clean_dangling_links(base, top_path, wanted)
 
 
 def clean_supply_chain(base, result, delete):
@@ -1857,15 +1899,14 @@ def clean_supply_chain(base, result, delete):
             for parts, _, name in found:
                 if parts < newest[0]:
                     wanted.add(name)
-        if wanted:
-            sweep(
-                top,
-                "old supply-chain tool versions",
-                wanted.__contains__,
-                lambda _: None,
-                result,
-                delete,
-            )
+        sweep(
+            top,
+            "old supply-chain tool versions",
+            wanted.__contains__,
+            lambda _: None,
+            result,
+            delete,
+        )
 
 
 def clean_install_copies(home, result, delete):
@@ -2085,12 +2126,26 @@ def clean_serena(root, home, result, delete):
             if delete:
                 if cache is not None:
                     shutil.rmtree("cache", dir_fd=fd)
-                for name in own | ({".gitignore"} & set(files)):
+                # .gitignore is the first: it does not show that Serena made the rest.
+                for name in sorted(own | ({".gitignore"} & set(files))):
                     os.unlink(name, dir_fd=fd)
                 with contextlib.suppress(OSError):
                     os.rmdir("memories", dir_fd=fd)
                 emptied.add(path)
             note(result, "Serena data folders", size)
+
+
+def clean_serena_logs(home, result, delete):
+    """Delete Serena's logs of a month ago, in the folder that only setup's uses."""
+    with opened(home + "/.local/share/prime-agent-serena/home/logs") as top:
+        sweep(
+            top,
+            "Serena log folders",
+            lambda name: SERENA_LOGS.fullmatch(name) and older(top, name, 30),
+            lambda _: None,
+            result,
+            delete,
+        )
 
 
 def dead_family(root, root_path, name):
@@ -2165,9 +2220,19 @@ def clean_families(root, root_path, result, delete):
             continue
         counts = {"bytes": 0, "artifacts": 0}
         if delete:
+            # The transcripts show whose data this is. So they go after the other
+            # files, and the first ones last: an interrupted run can be repeated.
+            proof = transcripts(found)[::-1]
+            order = sorted(
+                found,
+                key=lambda item: (
+                    stat.S_ISDIR(item[1][2]),
+                    proof.index(item[0]) + 1 if item[0] in proof else 0,
+                ),
+            )
             try:
                 remove_records(root, name, found, counts)
-                remove_artifacts(root, found, counts)
+                remove_artifacts(root, order, counts)
             except INPUT_ERRORS:
                 result["errors"] += 1
         else:
@@ -2185,6 +2250,7 @@ def clean_leftovers(root_path, home, tmp, *, delete=False, stopped=True):
     steps = {
         "documentation copies": lambda: clean_docs(root, base, result, delete),
         "Serena data folders": lambda: clean_serena(root, home, result, delete),
+        "Serena log folders": lambda: clean_serena_logs(home, result, delete),
         "old tool versions": lambda: clean_tools(root_path, result, delete),
         "old CI tool versions": lambda: clean_ci_tools(base, result, delete),
         "old supply-chain tool versions": lambda: clean_supply_chain(
@@ -2199,6 +2265,12 @@ def clean_leftovers(root_path, home, tmp, *, delete=False, stopped=True):
         "temporary folders": lambda: clean_temporary(tmp, result, delete),
         "unfinished tool folders": lambda: clean_temporary(
             root_path + "/qa-tools", result, delete
+        ),
+        "unfinished kernel folders": lambda: clean_temporary(
+            root_path, result, delete, KERNEL_TEMPORARY
+        ),
+        "unfinished kernel Python": lambda: clean_temporary(
+            root_path + "/kernel-python", result, delete, KERNEL_TEMPORARY
         ),
     }
     for folder in SYSTEM_TEMPORARY:
@@ -2499,9 +2571,13 @@ def main(argv=None):
         print(f"{verb} {count} from missing folder {shown(folder)}")
     for reason, count in sorted(result["kept"].items()):
         print(f"Kept {count}: {reason}.")
-    result["errors"] += clean_leftovers(
-        root, home, tmp, delete=args.yes, stopped=stopped
-    )
+    try:
+        result["errors"] += clean_leftovers(
+            root, home, tmp, delete=args.yes, stopped=stopped
+        )
+    except KeyboardInterrupt:
+        print("\ninterrupted; run it again to delete the rest", file=sys.stderr)
+        return 130
     if not args.yes:
         print("Dry run; nothing deleted.")
         if result["open"]:
