@@ -30,6 +30,7 @@ from pathlib import Path
 # These come with the setup, which restores them; they are not part of the library.
 SETUP_SKILLS = (
     "agentic-code-qa",
+    "answer-first",
     "code-navigation",
     "delivery-pipeline",
     "project-docs",

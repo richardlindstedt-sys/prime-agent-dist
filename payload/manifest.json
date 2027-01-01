@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "222a7d332d19bce0949bb94bfd8928088240b8c7e6a5d4d1154b004c1ca42207",
+      "sha256": "6ee55f7ea3069c36dd7c3704ab1f2b5390c643db0b6036e7061246408c59b888",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -393,6 +393,36 @@
       "source_sha256": "506727d45008655473459e2dc29fc6dffeb4e95bd16143d9c67b36da3baa86fc"
     },
     {
+      "path": "files/skills/answer-first/SKILL.md",
+      "role": "source",
+      "sha256": "7d331f2864bac40f612d37d7462821834c713537822390713d235ebd0276fed8",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/pyproject.toml",
+      "role": "source",
+      "sha256": "bf2a8eb1974d3f0e88f8ef97653184388e70f660c0d23b285abe4fdc5f71cf90",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/src/answer_first/__init__.py",
+      "role": "source",
+      "sha256": "0b7adb2af1eaa6381a65aba18b18a725611c51fbdedb9602cb345b07c2626485",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/src/answer_first/gate.py",
+      "role": "source",
+      "sha256": "0f0b53e546bc49268cfc3276a0abc1972fda8e54b10ba2883a7ce7c4d838840b",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/src/answer_first/test_gate.py",
+      "role": "source",
+      "sha256": "1ed0361f9bb7aaaa87cda3b6e2b447ae1e88d158f974546590cbc659e3719807",
+      "source": "project-authored"
+    },
+    {
       "path": "files/skills/code-navigation/SKILL.md",
       "role": "source",
       "sha256": "6950072fd6b992bf72bdbb95b323dec37e5598ba6c162f1f20618d250a15c864",
@@ -437,7 +467,7 @@
     {
       "path": "files/skills/script-library/library.py",
       "role": "source",
-      "sha256": "87ad18c1bd88a6afbe950148cc0cdcc08fbec593b6b052068841c9b7fe8b74b5",
+      "sha256": "f9b783d8b79c4277dbe5953a7e61cbca0362e7e241843f4f402d62e47e754f2b",
       "source": "project-authored"
     },
     {

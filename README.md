@@ -14,6 +14,10 @@ It installs rules, skills, scripts, roles for subagents and settings below
 - The agent asks its questions once at the start and works until the task is done. It
   writes down the parts of your request, proves each one with a check and has the
   result reviewed before it calls it finished.
+- **Answers while it works:** write to the agent at any time. It answers before its next
+  step: a step without an answer is stopped, at most twice for each message, so that
+  the work never hangs. Ask what it thinks, and it is told to give its view and to
+  leave that point alone until you decide.
 - **UI testing:** it runs web pages in a real browser and terminal programs in a real
   terminal, uses them and looks at pictures of them, without a window or your help.
 - **Web search:** the agent searches the web and reads pages, also pages that need
@@ -121,7 +125,7 @@ Setup shows one line per step and prints the output of a step that fails.
    this setup left there. A leftover that you changed is kept and named. With an
    offline bundle it also builds the Prime Agent kernel venv under
    `~/.prime/agent/kernel-venv` from the bundled Python 3.11 and wheels, and
-   records the installed built-in Python skills, so the first session needs no
+   records the installed Python skills, so the first session needs no
    network for the kernel.
 5. **Serena 2.1.0**, for code navigation. Downloads it and its packages from PyPI
    (about 90 MB, each checked against a hash in this archive) into
@@ -163,7 +167,7 @@ At the end, setup tells you if you have to log out and in again, for example to
 use Docker, or to add `~/.local/bin` to PATH. It does not edit shell startup
 files. Online, the first session after setup may download Python packages for the
 kernel; with an offline bundle, setup prepares the kernel venv from the bundle and
-records its built-in Python skills.
+records its Python skills.
 
 To update, unpack the new version and run its `./setup.sh`. A project keeps its copy of
 the security check until a task there changes packages; then the agent replaces it.
