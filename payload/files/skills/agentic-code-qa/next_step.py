@@ -56,6 +56,13 @@ SEARCH_CALL = (  # as ENGINEERING.md (Web search and pages) has it
     '{"query": "<general words for this kind of product or problem> <year>", '
     '"max_results": 5})'
 )
+HARNESS_STATE = ".prime/agent/harness/harness_state.json"  # in the home folder
+ABOUT_SETUP = "prime-agent-setup"  # the path of a lesson about this setup
+LESSON_TEXTS = ("title", "content")
+SETUP_PART = re.compile(
+    r"\b(?:contract|next_step|commit_guard|repo_scan|project_drift|docs_search)\.py\b"
+    r"|\b(?:prime-agent-setup|agentic-code-qa)\b"
+)
 T = TypeVar("T")
 STATE_DIR = CONTRACT["NEXT_DIR"]  # in the Git directory
 LAST_TASK = GUARD["LAST_TASK"]  # there too: the task of the last step
@@ -88,7 +95,7 @@ LEADS_ON = {
     "commit",
 }
 # The steps that lead to a review of the files as they are: slow checks wait for them.
-TO_REVIEW = ("record", "stage", "review", "fix")
+TO_REVIEW = ("script", "record", "stage", "check-lesson", "review", "fix")
 NO_CONTRACT = "documentation only"
 NOTHING = "Nothing is changed yet. Make the change first."
 COMMITTED = (
@@ -862,6 +869,11 @@ def contract_step(task: Task) -> Step | None:
         if following["text"] in proofs or CONTRACT["_is_gate"](following):
             if changes := [gap for gap in gaps if not _asks_a_run(gap)]:
                 return _cover(task, changes)
+        # So does a script that the project gets. Without Git no state is kept, so that
+        # the question would come each time; `final` has it there.
+        if CONTRACT["_is_gate"](following) and following["status"] != "failed":
+            if task.repo.is_git and (step := save_script(task)):
+                return step
         return prove(task, todo)
     # A check that ran before the last change comes last, in the step that repeats it.
     first = [gap for gap in gaps if not gap.endswith("--again`")]
@@ -1120,6 +1132,135 @@ LESSON = (
 )
 
 
+def _lessons() -> list[dict[str, Any]]:
+    """What was saved on this computer for every project, without what is about the
+    setup itself. An entry that lacks something counts for nothing."""
+    path = Path.home() / HARNESS_STATE
+    if not path.is_file():
+        return []
+    memory = json.loads(path.read_text(encoding="utf-8"))["entries"].get("memory", {})
+    found = []
+    for number, entry in memory.items():
+        with suppress(AttributeError, KeyError, TypeError, ValueError):
+            lesson = {"id": number, **{key: str(entry[key]) for key in LESSON_TEXTS}}
+            for key in ("created_at", "updated_at"):
+                lesson[key] = datetime.fromisoformat(entry[key]).timestamp()
+            if entry.get("path") != ABOUT_SETUP:
+                found.append(lesson)
+    return found
+
+
+def _came_back_points(task: Task) -> list[str]:
+    """Ask for a script when there is a sign that the steps can have come back: a task
+    like this one, or a lesson, from before. Not when this task saved one already."""
+    if task.name and task.attempt([], _changed_scripts, task):
+        return []
+    points = task.attempt([], _came_back, task.state.get("similar") or [])
+
+    lessons = task.attempt([], _lessons)
+    if any(
+        not task.name or lesson["created_at"] < _created(task.report)
+        for lesson in lessons
+    ):
+        points.append(
+            "Did you follow the steps of a lesson in this task, or work out the same "
+            "steps more than once? Then they came back: save them now as a script with "
+            "parameters and a test (`script-library` skill, Save a script), for this "
+            "project when only it needs them, else in the library."
+        )
+    return points
+
+
+def save_script(task: Task) -> Step | None:
+    """Steps that came back become a script. Asked once, before the first record of the
+    files, because a script of the project belongs to them."""
+    if task.state.get("learned") or task.state.get("script"):
+        return None
+    points = _came_back_points(task)
+    if not points:
+        return None
+    task.state["script"] = 1
+    return Step(
+        "script",
+        "make a script of steps that came back",
+        points,
+        [
+            "Nothing came back, or one command of an existing tool does it? Then change "
+            "nothing and go on. This question comes once in a task."
+        ],
+    )
+
+
+def _misplaced(task: Task) -> dict[str, str]:
+    """{ID: what to do} for the lessons of this task that belong somewhere else."""
+    origin = _git(task.root, "remote", "get-url", "origin").rstrip("/")
+    remote = re.split(r"[/:]", origin)[-1].removesuffix(".git")
+    # One word, such as "server", can mean anything unless both have that name.
+    names = {
+        name
+        for name in (_one_form(task.root.name), _one_form(remote))
+        if len(name) > 3
+        and (not name.isalpha() or _one_form(task.root.name) == _one_form(remote))
+    }
+    ours = [re.escape(name) for name in sorted(names)]
+    project = re.compile(rf"(?<![a-z0-9])(?:{'|'.join(ours) or '(?!)'})(?![a-z0-9])")
+    stage = "" if task.until == "finish" else ", stage that file with the others"
+    found = {}
+    for lesson in _lessons():
+        if lesson["updated_at"] < _created(task.report):
+            continue
+        number, text = lesson["id"], f"{lesson['title']}\n{lesson['content']}"
+        said = f'The lesson "{LIBRARY["_short"](lesson["title"], SHOWN_TITLE)}" '
+        again = f'`rlm.harness.update_memory("{number}", "<title>", "<text>", global_=True)`'
+        if name := project.search(_one_form(text)):
+            found[number] = (
+                f"{said}names this project ({name[0]}), but every project reads it. "
+                "Does it hold only here? Then put it as one line below Lessons in "
+                f"ENVIRONMENT.md{stage} and delete the lesson: "
+                f'`rlm.harness.delete_memory("{number}", global_=True)`. Does it hold '
+                f"elsewhere too? Write it without the name: {again}."
+            )
+        elif f"{Path.home()}/" in text:
+            found[number] = (
+                f'{said}("{number}") names a path of this computer, but it must work '
+                f"elsewhere. Write it with `~` or a word for what differs: {again}."
+            )
+        elif part := SETUP_PART.search(text):
+            found[number] = (
+                f"{said}names a part of this setup ({part[0]}). Is it about something "
+                "that is wrong, unclear or in the way there? Then mark it as feedback "
+                f'for the maintainers: `e = rlm.harness.get("memory", "{number}", '
+                "global_=True); rlm.harness.update_memory(e.id, e.title, e.content, "
+                f'path="{ABOUT_SETUP}", global_=True)`.'
+            )
+    return found
+
+
+def _one_form(text: str) -> str:
+    """Names are written with "-" or "_", and the ID of a lesson has only the last."""
+    return text.casefold().replace("_", "-")
+
+
+def check_lessons(task: Task, record: dict[str, Any]) -> Step | None:
+    """A lesson of this task in the wrong place. Each is named once and blocks nothing;
+    from the review on none is, because moving it would change the reviewed files."""
+    reviewing = task.state.get("step", [""])[0] == "review"
+    if not task.name or reviewing or record.get("reviews"):
+        return None
+    known = task.state.get("placed", [])
+    found = task.attempt({}, _misplaced, task)
+    do = [text for number, text in found.items() if number not in known]
+    if not do:
+        return None
+    task.state["placed"] = [*known, *found]
+    return Step(
+        "check-lesson",
+        "put what this task saved in its place",
+        do,
+        ["Is one right as it is? Then leave it: this blocks nothing."],
+    )
+
+
 def _left_behind(task: Task) -> list[str]:
     """The point about what a clone of the project would lack, if there is anything."""
     if not task.repo.is_git:
@@ -1154,8 +1295,9 @@ def keep_line(when: str = "") -> str:
         "come back with other files, names or numbers, or did you find a trap in a tool "
         f"or a preference of the user? A lesson: {LESSON}. Steps that a lesson has "
         "already, or a project in a language that `pipeline.py` does not know? A tested "
-        "script or starter (`script-library` skill). This setup or Prime Agent itself "
-        "was wrong, unclear or in the way, or the user overruled a rule? The same call "
+        "script or starter (`script-library` skill). This setup (its rules, steps and "
+        "scripts, such as `contract.py`) or Prime Agent itself was wrong, unclear or in "
+        "the way, or the user overruled a rule? The same call "
         'with `path="prime-agent-setup"`: what the setup says, what happened, what would '
         "be right; name it in the final answer as feedback for its maintainers. Search "
         "first and correct what is there. No secrets in any of them; what goes to all "
@@ -1248,7 +1390,6 @@ def before_review(task: Task) -> list[str]:
         *_left_behind(task),
         *task.attempt([], _documented, task.root, changed),
         *task.attempt([], _open_tasks, task.root, changed),
-        *task.attempt([], _came_back, task.state.get("similar") or []),
         line,
     ]
 
@@ -1349,6 +1490,8 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
         "ENVIRONMENT.md and the documentation sources with the rules you applied (only "
         "sources with the use rules bind, and not in their exceptions), for a Git "
         "source also the folder and commit that you read, not to be fetched again",
+        "safe tests and one start of the program, on this computer and with test data, "
+        "are authorized, unless the user said otherwise",
     ]
     if task.before and task.until == "finish":  # a commit has only what is staged
         subject.insert(
@@ -1414,8 +1557,9 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
             "`qa-correctness-and-tests` runs tests: `scripts/check` of this setup, "
             "which repeats only what has not passed on these files yet, another check "
             "command only when the contract has no run of it on these files, and single "
-            "tests for a doubt. Wait with `await rlm.collect(handles, timeout_ms=...)`, not with "
-            "a loop over the inbox.",
+            "tests for a doubt, and starts the changed program once. Wait with "
+            "`await rlm.collect(handles, timeout_ms=...)`, not with a loop over the "
+            "inbox.",
             "Store each verdict as soon as it arrives, before you change a file, and "
             f"exactly as given: `{GUARD_CMD} review {LABEL} --tree {tree} --reviewer "
             "<name> --verdict approved|changes-requested --summary "
@@ -1697,7 +1841,7 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
             "what only concerns this project goes into the final answer."
         ]
     else:
-        do = [keep_line()]
+        do = [*_came_back_points(task), keep_line()]
     do[:0] = _still_open(task, data.get("commit", ""))
     do.append(
         "Is a cell of yours still running in the background? Let it end first, because "
@@ -1873,6 +2017,8 @@ def finish_step(task: Task) -> Step:
         see = "all of `git ls-files -co --exclude-standard :/`"
     see += f"; `{GUARD_CMD} tree` confirms the tree"
     if record and record["index_tree"] == tree:
+        if step := check_lessons(task, record):
+            return step
         step = _verdict(task, tree, record, code, see)
         if step:
             return step
@@ -1887,6 +2033,8 @@ def finish_step(task: Task) -> Step:
             step.notes += task.attempt([], _form_notes, task)
             return step
         return stop(result.data["errors"])
+    if step := save_script(task):
+        return step
     return Step(
         "record",
         "record the finished files for the review" if code else "record the files",
@@ -1972,6 +2120,8 @@ def commit_step(task: Task, others: list[str]) -> Step:
                 notes += [f"Still missing: {gap}." for gap in gaps]
             ready = ready and not gaps
     if ready and record is not None:
+        if step := check_lessons(task, record):
+            return step
         see = "`git diff --cached`; `git write-tree` confirms the tree"
         step = _verdict(task, tree, record, judged, see)
         newer = sorted(set(staged) & set(unstaged))
@@ -1980,6 +2130,8 @@ def commit_step(task: Task, others: list[str]) -> Step:
             return _commit(task, record, tree, unstaged, with_it)
         if step.id != "fix" or not newer:
             return step
+    if task.name and (step := save_script(task)):
+        return step
     ignored = bool(task.name and _git(root, "check-ignore", "--", str(task.path)))
     contracts = [task.path] if task.name and not ignored else []
     old = CONTRACT["cmd_prune"](task.repo, True).data["removed"]

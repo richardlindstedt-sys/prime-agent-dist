@@ -41,7 +41,7 @@
     {
       "derived": true,
       "path": "harness/subagent/qa-correctness-and-tests.json",
-      "sha256": "912fc0d75459aed8c3aba73b8690ba049d352474785c361c72e7707d4d885b16",
+      "sha256": "cb1023dbdb07e6f0e9f68479820c8982b4306b80fbe337d32f672d73407cec8f",
       "source_content_sha256": "99bf2c5e51866460c5847647f46b38b9ce574e363d02e7c9517b7c56cd9337a5",
       "source_fields_sha256": "a2c4f6ba99f4ae4da68f96b66f550b9eff5170fa8c1d61c5f0579f126d8dbf20",
       "source_id": "qa-correctness-and-tests",
@@ -267,13 +267,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "b5f289b9e64ca3cf4e85c43f4791709d9d35f8043bccab20a851fc667e60ca1a",
+      "sha256": "afe4f66070bc9d2148fec53ae89de88b65cf90a528f5ea7fcc08dec015e996d5",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "3729e2841a55e8465aff296044bd97b4b070b06060e235a8a17707815de34bee",
+      "sha256": "e52909f19deaed9ce81f3a8d6591358c3c0a6ade04c15b64730c98977237640d",
       "source": "project-authored"
     },
     {
@@ -431,7 +431,7 @@
     {
       "path": "files/skills/script-library/SKILL.md",
       "role": "source",
-      "sha256": "e7a609317ba3617f26d0d94c4bb3bbbf1082f23443999875459f40de7d901f29",
+      "sha256": "153d8ae8218662d012663383c903f2a0625de395856123a10d2fb7bb548dd30d",
       "source": "project-authored"
     },
     {

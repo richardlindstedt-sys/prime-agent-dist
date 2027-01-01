@@ -1016,6 +1016,221 @@ class StepTests(StepBase):
         self.assertIn("Learned something since then", done)
         self.assertNotIn("long-ago", done + given)
 
+    def lessons(self, *entries: dict) -> None:
+        """Save lessons for all projects as Prime Agent stores them."""
+        path = self.tmp / "home" / next_step.HARNESS_STATE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        memory = {}
+        for number, entry in enumerate(entries):
+            when = entry.pop("when", "2026-01-01T00:00:00.123456+00:00")
+            new = {"id": f"m{number}", "title": "Report", "content": "1. Export it."}
+            memory[f"m{number}"] = {
+                **new,
+                "path": "general",
+                "created_at": when,
+                "updated_at": when,
+                **entry,
+            }
+        path.write_text(json.dumps({"schema": 1, "entries": {"memory": memory}}))
+
+    def finished(self, slug: str) -> str:
+        """A task with one criterion that is met; returns what the last command says."""
+        self.new(slug)
+        self.write("app.py", f"X = 2  # {slug}\n")
+        return self.sh(
+            f"{SKILLS}/agentic-code-qa/contract.py set {slug} c1 passed --evidence x"
+        )
+
+    def test_steps_that_came_back_get_a_step_of_their_own(self) -> None:
+        title = "make a script of steps that came back"
+        # Nothing was saved before: nothing can have come back.
+        self.assertIn("NEXT STEP: record", self.finished("first"))
+        # What is only about the setup, or from this task, is no sign either.
+        self.lessons(
+            {"path": "prime-agent-setup"}, {"when": "2999-01-01T00:00:00+00:00"}
+        )
+        self.assertIn("NEXT STEP: record", self.finished("second"))
+        self.lessons({})
+        said = self.finished("third")
+        self.assertIn(f"NEXT STEP: {title}", said)
+        for text in (
+            "Did you follow the steps of a lesson in this task",
+            "`script-library` skill, Save a script",
+            "Nothing came back",
+            "Then run: python3 ~/.prime/agent/skills/agentic-code-qa/next_step.py",
+        ):
+            self.assertIn(text, said)
+        self.assertNotIn("Keep what others will need", said)
+        # It comes once, also when the steps are asked for again.
+        for _ in range(2):
+            self.assertEqual(self.step("--contract", "third")["step"], "record")
+        # Whoever saved a script in this task has the answer already.
+        self.new("fourth")
+        self.write("app.py", "X = 4\n")
+        self.script("add-numbers", checked=True)
+        self.sh(
+            f"{SKILLS}/agentic-code-qa/contract.py set fourth c1 passed --evidence x"
+        )
+        self.assertEqual(self.step("--contract", "fourth")["step"], "record")
+
+    def test_the_script_step_comes_before_a_commit_and_without_a_contract(self) -> None:
+        self.lessons({})
+        self.new("commits")
+        self.write("app.py", "X = 2\n")
+        self.step("--contract", "commits", "--until", "commit")
+        said = self.sh(
+            f"{SKILLS}/agentic-code-qa/contract.py set commits c1 passed --evidence x"
+        )
+        self.assertIn("make a script of steps that came back", said)
+        self.assertEqual(self.step("--contract", "commits")["step"], "stage")
+        # What a lesson brings into ENVIRONMENT.md has to get into the commit.
+        self.sh("git remote add origin https://example.test/team/line-count.git")
+        self.sh("git add -A")
+        self.lessons({"when": "2999-01-01T00:00:00+00:00", "content": "line-count"})
+        said = self.sh(
+            f"{SKILLS}/version-control-workflows/commit_guard.py record reviewed"
+        )
+        self.assertIn("NEXT STEP: put what this task saved in its place", said)
+        self.assertIn("ENVIRONMENT.md, stage that file with the others", said)
+        self.sh("git reset -q")
+        self.sh("git checkout -q app.py && rm -r .prime")
+        self.write("README.md", "New text\n")
+        done = "\n".join(self.step("--no-contract")["do"])
+        self.assertIn("Did you follow the steps of a lesson in this task", done)
+
+    def test_a_project_with_checks_gets_the_script_step_too(self) -> None:
+        self.write("scripts/check", "#!/bin/sh\npython3 -B -m unittest\n")
+        (self.repo / "scripts/check").chmod(0o755)
+        self.write("ENVIRONMENT.md", "# Environment\n\n`scripts/check`: all checks\n")
+        self.sh("git add -A && git commit -qm checks")
+        self.lessons({})
+        for until in ("finish", "commit"):
+            with self.subTest(until=until):
+                slug = f"with-checks-{until}"
+                self.new(slug)
+                self.write("app.py", "X = 1.0\n")
+                args = ("--contract", slug, "--until", until)
+                self.step(*args)
+                (path,) = (self.repo / ".git/prime-agent-next").glob(f"*{slug}.json")
+                state = json.loads(path.read_text())
+                state["similar"] = [
+                    {"name": f"2026-0{month}-01-report.json", "commit": ""}
+                    for month in (2, 1)
+                ]
+                path.write_text(json.dumps(state))
+                # Before the check that reads all files, because a script changes them.
+                said = self.sh(
+                    f"{SKILLS}/agentic-code-qa/contract.py set {slug} c1 passed "
+                    "--evidence x"
+                )
+                self.assertIn("make a script of steps that came back", said)
+                self.assertIn("This task came back: 2026-02-01-report", said)
+                self.assertIn("Did you follow the steps of a lesson", said)
+                step = self.step(*args[:2])
+                self.assertEqual(step["step"], "prove")
+                self.assertIn("Keep what others will need", "\n".join(step["do"]))
+                said = self.sh(
+                    f"{SKILLS}/agentic-code-qa/contract.py run {slug} c2 -- "
+                    "./scripts/check"
+                )
+                last = "record" if until == "finish" else "stage"
+                self.assertIn(f"NEXT STEP: {last}", said)
+
+    def test_a_broken_store_of_lessons_stops_nothing(self) -> None:
+        path = self.tmp / "home" / next_step.HARNESS_STATE
+        path.parent.mkdir(parents=True)
+        for number, text in enumerate(("{", "[]", '{"entries": {"memory": {"a": 1}}}')):
+            with self.subTest(text=text):
+                path.write_text(text)
+                said = self.finished(f"broken-{number}")
+                self.assertIn("NEXT STEP: record", said)
+        # One bad entry takes nothing from the others; `path` can be missing.
+        self.lessons({})
+        store = json.loads(path.read_text())
+        del store["entries"]["memory"]["m0"]["path"]
+        store["entries"]["memory"]["bad"] = {"title": "Only this"}
+        path.write_text(json.dumps(store))
+        said = self.finished("half-broken")
+        self.assertIn("make a script of steps that came back", said)
+        self.assertNotIn("did not work", said)
+
+    def test_a_folder_named_with_an_ordinary_word_is_no_sign(self) -> None:
+        lesson = {
+            "when": "2999-01-01T00:00:00+00:00",
+            "content": "Stop the repo first.",
+        }
+        self.lessons()
+        self.finished("words")
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.sh(f"{guard} record reviewed --worktree")
+        self.lessons(lesson)
+        task = next_step.next_step(self.repo, "words", None, False)[0]
+        self.assertEqual(next_step._misplaced(task), {})
+        # The origin has that name too: then it means the project.
+        self.sh("git remote add origin git@example.test:team/repo.git")
+        self.assertIn("names this project (repo)", next_step._misplaced(task)["m0"])
+
+    def test_a_lesson_in_the_wrong_place_is_named_once(self) -> None:
+        later = {"when": "2999-01-01T00:00:00+00:00"}
+        self.sh("git remote add origin https://example.test/team/Line_Count.git")
+        self.lessons()
+        self.finished("places")
+        args = ("--contract", "places")
+        self.lessons(
+            {**later, "title": "release_line_count_twice"},
+            {**later, "content": f"Look into {self.tmp}/home/data first."},
+            {**later, "content": "A criterion with `contract.py` in it is wrong."},
+            {**later, "content": "contract.py", "path": "prime-agent-setup"},
+            {**later, "content": "Count the lines of outline_counts."},
+            {"content": "From an earlier task in line-count."},
+        )
+        said = self.sh(
+            f"{SKILLS}/version-control-workflows/commit_guard.py record reviewed "
+            "--worktree"
+        )
+        self.assertIn("NEXT STEP: put what this task saved in its place", said)
+        names, place, setup = re.findall(r"(?m)^  \d\. (.+)$", said)
+        self.assertIn(
+            '"release_line_count_twice" names this project (line-count)', names
+        )
+        self.assertIn("below Lessons in ENVIRONMENT.md", names)
+        self.assertIn('`rlm.harness.delete_memory("m0", global_=True)`', names)
+        self.assertIn("names a path of this computer", place)
+        self.assertIn('"m1"', place)
+        self.assertIn("names a part of this setup (contract.py)", setup)
+        (code,) = re.findall(r"`(e = .+?)`", setup)
+        rlm = mock.Mock()
+        entry = mock.Mock(id="m2", title="Report", content="Text")
+        rlm.harness.get.return_value = entry
+        exec(code, {"rlm": rlm})  # noqa: S102
+        rlm.harness.get.assert_called_once_with("memory", "m2", global_=True)
+        rlm.harness.update_memory.assert_called_once_with(
+            "m2", "Report", "Text", path="prime-agent-setup", global_=True
+        )
+        self.assertIn("this blocks nothing", said)
+        self.assertEqual(self.step(*args)["step"], "review")
+
+    def test_lessons_are_looked_at_before_the_review_only(self) -> None:
+        self.lessons()
+        self.finished("late")
+        guard = f"{SKILLS}/version-control-workflows/commit_guard.py"
+        self.sh(f"{guard} record reviewed --worktree")
+        (tree, *_) = re.findall(r"[0-9a-f]{40}", self.sh(f"{guard} tree"))
+        self.sh(
+            f"{guard} review reviewed --tree {tree} --reviewer r --verdict approved "
+            "--summary good"
+        )
+        late = {"when": "2999-01-01T00:00:00+00:00", "content": "contract.py"}
+        self.lessons({**late})
+        self.assertEqual(self.step("--contract", "late")["step"], "done")
+        # Nor while a reviewer may be at work.
+        self.lessons()
+        self.finished("meanwhile")
+        self.sh(f"{guard} record reviewed --worktree")
+        self.assertEqual(self.step("--contract", "meanwhile")["step"], "review")
+        self.lessons({**late})
+        self.assertEqual(self.step("--contract", "meanwhile")["step"], "review")
+
     def test_every_part_of_the_request_needs_a_criterion(self) -> None:
         plan = {
             "title": "T",
@@ -2781,11 +2996,10 @@ class BeforeReviewTests(StepBase):
         state["similar"] = [{"name": name, "commit": ""} for name in names]
         state["project"] = {"languages": ["Python"]}
         path.write_text(json.dumps(state))
-        self.sh(
+        said = self.sh(
             f"{SKILLS}/agentic-code-qa/contract.py set with-{len(names)} c1 passed "
-            "--evidence seen"  # this prints a step too
-        )
-        said = self.step("--contract", f"with-{len(names)}")["do"]
+            "--evidence seen"  # this prints the step
+        ).splitlines()
         # contract.py needs that again for its report.
         kept = json.loads(path.read_text())
         self.assertEqual(kept["project"], {"languages": ["Python"]})
@@ -2804,6 +3018,19 @@ class BeforeReviewTests(StepBase):
         self.assertIn(f"This task came back: {shown}", said)
         for text in ("Skip this", "script-library", "create_factory", "after a yes"):
             self.assertIn(text, said)
+
+    def test_the_reviewer_may_start_the_program(self) -> None:
+        self.ready()
+        self.record("--worktree")
+        said = self.step("--contract", "task")["do"]
+        self.assertIn(
+            "single tests for a doubt, and starts the changed program once", said[2]
+        )
+        self.assertIn(
+            "safe tests and one start of the program, on this computer and with test "
+            "data, are authorized, unless the user said otherwise",
+            said[1],
+        )
 
     def test_the_reviewer_of_the_interface_gets_the_pictures(self) -> None:
         other = "`qa-ux-and-operations` for a user interface or deployment. What"

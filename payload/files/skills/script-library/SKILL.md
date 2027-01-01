@@ -38,6 +38,8 @@ rlm.harness.create_memory("<title in the words of such a task>", "<when it appli
 
 Search before that (`rlm.harness.search("<words>", "memory", limit=5, global_=True)`) and correct an existing lesson with `rlm.harness.update_memory(id, title, content, global_=True)`. Do not save what a rule, prompt or skill of this setup says already.
 
+Does it hold only in this project? Then it is no lesson for all: put it as one line below Lessons in the project's `ENVIRONMENT.md`.
+
 Is it about this setup or Prime Agent itself, such as a rule that was wrong or a script that was in the way? Add `path="prime-agent-setup"` and write what the setup says, what happened and what would be right. When the user asks which lessons are about the setup, show those in full: `[e for e in rlm.harness.list("memory", global_=True) if e.path == "prime-agent-setup"]`. The user can pass them on, for example as an issue at https://github.com/richardlindstedt-sys/prime-agent-dist/issues; that page is public, so take out names, addresses and IDs first, and post nothing yourself without a yes to the exact text.
 
 ## Save a script
