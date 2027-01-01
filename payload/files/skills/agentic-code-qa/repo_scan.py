@@ -218,6 +218,19 @@ PUSH_HOOK = ".githooks/pre-push"
 MISTAKES = ".prime/agent/mistakes.json"
 # The whitespace and link checks that pipeline.py writes into projects of any language.
 TEXT_CHECK = "scripts/check_text.py"
+# The table of a scripts/check that `pipeline.py setup` wrote, and the command beside it.
+OWN_CHECK_RE = re.compile(r'(?ms)^CHECKS = \[\n(.*?)(^\]\nINSTALL = ")(.*?)("  #)()')
+# SHA-256 of the rest of it in released versions, so that `setup --update` replaces it:
+# from v0.11.0, v0.12.0, v0.13.0, v0.18.0, v0.21.0 and v0.22.1. When CHECK of pipeline.py
+# changes, add the released one here.
+OLD_CHECKS = {
+    "7167789b81d2d6124d3e47cdd89c178a2b5d42877211a3eaf1c72b6d03663c55",
+    "2279cc700d19bbafff50022d01df97ddab8d19dab75a04faf407f7bc14f24191",
+    "4e5b400a67bda032f79482f7301dcd03f65b94b68fff12c0320e6a9f35f5187a",
+    "725df34f3cef89318616732fb6912861ff036a3241735bb570fe414e1f6ced16",
+    "c718173e1cf9bdc0f17ee56caf5a3d786634ec97317a84fa45c8544ded118174",
+    "fe6450dace4f193ded3752f7b4fe182b59ae1bae16f1e05e167f286380808655",
+}
 OUR_SCRIPTS = (PurePosixPath(CHAIN).name, PurePosixPath(TEXT_CHECK).name)
 # A script that names check_text.py runs each of its checks that it names: a loop can
 # build the arguments, as in `for name in ("whitespace", "links")`.
@@ -1512,6 +1525,35 @@ def pipeline_gaps(
     }
 
 
+def check_parts(text: str) -> tuple[str, str, str] | None:
+    """Of a scripts/check that `pipeline.py setup` wrote: the SHA-256 of all but its
+    table and the command that installs, and these two. None for another script."""
+    found = OWN_CHECK_RE.search(text)
+    if not found:
+        return None
+    frame = "".join((text[: found.start(1)], *found.group(2, 4), text[found.end(5) :]))
+    return hashlib.sha256(frame.encode()).hexdigest(), found[1], found[3]
+
+
+def _older_check(root: Path) -> str:
+    """What to do about a scripts/check of an older version; "" for any other one."""
+    text = _read(root / "scripts/check") or ""
+    parts = check_parts(text)
+    if parts and parts[0] in OLD_CHECKS:
+        return (
+            "it is an older version of this setup's check, which repeats checks that "
+            f"passed; `{PIPELINE_SETUP} --update` replaces it and keeps its table. Do that in this task, without a question"
+        )
+    if parts and "def remember(" not in text:
+        return (
+            "it is an older version of this setup's check with changes of the project, "
+            "and repeats checks that passed. Give it another name, run "
+            f"`{PIPELINE_SETUP}`, put your table and changes into the new one, and "
+            "remove the old one"
+        )
+    return ""
+
+
 def older_copies(root: Path, here: set[str]) -> dict[str, str]:
     """The scripts of this setup that the project has in another version, by name, with
     the command that writes the version of this setup."""
@@ -1538,6 +1580,8 @@ def older_copies(root: Path, here: set[str]) -> dict[str, str]:
                 f"setup advised: remove the file, and `{PIPELINE_SETUP}` writes one that "
                 "looks only at the commits that go out. Add lines of the project again"
             )
+    if "scripts/check" in here and (text := _older_check(root)):
+        found["scripts/check"] = text
     kept = kept_as_it_is(root)
     return {
         name: text

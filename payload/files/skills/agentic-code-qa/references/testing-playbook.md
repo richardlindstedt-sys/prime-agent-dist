@@ -18,6 +18,20 @@ Consider schema/contract checks for APIs and files; property/stateful tests for 
 
 Investigate flakes by repeating changed tests and, when supported, varying order. `pytest --ff` runs failures first; it does not randomize order. Use race detectors or controlled scheduling where relevant and fix root causes instead of treating retries as a fix. A suite that runs as a background job of a shell (`cmd &`) starts with SIGINT ignored, and every child keeps that, so a test that stops its child with SIGINT and expects exit 130 fails there: start such a child with SIGINT at its default, in Python with `preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)`. Consider bounded performance/load checks only when requirements warrant them, normally outside the fast tier. Use safe live/container fixtures only under the ownership, side-effect and cleanup controls in [risk areas](risk-areas.md).
 
+## Only the affected tests, while you work
+
+| Tool | Command |
+| --- | --- |
+| vitest 5.1 or later | `vitest run --since-last-run` |
+| older vitest | `vitest related --run <changed files>` |
+| jest | `jest --findRelatedTests <changed files> --passWithNoTests` |
+| pytest | `pytest <test file>` or `pytest <file>::<test>`; `pytest --testmon` only when the project has it |
+| Go | `go test ./<package>/...` |
+| cargo | `cargo test -p <crate> <test name>` |
+| dotnet | `dotnet test --filter <test name>` |
+
+These selections miss files that tests read by themselves, such as test data and settings, so they never replace the project's check, which runs everything once.
+
 ## Security, evidence and workflow
 
 Select secret, dependency, source, container/image and IaC checks by the actual project and risk. When authorized and applicable, scan the current tree and outgoing history; consider a one-time full-history baseline when relevant and within authorized scope. Do not expose secret values in reports; advise rotation/revocation and never silently rewrite history. Record advisory dates and the scope of vulnerability checks; document justified, versioned exceptions rather than disabling scanners without explanation. Avoid redundant scanners unless complementary coverage justifies them. Handle SBOMs and reports under project policy and protect fixtures and logs from secret leakage. Artifact-matched SBOM requirements and DAST distinctions are in [risk areas](risk-areas.md). For applicable CI, consider workflow lint/security checks, verified commit-SHA pins for third-party actions and least privilege.

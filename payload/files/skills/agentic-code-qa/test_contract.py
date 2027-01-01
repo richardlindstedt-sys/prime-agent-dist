@@ -2073,6 +2073,22 @@ class GateCriterionTests(Base):
             "(found: scripts/check, make lint, just ci, pnpm run test in web;", texts[0]
         )
 
+    def test_only_the_check_of_this_setup_is_named_alone(self):
+        self.write("Makefile", "lint:\n\ttrue\n")
+        self.write("package.json", json.dumps({"scripts": {"test": "x", "lint": ""}}))
+        # One of the project may only lint, so the others stay in sight.
+        self.write("scripts/check", "#!/bin/sh\necho lint ok\n", executable=True)
+        others = "(found: scripts/check, make lint, npm run lint, npm run test;"
+        self.assertIn(others, self.gate()[0][0])
+        own = 'CHECKS = [\n    ("a", "b", FAST),\n]\nINSTALL = "npm ci"  # gets them\n'
+        self.write("scripts/check", own, executable=True)
+        texts, notes = self.gate()
+        self.assertEqual((len(texts), notes), (1, ""))
+        self.assertIn("(found: scripts/check; run those that", texts[0])
+        # The user did not want it as the command for all checks.
+        self.write("ENVIRONMENT.md", "Not wanted: scripts/check\n")
+        self.assertIn(others, self.gate()[0][0])
+
     def test_the_test_script_of_npm_init_is_no_check(self):
         placeholder = 'echo "Error: no test specified" && exit 1'
         self.write(
@@ -4178,9 +4194,92 @@ class RunTests(Base):
         status = git(self.repo, "status", "--porcelain", "-uall")
         self.assertNotIn(contract.RUNS_DIR, status)
 
-    def test_state_is_taken_after_the_command(self):
-        self.run_check("c1", "sh", "-c", "echo 'x = 3' > app.py")
-        self.assertEqual(self.report()["warnings"], [])
+    def test_a_file_that_changed_during_the_run_is_not_proven(self):
+        """The check read app.py, and then somebody broke it while it still ran."""
+        self.write("app.py", "x = 2\n")
+        tested = git(self.repo, "hash-object", "app.py").strip()
+        code, _, err = self.run_check(
+            "c1", "sh", "-c", "grep -q 2 app.py && echo broken > app.py"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("warning: app.py changed while the check of c1 ran", err)
+        record = json.loads(self.records().read_text())["c1"]
+        self.assertEqual(record["files"], {"app.py": tested})
+        self.assertEqual(list(record["changed"]), ["app.py"])
+        (gap,) = self.report()["gaps"]
+        self.assertIn("c1 was proven before these files changed: app.py;", gap)
+        code, out, _ = self.here("run", "demo", "--again")
+        self.assertEqual(code, 1)
+        self.assertIn("c1 failed", out)
+        # As it was tested, it is proven again.
+        self.write("app.py", "x = 2\n")
+        self.run_check("c1", "sh", "-c", "grep -q 2 app.py")
+        self.assertEqual(self.report()["gaps"], [])
+
+    def test_a_file_put_back_after_the_run_is_not_proven_either(self):
+        """A stash or a branch switch during the run: the check saw other files."""
+        self.write("app.py", "x = 2\n")
+        stash = "git -c user.name=t -c user.email=t@example.invalid stash -q"
+        code, _, err = self.run_check("c1", "sh", "-c", stash)
+        self.assertEqual(code, 0)
+        self.assertIn("warning: app.py changed while the check of c1 ran", err)
+        git(self.repo, "stash", "pop", "-q")
+        self.assertIn("files changed: app.py;", self.report()["gaps"][0])
+
+    def test_new_source_code_that_changed_during_a_run_is_not_proven(self):
+        """It is untracked until it is staged, and no output of the check."""
+        self.write("new.py", "x = 2\n")
+        self.run_check("c1", "test", "-e", "new.py")
+        for path, text in (("new.py", "broken"), ("later.py", "y")):
+            with self.subTest(path=path):
+                _, _, err = self.run_check("c2", "sh", "-c", f"echo {text} > {path}")
+                self.assertIn(f"warning: {path} changed while the check of c2", err)
+                gaps = "\n".join(self.report()["gaps"])
+                self.assertRegex(gaps, rf"c1\b.* files changed: .*{path}")
+                self.assertRegex(gaps, rf"c2\b.* files changed: .*{path}")
+        code, out, _ = self.here("run", "demo", "--again")
+        self.assertEqual(code, 0, out)
+
+    def test_a_formatter_that_rewrites_a_tracked_file_passes_at_the_repeat(self):
+        self.write("app.py", "x=2\n")
+        self.run_check("c1", "sh", "-c", "echo 'x = 2' > app.py")
+        self.assertIn("files changed: app.py;", self.report()["gaps"][0])
+        code, _, err = self.here("run", "demo", "--again")
+        self.assertEqual(code, 0)
+        self.assertNotIn("changed while", err)
+        self.assertEqual(self.report()["gaps"], [])
+
+    def test_a_report_that_a_check_writes_or_removes_outdates_nothing(self):
+        self.write("old.xml", "from before")
+        code, _, err = self.run_check("c1", "sh", "-c", "rm old.xml; date > new.xml")
+        self.assertEqual((code, err), (0, ""))
+        record = json.loads(self.records().read_text())["c1"]
+        self.assertEqual(record["wrote"], ["new.xml", "old.xml"])
+        self.assertNotIn("changed", record)
+        self.assertEqual(self.report()["gaps"], [])
+        self.write("new.xml", "by hand")
+        self.assertIn("files changed: new.xml;", self.report()["gaps"][0])
+
+    def test_a_commit_during_the_run_keeps_the_proof_of_the_same_files(self):
+        self.write("app.py", "x = 2\n")
+        self.write("new.py", "")
+        commit = (
+            "git add app.py new.py && git -c commit.gpgsign=false commit -qm during"
+        )
+        for command, gaps in ((commit, 0), (f"echo y > app.py && {commit}", 1)):
+            with self.subTest(command=command):
+                before = git(self.repo, "rev-parse", "HEAD")
+                code, out, err = self.run_check("c1", "sh", "-c", command)
+                self.assertEqual(code, 0, out + err)
+                self.assertNotEqual(git(self.repo, "rev-parse", "HEAD"), before)
+                self.assertEqual(len(self.report()["gaps"]), gaps)
+                self.assertEqual("app.py changed while" in err, bool(gaps))
+
+    def test_what_changes_beside_the_globs_of_the_check_is_no_warning(self):
+        write = ("--", "sh", "-c", "echo 'x = 3' > app.py")
+        _, _, err = self.here("run", "demo", "c1", "--reads", "docs/*", *write)
+        self.assertEqual(err, "")
+        self.assertEqual(self.report()["gaps"], [])
 
     def test_result_survives_when_the_details_cannot_be_stored(self):
         (self.repo / ".git" / contract.RUNS_DIR).write_text("in the way")
@@ -4898,20 +4997,20 @@ class ProofTests(Base):
         self.write("app.py", "x = 2\n")
         self.assertIn("files changed: app.py;", self.said()[0])
 
-    def test_edits_of_a_new_file_that_a_check_formatted_are_noticed(self):
+    def test_a_new_file_that_a_check_formatted_is_proven_after_the_repeat(self):
         self.write("new.py", "y=1")
         self.prove("c1")
         self.here("run", "demo", "c2", "--", "sh", "-c", "echo 'y = 1' > new.py")
+        # Like a tracked file: nobody can tell this from an edit during the run.
+        self.assertIn("c1, c2 were proven before these files changed", self.said()[0])
+        self.here("run", "demo", "--again")
         self.assertEqual(self.said(), [])
-        self.write("new.py", "y = 2\n")
-        self.assertIn("c1, c2 were proven before", self.said()[0])
-        # Once it is staged, the formatting itself counts as a change too.
-        self.write("new.py", "y = 1\n")
         git(self.repo, "add", "-A")
         for extra in ((), ("--staged",)):
             with self.subTest(extra=extra):
-                (warning,) = self.said(*extra)
-                self.assertIn("c1 was proven before these files changed: new", warning)
+                self.assertEqual(self.said(*extra), [])
+        self.write("new.py", "y = 2\n")
+        self.assertIn("c1, c2 were proven before", self.said()[0])
 
     def test_lost_commit_is_reported(self):
         self.prove("c1")

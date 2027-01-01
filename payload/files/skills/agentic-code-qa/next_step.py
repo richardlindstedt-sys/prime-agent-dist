@@ -660,8 +660,24 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
     command = {
         CONTRACT["PROOF_CRITERION"]: SCAN["PIPELINE_PROOF"],
         CONTRACT["PACKAGES_CRITERION"]: f"python3 {SCAN['CHAIN']} --worktree",
-    }.get(first["text"], "<command>")
-    proof = f"Prove it: `{CONTRACT_CMD} run {task.slug} {first['id']} -- {command}`."
+    }.get(first["text"], "")
+    is_gate = CONTRACT["_is_gate"](first)
+    if is_gate:
+        command = task.attempt("", _gate_command, task)
+        # It reads every file, so what the documentation still needs comes before it.
+        if first["status"] != "failed":
+            do += before_review(task)
+    command = command or "<command>"
+    alone = f"`{CONTRACT_CMD} run {task.slug} {first['id']} -- {command}`"
+    proof = f"Prove it: {alone}."
+    if is_gate and (old := _outdated(task)):
+        names = ",".join([first["id"], *old])
+        proof = (
+            f"Files changed after the check of {', '.join(old)}. Does the command that "
+            "proves this contain their tests? Then name them too, and nothing has to run "
+            f"twice: `{CONTRACT_CMD} run {task.slug} {names} -- {command}`. Otherwise: "
+            f"{alone}."
+        )
     if others:
         texts = [f"{c['id']} ({LIBRARY['_short'](c['text'], 80)})" for c in others]
         proof += (
@@ -670,6 +686,11 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
             "Run only that one and name them together: "
             f"`{first['id']},{others[0]['id']}`."
         )
+        if any(CONTRACT["_is_gate"](c) for c in others):
+            proof += (
+                " The full check reads every file: before it, correct the documentation "
+                "that names what you changed."
+            )
     do += [
         f"{proof} Only when no command can prove it: `{CONTRACT_CMD} set "
         f'{task.slug} {first["id"]} passed --evidence "<what you saw>"` ({AT_MOST})',
@@ -690,6 +711,33 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
         )
     title = f"{first['id']}, one of {len(criteria)} open criteria"
     return Step("prove", title, do, notes)
+
+
+def _gate_command(task: Task) -> str:
+    """The command that proves the project's own checks, or "" when no file says it: the
+    full check when the task needs it anyway, so that it runs once, else the plain one."""
+    if SCAN["is_declined"](task.root, "scripts/check"):
+        return ""
+    texts = {criterion["text"] for criterion in task.report["criteria"]}
+    new = texts & {CONTRACT["CHECK_CRITERION"], CONTRACT["PROOF_CRITERION"]}
+    push = task.until == "push" and not _hosted_criterion(task)
+    other = not SCAN["local_ci_command"](task.root) and not _own_check(task.root)
+    if other and not new:
+        # Nobody knows whether a script of the project runs its other checks too.
+        if len(CONTRACT["project_checks"](task.repo)[0]) > 1:
+            return ""
+        # It remembers nothing, and the hook runs the full one at the push.
+        push = push and not _push_hook(task.root)[1]
+    if new or push:
+        return _full_check(task.root)
+    command: str = SCAN["check_command"](task.root)[0]
+    return command.rpartition(" ")[0]
+
+
+def _own_check(root: Path) -> bool:
+    """Whether the project's command for all checks is the one of this setup, which
+    answers at once for what passed on these files."""
+    return bool(CONTRACT["own_check"](SCAN, root))
 
 
 def _reopen(task: Task) -> str:
@@ -735,7 +783,7 @@ def _repeats(task: Task) -> int:
 
 
 def _count_anew(task: Task) -> None:
-    for key in ("fewest", "repeated", "ran", "to_repeat"):
+    for key in ("fewest", "repeated", "ran", "to_repeat", "rewritten"):
         task.state.pop(key, None)
 
 
@@ -765,8 +813,10 @@ def contract_step(task: Task) -> Step | None:
         _count_anew(task)
         if step := pipeline_first(task, gaps):
             return step
-        # What changes files comes before the proofs of the pipeline, which take long.
-        if min(todo, key=_order)["text"] in CONTRACT["PROOF_TEXTS"]:
+        # What changes files comes before the checks that read all of them.
+        following = min(todo, key=_order)
+        proofs = CONTRACT["PROOF_TEXTS"]
+        if following["text"] in proofs or CONTRACT["_is_gate"](following):
             if changes := [gap for gap in gaps if not _asks_a_run(gap)]:
                 return _cover(task, changes)
         return prove(task, todo)
@@ -777,9 +827,13 @@ def contract_step(task: Task) -> Step | None:
     times = _repeats(task)
     if not times:
         return _cover(task, gaps) if gaps else None
-    # Checks that change files outdate each other: one more repeat would not help.
+    # A formatter settles at the next repeat. Checks that change the same file each time
+    # outdate each other, and so do those that write a new one: a repeat would not help.
     if times > 1 and (written := task.attempt({}, _written, task)):
-        return _rewrites(task, written)
+        now = {path for paths in written.values() for path in paths}
+        if times > 2 or now & set(task.state.get("rewritten", [])):
+            return _rewrites(task, written)
+        task.state["rewritten"] = sorted(now)
     if not task.shown("repeat"):
         _ask_to_repeat(task, _outdated(task))
     return _repeat(task, _outdated(task))
@@ -787,12 +841,24 @@ def contract_step(task: Task) -> Step | None:
 
 def _repeat(task: Task, outdated: list[str]) -> Step:
     again = f"`{CONTRACT_CMD} run {task.slug} --again`"
-    do = [f"All of them with one command: {again} ({', '.join(outdated)})."]
-    if len(outdated) > 1:
+    do = []
+    gates = [c for c in task.report["criteria"] if CONTRACT["_is_gate"](c)]
+    wide = next((c["id"] for c in gates if c["id"] in outdated), "")
+    if not wide and task.attempt(False, _own_check, task.root):
+        # It passed on these files, so it answers at once for the others.
+        wide = next((c["id"] for c in gates if c["status"] == "passed"), "")
+    if len({*outdated, wide} - {""}) > 1:
+        command = (wide and task.attempt("", _gate_command, task)) or "<command>"
+        ids = ",".join(dict.fromkeys([wide or outdated[0], *outdated]))
+        which = f"the check of {wide}" if wide else "one of their checks"
         do.append(
-            "Or does one of their checks contain the others, as a full check does? "
-            "Then `run` only that one and name all these criteria."
+            f"Does {which} contain the others, as a full check does? Then only that one, "
+            f"for all of them: `{CONTRACT_CMD} run {task.slug} {ids} -- {command}`."
         )
+    do.append(
+        f"{'Otherwise all' if do else 'All'} of them with one command: {again} "
+        f"({', '.join(outdated)})."
+    )
     return Step("repeat", "repeat the checks whose files changed", do)
 
 
@@ -814,26 +880,19 @@ def _hash(run: dict[str, Any]) -> str:
 
 def _written(task: Task) -> dict[str, list[str]]:
     """The outdated files that changed while checks ran again after the last step that
-    asked for that, by the criteria of the checks that saw them as they are now.
-
-    When all checks that the step named ran again, as `--again` does, a file that is
-    outdated after them, and as one of them left it, was changed by such a check."""
+    asked for that, by the criteria of these checks, when all that the step named ran
+    again, as `--again` does."""
     before, asked = task.state.get("ran"), task.state.get("to_repeat")
     if not isinstance(before, dict) or not isinstance(asked, list):
         return {}
-    repo, name = task.repo, task.name
-    stored = CONTRACT["load_runs"](repo, name)
+    stored = CONTRACT["load_runs"](task.repo, task.name)
     again = {i: run for i, run in stored.items() if _hash(run) != before.get(i)}
     if not set(asked) <= set(again):
         return {}
-    now = CONTRACT["tested_state"](repo, CONTRACT["read_changes"](repo))
-    trees = CONTRACT["Trees"](repo, CONTRACT["_plan_file"](repo, name))
     found: dict[str, set[str]] = {}
     for group in task.report["outdated"]:
         for path in group["files"]:
-            seen = trees.blob(now, path)
-            ids = [i for i, run in again.items() if trees.blob(run, path) == seen]
-            if ids:
+            if ids := [i for i, run in again.items() if path in run.get("changed", {})]:
                 found.setdefault(", ".join(ids), set()).add(path)
     return {ids: sorted(paths) for ids, paths in found.items()}
 
@@ -842,13 +901,13 @@ def _rewrites(task: Task, written: dict[str, list[str]]) -> Step:
     """Checks that change files which other checks read."""
     slug, outdated = task.slug, _outdated(task)
     found = "; ".join(
-        f"{'one of the checks of' if ',' in ids else 'the check of'} {ids} changed "
-        f"{_files(paths)} while it ran"
+        f"{_files(paths)} changed while the check of {ids} ran"
         for ids, paths in written.items()
     )
     do = [
         f"Repeating them again does not help: {found}, and that outdates "
-        f"{', '.join(outdated)} each time. Let such a check leave the files of the "
+        f"{', '.join(outdated)} each time. Did you change them yourself meanwhile? Then "
+        "only repeat them. Otherwise let such a check leave the files of the "
         "project alone: let it only report what it would change, as the check option "
         "of a formatter does, or write what it makes into a file that Git ignores. "
         f"Then `{CONTRACT_CMD} run {slug} --again`."
@@ -866,13 +925,20 @@ def _rewrites(task: Task, written: dict[str, list[str]]) -> Step:
         f'`{CONTRACT_CMD} set {slug} <id> blocked --evidence "<which check changes '
         'which file>"`, and name it in the final answer.'
     )
-    return Step("rewrites", "stop the checks from changing what the others read", do)
+    return Step("rewrites", "stop the checks from changing the project", do)
 
 
 def _may_read(task: Task, criterion_id: str) -> bool:
-    """Whether `contract.py run --reads` takes this criterion with its command."""
-    run = CONTRACT["load_runs"](task.repo, task.name)[criterion_id]
-    criteria = [c for c in task.report["criteria"] if c["id"] == criterion_id]
+    """Whether `contract.py run --reads` takes this criterion with its command, which
+    counts for each criterion that it proved."""
+    stored = CONTRACT["load_runs"](task.repo, task.name)
+    run = stored[criterion_id]
+    same = {
+        other
+        for other, its in CONTRACT["_recorded"](task.report, stored).items()
+        if (its["argv"], its["folder"]) == (run["argv"], run["folder"])
+    }
+    criteria = [c for c in task.report["criteria"] if c["id"] in {criterion_id, *same}]
     try:
         CONTRACT["_reads"](task.repo, criteria, run["argv"], run["folder"], ["*"])
     except CONTRACT["ContractError"]:
@@ -1300,9 +1366,12 @@ def review(task: Task, tree: str, record: dict[str, Any], see: str) -> Step:
             f"The task that you give it: {'; '.join(subject)}.",
             "Also start `qa-security-and-supply-chain` when the change touches input, "
             "access, secrets, personal data or dependencies, and "
-            f"{task.attempt(UX_REVIEW, _ux_review, task)}. Only "
-            "`qa-correctness-and-tests` reruns the project's tests; the others use the "
-            "evidence. Wait with `await rlm.collect(handles, timeout_ms=...)`, not with "
+            f"{task.attempt(UX_REVIEW, _ux_review, task)}. What `contract.py run` "
+            "recorded for these files counts as evidence: nobody repeats it. Only "
+            "`qa-correctness-and-tests` runs tests: `scripts/check` of this setup, "
+            "which repeats only what has not passed on these files yet, another check "
+            "command only when the contract has no run of it on these files, and single "
+            "tests for a doubt. Wait with `await rlm.collect(handles, timeout_ms=...)`, not with "
             "a loop over the inbox.",
             "Store each verdict as soon as it arrives, before you change a file, and "
             f"exactly as given: `{GUARD_CMD} review {LABEL} --tree {tree} --reviewer "

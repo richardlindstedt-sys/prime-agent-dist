@@ -986,7 +986,8 @@ class StepTests(StepBase):
         )
         self.assertIn(users, given)
         self.assertIn("That is the tree", self.sh(f"{guard} tree"))
-        self.assertIn("Only `qa-correctness-and-tests` reruns the project's", others)
+        self.assertIn("`contract.py run` recorded for these files counts", others)
+        self.assertIn("Only `qa-correctness-and-tests` runs tests:", others)
         self.assertIn("rlm.collect(handles, timeout_ms=...)`", others)
         self.assertTrue(store.startswith("Store each verdict as soon as it arrives, "))
         self.assertIn("before you change a file", store)
@@ -1425,12 +1426,15 @@ class StepTests(StepBase):
         for criterion in ("c1", "c2"):
             self.sh(f"{run} {criterion} --json -- {check} {criterion}")
         self.assertEqual(self.step()["step"], "repeat")
+        # A formatter would settle now, so there is one more repeat.
         said = self.sh(f"{run} --again")
-        self.assertIn("NEXT STEP: stop the checks from changing what the others", said)
+        self.assertIn("NEXT STEP: repeat the checks whose files changed", said)
+        said = self.sh(f"{run} --again")
+        self.assertIn("NEXT STEP: stop the checks from changing the project", said)
         step = self.step()
         self.assertEqual(step["step"], "rewrites")
         self.assertIn(
-            "the check of c1 changed stamp.txt while it ran, and that outdates c2",
+            "stamp.txt changed while the check of c1, c2 ran, and that outdates c1, c2 ",
             step["do"][0],
         )
         self.assertIn("run task <id> --reads '<glob>' -- <command>`", step["do"][1])
@@ -1440,6 +1444,52 @@ class StepTests(StepBase):
             self.sh(f"{run} {criterion} --reads app.py -- {check} {criterion}")
         self.assertEqual(self.step()["step"], "record")
 
+    def test_a_check_that_writes_a_new_source_file_each_time_is_named(self) -> None:
+        self.new("task", "one")
+        self.change()
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        text = "import time; open(f'v{time.time_ns()}.py', 'w').close()"
+        self.sh(f"{run} c1 --json -- {sys.executable} -B -c {shlex.quote(text)}")
+        for _ in range(2):
+            self.assertEqual(self.step()["step"], "repeat")
+            self.sh(f"{run} --again --json")
+        self.step()
+        self.sh(f"{run} --again --json")
+        self.assertEqual(self.step()["step"], "rewrites")
+
+    def test_a_formatter_as_the_check_settles_at_the_second_repeat(self) -> None:
+        self.new("task", "one", "two")
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        text = "import pathlib; p = pathlib.Path('app.py'); p.write_text('X = 2\\n')"
+        self.change()
+        self.sh(f"{run} c1 --json -- {sys.executable} -B -c 'import app'")
+        self.sh(f"{run} c2 --json -- {sys.executable} -B -c {shlex.quote(text)}")
+        self.change("X =  2\n")
+        self.assertEqual(self.step()["step"], "repeat")
+        said = self.sh(f"{run} --again")
+        self.assertIn("NEXT STEP: repeat the checks whose files changed", said)
+        self.sh(f"{run} --again")
+        self.assertEqual(self.step()["step"], "record")
+
+    def test_reads_is_offered_only_where_the_command_proves_no_gate(self) -> None:
+        self.write("scripts/check", "#!/bin/sh\n")
+        (self.repo / "scripts/check").chmod(0o755)
+        self.new("task", "one")
+        self.change()
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        self.sh(f"{run} c1,c2 -- test 1")
+        self.assertFalse(self.may_read("c1"))
+        self.sh(f"{run} c1 -- test 2")
+        self.assertTrue(self.may_read("c1"))
+
+    def may_read(self, criterion: str) -> bool:
+        repo = next_step.CONTRACT["find_repo"](self.repo)
+        (path,) = (self.repo / ".prime/agent/contracts").glob("*-task.json")
+        report = json.loads(path.read_text())
+        return next_step._may_read(
+            next_step.Task(repo, "commit", path.name, report), criterion
+        )
+
     def test_checks_that_are_proven_one_at_a_time_all_come_back(self) -> None:
         self.new("task", *"abcde")
         self.change()
@@ -1448,7 +1498,10 @@ class StepTests(StepBase):
         for number in range(1, 6):
             self.sh(f"{run} c{number} --json -- {check} {number}")
         self.change("X = 3\n")
-        self.assertIn("(c1, c2, c3, c4, c5).", self.step()["do"][0])
+        wide, again = self.step()["do"]
+        self.assertIn("run task c1,c2,c3,c4,c5 -- <command>`", wide)
+        self.assertIn("Otherwise all of them with one command: ", again)
+        self.assertIn("again` (c1, c2, c3, c4, c5).", again)
         for number in range(1, 5):
             said = self.sh(f"{run} c{number} -- {check} {number}")
             self.assertIn("NEXT STEP: repeat the checks", said)
@@ -1470,12 +1523,14 @@ class StepTests(StepBase):
             self.sh(f"{run} c{number} --json -- {check} {file}")
         left = []
         while (step := self.step())["step"] == "repeat" and len(left) < 9:
-            left.append(step["do"][0].count("c", step["do"][0].index("(")))
+            left.append(step["do"][-1].count("c", step["do"][-1].index("(")))
             self.sh(f"{run} --again --json")
-        self.assertEqual(left, [1])
+        self.assertEqual(left, [2, 3])
         self.assertEqual(step["step"], "rewrites")
         self.assertIn(
-            "of c1 changed a.txt while it ran, and that outdates c2, c3", step["do"][0]
+            "a.txt changed while the check of c1 ran; b.txt changed while the check of "
+            "c2 ran, and that outdates ",
+            step["do"][0],
         )
 
     def test_every_outdated_check_is_repeated(self) -> None:
@@ -2689,7 +2744,7 @@ class BeforeReviewTests(StepBase):
             self.assertIn(text, said)
 
     def test_the_reviewer_of_the_interface_gets_the_pictures(self) -> None:
-        other = "`qa-ux-and-operations` for a user interface or deployment. Only"
+        other = "`qa-ux-and-operations` for a user interface or deployment. What"
         self.ready()
         self.record("--worktree")
         self.assertIn(other, self.step("--contract", "task")["do"][2])
@@ -2714,7 +2769,7 @@ class BeforeReviewTests(StepBase):
             self.record()
             step = self.step("--contract", "task", "--until", "commit")
             self.assertEqual(step["step"], "review")
-            self.assertIn("interface changed (a.css). Only", step["do"][2])
+            self.assertIn("interface changed (a.css). What", step["do"][2])
         self.assertEqual(asked, [False, True])
 
     def test_a_changed_page_needs_a_look(self) -> None:
@@ -2791,8 +2846,12 @@ class PushTests(StepBase):
         self.sh("git init -q --bare -b main ../o.git && git remote add up ../o.git")
         self.sh("git push -qu up main")
 
-    def add_check(self, code: int = 0, name: str = "scripts/check") -> None:
-        self.write(name, self.CHECK.format(code))
+    def add_check(
+        self, code: int = 0, name: str = "scripts/check", own: bool = False
+    ) -> None:
+        """A check of the project; with `own`, one that this setup wrote."""
+        table = 'CHECKS = [\n]\nINSTALL = "npm ci"  # gets the tools\n'
+        self.write(name, self.CHECK.format(code) + table * own)
         (self.repo / name).chmod(0o755)
 
     def hook(self, text: str, name: str = ".git/hooks/pre-push") -> None:
@@ -3004,6 +3063,125 @@ class PushTests(StepBase):
         self.sh("git config --unset remote.up.pushurl")
         self.push(self.step("--contract", "task", "--hosted-ci", release))
         self.assertTrue(self.pushed())
+
+    def test_the_full_check_runs_once_when_the_task_ends_with_a_push(self) -> None:
+        """It proves the gate and what an edit outdated, and the push repeats nothing."""
+        self.add_check(own=True)
+        self.write("package.json", '{"scripts": {"lint": "eslint ."}}')
+        self.sh("git add -A && git commit -qm check")
+        self.new("task", "one", "two")
+        self.change()
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        test = f"{sys.executable} -B -c 'import app'"
+        self.sh(f"{run} c1 -- {test} && {run} c2 -- {test} two")
+        gate = "\n".join(self.step("--contract", "task", "--until", "push")["do"])
+        self.assertIn("(found: scripts/check; run those", gate)
+        self.assertIn("contract.py run task c3 -- ./scripts/check --full`", gate)
+        self.assertNotIn("changed after the check of", gate)
+        self.change("X = 3\n")
+        gate = "\n".join(self.step()["do"])
+        self.assertIn("Files changed after the check of c1, c2. Does", gate)
+        self.assertRegex(
+            gate,
+            r"run task c3,c1,c2 -- \./scripts/check --full`\. Otherwise: "
+            r"`\S+ \S+ run task c3 -- \./scripts/check --full`",
+        )
+        self.sh(f"{run} c3,c1,c2 -- ./scripts/check --full")
+        self.change("X = 4\n")
+        repeat = self.step()
+        self.assertEqual(repeat["step"], "repeat")
+        self.assertIn("Does the check of c3 contain the others", repeat["do"][0])
+        self.assertIn("run task c3,c1,c2 -- ./scripts/check --full`", repeat["do"][0])
+        # This check remembers what passed, so it comes first for the others too.
+        self.sh(f"{run} c1 -- {test} && {run} c2 -- {test} two")
+        self.change("X = 5\n")
+        self.sh(f"{run} c3 -- ./scripts/check --full && {run} c2 -- {test} two")
+        repeat = self.step()
+        self.assertEqual(len(repeat["do"]), 2)
+        self.assertIn("run task c3,c1 -- ./scripts/check --full`", repeat["do"][0])
+        self.assertIn("again` (c1).", repeat["do"][1])
+        self.sh(f"{run} c3,c1,c2 -- ./scripts/check --full")
+        self.sh("git add -A")
+        self.approve()
+        commit = self.commands(self.step())[-1]
+        self.sh(commit.replace("<message>", "Change"))
+        self.assertIn(self.PASSED, "\n".join(self.step()["do"]))
+
+    def test_a_check_of_the_project_gets_no_more_than_it_says(self) -> None:
+        """It may leave checks out, and it remembers nothing for the hook."""
+        self.add_check()
+        self.sh("git add -A && git commit -qm check")
+        self.new("task")
+        self.set("c1", "passed")
+        self.change()
+        push = ("--contract", "task", "--until", "push")
+        said = "\n".join(self.step(*push)["do"])
+        self.assertIn("run task c2 -- ./scripts/check --full`", said)
+        self.hook("#!/bin/sh\n./scripts/check --full\n")
+        said = "\n".join(self.step(*push)["do"])
+        self.assertIn("run task c2 -- ./scripts/check`", said)
+        self.write("package.json", '{"scripts": {"test": "vitest"}}')
+        said = "\n".join(self.step(*push)["do"])
+        self.assertIn("run task c2 -- <command>`", said)
+
+    def test_what_changes_files_comes_before_the_check_that_reads_all(self) -> None:
+        self.add_check(own=True)
+        self.write("README.md", "The start is in `app.py`.\n")
+        self.sh("git add -A && git commit -qm check")
+        self.new("task")
+        self.change()
+        names = "The documentation names what you changed: README.md:1"
+        first = "\n".join(self.step("--contract", "task", "--until", "commit")["do"])
+        self.assertIn("before it, correct the documentation that names", first)
+        self.assertNotIn(names, first)
+        run = f"{SKILLS}/agentic-code-qa/contract.py run task"
+        self.sh(f"{run} c1 --json -- {sys.executable} -B -c 'import app'")
+        gate = self.step()
+        self.assertEqual(gate["step"], "prove")
+        points = [n for n, text in enumerate(gate["do"]) if names in text]
+        proof = [n for n, text in enumerate(gate["do"]) if "run task c2 --" in text]
+        self.assertEqual((len(points), len(proof)), (1, 1), gate["do"])
+        self.assertLess(points, proof)
+        self.sh(f"{run} c2 --json -- ./scripts/check")
+        self.assertNotIn(names, "\n".join(self.step()["do"]))
+
+    def test_a_gap_in_the_files_comes_before_the_check_that_reads_all(self) -> None:
+        self.add_check(own=True)
+        self.write("ENVIRONMENT.md", ENVIRONMENT)
+        self.sh("git add -A && git commit -qm check")
+        self.new("task")
+        self.set("c1", "passed")
+        self.write("compose.yaml", "services: {}\n")
+        step = self.step("--contract", "task", "--until", "commit")
+        self.assertEqual(step["step"], "cover", step["do"])
+        self.assertIn("ENVIRONMENT.md", "\n".join(step["do"]))
+
+    def test_without_a_push_or_with_hosted_ci_the_plain_check_is_enough(self) -> None:
+        self.add_check()
+        self.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        self.write("ENVIRONMENT.md", f"{ENVIRONMENT}\nWanted: hosted CI\n")
+        self.sh("git add -A && git commit -qm check")
+        self.new("task")
+        self.set("c1", "passed")
+        self.change()
+        for until, command in (
+            ("commit", "./scripts/check`"),
+            ("push", "./scripts/check --full`"),
+        ):
+            said = "\n".join(self.step("--contract", "task", "--until", until)["do"])
+            self.assertIn(f"run task c2 -- {command}", said)
+        plan = {
+            "title": "T",
+            "request": ["a"],
+            "criteria": [{"for": "r1", "text": "x", "check": "y"}],
+        }
+        new = f"{SKILLS}/agentic-code-qa/contract.py new hosted --until push --from -"
+        self.sh(new, stdin=json.dumps(plan))
+        self.sh(
+            f"{SKILLS}/agentic-code-qa/contract.py set hosted c1 passed --evidence seen"
+        )
+        said = "\n".join(self.step("--contract", "hosted", "--until", "push")["do"])
+        self.assertIn("run hosted c2 -- ./scripts/check`", said)
 
     def test_a_check_that_passed_on_these_files_is_not_repeated(self) -> None:
         self.add_check()

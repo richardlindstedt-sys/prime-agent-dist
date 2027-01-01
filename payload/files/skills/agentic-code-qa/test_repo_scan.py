@@ -1551,6 +1551,25 @@ class TakeoverTests(Base):
         self.assertEqual(self.gaps(), {})
         self.assertNotIn("in another version", self.run_main()[1])
 
+    def test_an_older_check_is_named(self):
+        self.convert()
+        pipeline = runpy.run_path(str(repo_scan.CHAIN_SCRIPT.with_name("pipeline.py")))
+        rows = '    ("links", "python3 scripts/check_text.py links", FAST),\n'
+        new = pipeline["CHECK"].replace("@CHECKS@", rows).replace("@INSTALL@", "x")
+        write(self.repo / "scripts/check", new, 0o755)
+        self.assertNotIn("scripts/check", self.gaps())
+        older = new.replace("def remember(", "def keep(")
+        write(self.repo / "scripts/check", older, 0o755)
+        self.assertIn("with changes of the project", self.gaps()["scripts/check"])
+        digest = repo_scan.check_parts(older)[0]
+        with mock.patch.object(repo_scan, "OLD_CHECKS", {digest}):
+            self.assertIn(
+                "pipeline.py setup --update` replaces it and keeps its table",
+                self.gaps()["scripts/check"],
+            )
+        write(self.repo / "scripts/check", "#!/bin/sh\nnpm test -- --full\n", 0o755)
+        self.assertNotIn("older version", self.gaps().get("scripts/check", ""))
+
     def test_a_hook_from_before_this_setup_wrote_one(self):
         """Guides before v0.9.0 let the agent write a hook with the whole scan."""
         self.convert()

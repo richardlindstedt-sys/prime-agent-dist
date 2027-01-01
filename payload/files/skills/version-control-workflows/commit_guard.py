@@ -1659,8 +1659,9 @@ def _check_contract(
         errors.append(
             f"{subject} is unchanged from the previous commit, so it does "
             "not cover this change: update its criteria and evidence, or use this "
-            "task's contract; after a merge or follow-up change, rerun the checks "
-            "(`contract.py run`) and name the new state in the evidence"
+            "task's contract; after a merge or follow-up change, repeat the checks whose "
+            "files changed (`contract.py run <slug> --again`) and name the new state in "
+            "the evidence"
         )
     if not report["ok"] and not (temp is not None and report.get("only_blocked")):
         where = " in the staged snapshot" if temp is None else ""

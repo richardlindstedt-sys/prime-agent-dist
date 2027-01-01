@@ -265,8 +265,9 @@ UNKNOWN_FILES = "(unknown, the tested commit is gone)"
 STATED_KEYS = {"evidence", "head", "files"}
 LOOK_KEYS = {"criteria", "files", "pictures"}
 RUN_KEYS = {*STATED_KEYS, "argv", "folder", "exit", "time", "wrote", "path_hash"}
-# Of a run, when given: the files that the check reads (globs), and how long it took.
-RUN_EXTRA_KEYS = {"reads", "seconds"}
+# Of a run, when given: the files that the check reads (globs), how long it took, and
+# the other files that changed while it ran, as they were after it.
+RUN_EXTRA_KEYS = {"reads", "seconds", "changed"}
 # A check that takes this long runs once after the review, when nothing changes any more.
 SLOW_SECONDS = 60
 # The contract of `run`, for the command that it starts.
@@ -275,6 +276,10 @@ LIST_GAPS = 5  # of a contract in `list`
 UNNOTICED = (
     "warning: the result is in the contract, but later changes to the tested files "
     "will not be noticed: {}"
+)
+CHANGED_MEANWHILE = (
+    "warning: {} changed while the check of {} ran, so its result does not count for "
+    "the files as they are now: repeat it, and change nothing while it runs"
 )
 SHOWN_COMMAND_MAX = 180
 SHOWN_FOLDER_MAX = 60
@@ -1073,14 +1078,28 @@ def _loaded(script: str, _time: int, _size: int) -> dict[str, Any]:
     return runpy.run_path(script)
 
 
+def own_check(scan: dict[str, Any], root: Path) -> str:
+    """The script of the project's command for all checks when this setup wrote it, which
+    runs all of them and remembers what passed; "" for another one."""
+    script: str = scan["check_script"](scan["check_command"](root)[0])
+    text = script and scan["_read"](root / script)
+    return script if text and scan["check_parts"](text) else ""
+
+
 def project_checks(repo: Repo) -> tuple[list[str], list[str]]:
-    """The project's own check commands and, without any, its test folders.
+    """The check that this setup wrote. Without it, the check commands of the project,
+    and without any of these, its test folders.
 
     Returns (commands, what to show for them).
     """
     scan = runpy.run_path(str(SCAN_SCRIPT))  # not `_load`, because it is changed here
     # It shortens its lists for display, which could hide the one check among them.
     scan["manifests"].__globals__["MAX_ITEMS"] = sys.maxsize
+    # It runs all of them: nobody has to run one of them beside it again. A script of the
+    # project can leave some out, such as one that only lints.
+    everything = own_check(scan, repo.root)
+    if everything and not scan["is_declined"](repo.root, "scripts/check"):
+        return [everything], [everything]
     files, _ = scan["list_files"](repo.root, repo.is_git)
     manifests = scan["manifests"](repo.root, files)
     kinds = {item["kind"] for item in manifests}
@@ -2550,7 +2569,7 @@ def _plan_file(repo: Repo, name: str) -> set[str]:
 
 def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
     """What `run` stored. Records of an older version have no hash of PATH, and none
-    of the files that the check reads or of how long it took."""
+    of the files that the check reads, of how long it took or of what changed."""
     records = _load_records(repo, name, RUNS_DIR)
     return {
         i: r
@@ -2558,6 +2577,7 @@ def load_runs(repo: Repo, name: str) -> dict[str, dict[str, Any]]:
         if {*r, "path_hash"} - RUN_EXTRA_KEYS == RUN_KEYS
         and isinstance(r.get("seconds", 0.0), (int, float))
         and _is_globs(r.get("reads", []))
+        and isinstance(r.get("changed", {}), dict)
     }
 
 
@@ -2578,6 +2598,33 @@ def _path_hash() -> str:
     return hashlib.sha256(os.fsencode(os.pathsep.join(folders))).hexdigest()[:16]
 
 
+def _files_now(repo: Repo) -> tuple[dict[str, Any], dict[str, int]]:
+    """The files as they are, and when each untracked one was written."""
+    changes = read_changes(repo)
+    return tested_state(repo, changes), untracked_times(repo, changes)
+
+
+def _tested(
+    repo: Repo, before: tuple[dict[str, Any], dict[str, int]]
+) -> dict[str, Any]:
+    """What a check that has just ended was about: the files as they were `before` it
+    started. What changed meanwhile it may have read before or after the change, so
+    such a file outdates the run at once. Only the untracked files that it wrote or
+    removed, such as a test report, count as it left them; new source code does not,
+    because somebody can have written it meanwhile."""
+    (then, times), (now, later) = before, _files_now(repo)
+    trees = Trees(repo, set())
+    wrote = {p for p, time in later.items() if times.get(p) != time}
+    wrote |= {p for p in times.keys() - later.keys() if trees.blob(now, p) is None}
+    language = _load(SCAN_SCRIPT)["language_of"]
+    wrote = {p for p in wrote if not language(PurePosixPath(p))}
+    files = then["files"] | {p: trees.blob(now, p) for p in wrote}
+    tested = {"head": then["head"], "files": files, "wrote": sorted(wrote)}
+    if changed := trees.differing(tested, now):
+        tested["changed"] = {p: trees.blob(now, p) for p in sorted(changed)}
+    return tested
+
+
 def _store_result(
     repo: Repo,
     name: str,
@@ -2585,28 +2632,28 @@ def _store_result(
     code: int,
     evidence: str,
     when: datetime,
-    before: dict[str, int],  # untracked_times() when the command started
+    before: tuple[dict[str, Any], dict[str, int]] | ContractError | None,
     seconds: float,
 ) -> list[str]:
-    """Set the criteria, remember locally how they were proven, return warnings."""
-    record = problem = None
-    if repo.is_git:
+    """Set the criteria, remember locally how they were proven, return warnings.
+    `before`: _files_now() when the command started, or why nobody can say that."""
+    record: dict[str, Any] | None = None
+    problem: Exception | None = None
+    warnings = []
+    if isinstance(before, ContractError):
+        problem = before
+    elif before:
         try:
-            changes = read_changes(repo)
-            after = untracked_times(repo, changes)
             record = {
                 "argv": job.argv,
                 "folder": job.folder,
                 "exit": code,
                 "time": when.isoformat(),
                 "evidence": evidence,
-                "wrote": sorted(
-                    p for p, time in after.items() if before.get(p) != time
-                ),
                 # A check that fails can need the other PATH, so that is kept.
                 "path_hash": (code and job.path_hash) or _path_hash(),
                 "seconds": round(seconds, 1),
-                **tested_state(repo, changes),
+                **_tested(repo, before),
             }
             if job.reads:
                 record["reads"] = job.reads
@@ -2624,7 +2671,13 @@ def _store_result(
                 _write_text(_runs_path(repo, name), json.dumps(runs) + "\n")
             except OSError as exc:
                 problem = exc
-    return [] if problem is None else [UNNOTICED.format(problem)]
+    if record and not code:
+        changed = _relevant(record, set(record.get("changed", ())))
+        if _affects(record, changed):
+            warnings.append(
+                CHANGED_MEANWHILE.format(_names(changed), ", ".join(job.ids))
+            )
+    return warnings if problem is None else [*warnings, UNNOTICED.format(problem)]
 
 
 def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Result:
@@ -2635,10 +2688,12 @@ def _run_jobs(repo: Repo, name: str, jobs: list[Job], warnings: list[str]) -> Re
     # So that a check which scans the contracts can leave out the one it proves.
     env = dict(os.environ, **{CONTRACT_ENV: str(repo.contracts_dir / name)})
     for job, command, keep, end in zip(jobs, commands, kept, whole):
-        before = {}
+        before = None
         if repo.is_git:
-            with suppress(ContractError):  # storing the result reports the problem
-                before = untracked_times(repo, read_changes(repo))
+            try:
+                before = _files_now(repo)
+            except ContractError as exc:  # storing the result reports the problem
+                before = exc
         with _output_lock(keep):
             started = time.monotonic()
             try:
@@ -2876,7 +2931,9 @@ def _changed_since(trees: Trees, run: dict[str, Any], now: dict[str, Any]) -> se
         trees.files(run["head"])
     except ContractError:
         return {UNKNOWN_FILES}
-    return trees.differing(run, now)
+    # What changed while it ran stays open, also when it is now as it was before: the
+    # check may have seen the other state.
+    return trees.differing(run, now) | (set(run.get("changed", ())) - trees.ignored)
 
 
 def check_proofs(

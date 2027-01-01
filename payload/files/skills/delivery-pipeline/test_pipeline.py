@@ -1124,7 +1124,7 @@ class RunnerTest(PipelineTest):
 
     def test_another_option_is_an_error(self) -> None:
         code, text = self.check('"one", "good", FAST', "--fast")
-        self.assertEqual((code, text), (2, "usage: scripts/check [--full [--again]]\n"))
+        self.assertEqual((code, text), (2, "usage: scripts/check [--full] [--again]\n"))
 
     def test_a_check_in_a_folder_has_its_tools_and_ci(self) -> None:
         text = self.check('"one", "where \'a b\'", FAST, "app"')[1]
@@ -1190,80 +1190,305 @@ class RunnerTest(PipelineTest):
         shutil.rmtree(self.root / ".git")
         self.assertIn("\n-x a.sh b.bash c.sh d/e.sh\n", self.check(table)[1])
 
-    def test_remembered_pass_for_the_same_files(self) -> None:
-        runs = self.temp / "runs"
-        self.write({"node_modules/.bin/count": f"#!/bin/sh\necho >> {runs}\n"})
-        self.write({".gitignore": "node_modules/\n", "a.txt": "a\n"})
+    def counted(self) -> None:
+        """Tools `count-<name>` that write their name to a list, in a repository."""
+        self.ran = self.temp / "ran"
+        for name in ("lint", "test", "build", "ui"):
+            fails = f"{self.temp}/{name}-fails"
+            tool = f"#!/bin/sh\necho {name} >> {self.ran}\ntest ! -e {fails}\n"
+            self.write({f"node_modules/.bin/{name}": tool})
+        ignored = "node_modules/\n.env\ndist/\ngenerated/\n"
+        self.write({".gitignore": ignored, "a.txt": "a\n"})
         self.git("init", "-q")
-        table = '"one", "count", FAST\n"slow", "count", FULL'
 
-        def run(*args: str) -> tuple[int, str, int]:
-            code, text = self.check(table, *args)
-            return code, text, len(runs.read_text().splitlines())
+    TABLE = (
+        '"lint", "lint", FAST\n"test", "test", FAST\n'
+        '"build", "build", FULL\n"ui", "ui", LAST'
+    )
 
-        self.assertEqual(run("--full")[::2], (0, 2))
-        code, text, count = run("--full")
-        self.assertEqual((code, count), (0, 2))
+    def ran_now(self, *args: str, code: int = 0, table: str = "") -> str:
+        """The checks that ran, in the order of their names."""
+        self.ran.unlink(missing_ok=True)
+        found, self.said = self.check(table or self.TABLE, *args)
+        self.assertEqual(found, code, self.said)
+        ran = self.ran.read_text().split() if self.ran.exists() else []
+        return " ".join(sorted(ran))
+
+    def passed_file(self) -> Path:
+        return self.root / ".git/prime-agent-check-passed.json"
+
+    def test_a_check_that_passed_does_not_run_again_on_the_same_files(self) -> None:
+        self.counted()
+        self.assertEqual(self.ran_now(), "lint test")
+        self.assertEqual(self.ran_now(), "")
         self.assertRegex(
-            text,
+            self.said,
             r"^passed before for exactly these files at \d{4}-\d\d-\d\d \d\d:\d\d; "
             r"--again repeats it\n$",
         )
-        self.assertEqual(run()[2], 3)  # only --full is remembered
-        self.assertEqual(run("--full", "--again")[2], 5)
+        # The fast ones count for --full too, and the other way round.
+        self.assertEqual(self.ran_now("--full"), "build ui")
+        self.assertIn(
+            "ok      lint, test: passed before with exactly these files\n", self.said
+        )
+        self.assertEqual(self.ran_now("--full") + self.ran_now(), "")
         # What a run through a contract writes, and a commit of the same files.
         self.write({".prime/agent/contracts/a.json": "{}\n"})
         self.git("add", "-A")
         self.git("commit", "-qm", "same files")
-        self.assertEqual(run("--full")[2], 5)
-        self.write({"a.txt": "a\nb\n"})  # other files
-        self.assertEqual(run("--full")[2], 7)
-        self.write({"a.txt": "a\n"})  # the files of before
-        self.assertEqual(run("--full")[2], 7)
+        self.assertEqual(self.ran_now("--full"), "")
+        self.assertEqual(self.ran_now("--again"), "lint test")
+        self.assertEqual(self.ran_now("--again", "--full"), "build lint test ui")
+        with mock.patch.dict(os.environ, {"PRIME_CHECK_NO_MEMORY": "1"}):
+            self.assertEqual(self.ran_now("--full"), "build lint test ui")
+        stored = json.loads(self.passed_file().read_text())
+        day_ago = {key: when - 86401 for key, when in stored["checks"].items()}
+        self.passed_file().write_text(json.dumps({"checks": day_ago}))
+        self.assertEqual(self.ran_now(), "lint test")
+        for damaged in ("", "{}", "[]", '{"checks": [1]}', '{"0123": 1.5}'):
+            self.passed_file().write_text(
+                damaged
+            )  # the last one is of an older version
+            self.assertEqual(self.ran_now(), "lint test")
+
+    def test_everything_that_a_check_can_read_counts(self) -> None:
+        self.counted()
+        self.write({"package.json": "{}\n", "b.sh": "x\n"})
+        (self.root / "link").symlink_to(self.temp / "outside")
+        (self.temp / "outside").write_text("1")
+        self.assertEqual(self.ran_now(), "lint test")
+        inner = self.root / "inner"
+        bins = self.root / "node_modules/.bin"
+
+        def nested() -> None:
+            inner.mkdir()
+            subprocess.run(["git", "init", "-q", str(inner)], check=True)
+
+        for what, change in (
+            ("a changed file", lambda: self.write({"a.txt": "b\n"})),
+            ("a new file", lambda: self.write({"new [1] ä.txt": "b\n"})),
+            ("another name", lambda: (self.root / "b.sh").rename(self.root / "c.sh")),
+            ("line ends", lambda: (self.root / "c.sh").write_bytes(b"x\r\n")),
+            ("the mode", lambda: (self.root / "c.sh").chmod(0o755)),
+            ("a file is gone", lambda: (self.root / "c.sh").unlink()),
+            ("where a link leads", lambda: (self.temp / "outside").write_text("2")),
+            ("settings of this computer", lambda: self.write({".env": "A=1\n"})),
+            ("generated code", lambda: self.write({"web/generated/a/b.ts": "1\n"})),
+            ("a repository inside", nested),
+            ("a file of it", lambda: self.write({"inner/x.txt": "1\n"})),
+            ("a package", lambda: self.write({"node_modules/.package-lock.json": "1"})),
+            (
+                "another one",
+                lambda: self.write({"node_modules/@a/b/package.json": "1"}),
+            ),
+            (
+                "its version",
+                lambda: self.write({"node_modules/@a/b/package.json": "2"}),
+            ),
+            (
+                "an installed one",
+                lambda: self.write({".venv/lib/p/s/a-1.dist-info/R": ""}),
+            ),
+            ("a runtime", lambda: (bins / "node").symlink_to("/bin/true")),
+        ):
+            with self.subTest(what=what):
+                change()
+                self.assertEqual(self.ran_now(), "lint test")
+                self.assertEqual(self.ran_now(), "")
+        with mock.patch.dict(os.environ, {"NODE_OPTIONS": "--x"}):
+            self.assertEqual(self.ran_now(), "lint test")
+        with mock.patch.dict(os.environ, {"SHOP_URL": "x"}):
+            self.assertEqual(self.ran_now(), "lint test")
+        # An agent sets the second one, and the hook of the same push does not.
+        others = {"SOME_WORD": "x", "PYTHONDONTWRITEBYTECODE": "1"}
+        with mock.patch.dict(os.environ, others):
+            self.assertEqual(self.ran_now(), "")
+        # A switch such as mise starts the version that a file elsewhere names.
+        (self.temp / "chosen").write_text("v20\n")
+        (bins / "node").unlink()
+        self.write({"node_modules/.bin/node": f"#!/bin/sh\ncat {self.temp}/chosen\n"})
+        self.assertEqual(self.ran_now(), "lint test")
+        (self.temp / "chosen").write_text("v24\n")
+        self.assertEqual(self.ran_now(), "lint test")
+        self.assertEqual(self.ran_now(), "")
+        # A version that is not installed says something else each time.
+        self.write({"node_modules/.bin/java": "#!/bin/sh\ndate +%N\nexit 1\n"})
+        self.assertEqual(self.ran_now(), "lint test")
+        self.assertEqual(self.ran_now(), "")
+        # Only the check whose tool is another one.
+        self.write({"node_modules/.bin/lint": f"#!/bin/sh\necho lint >>{self.ran}\n"})
+        self.assertEqual(self.ran_now(), "lint")
+        self.git("add", "a.txt")
         self.git("update-index", "--skip-worktree", "a.txt")  # it hides nothing
         self.write({"a.txt": "c\n"})
-        self.assertEqual(run("--full")[2], 9)
-        self.assertEqual(run("--full")[2], 9)
-        passed = Path(
-            self.git("rev-parse", "--git-path", "prime-agent-check-passed.json").strip()
-        )
-        stored = json.loads((self.root / passed).read_text())
-        self.write(
-            {passed.as_posix(): json.dumps({k: v - 86401 for k, v in stored.items()})}
-        )
-        self.assertEqual(run("--full")[2], 11)  # after a day
-        before = (self.root / passed).read_text()
-        with mock.patch.dict(os.environ, {"PRIME_CHECK_NO_MEMORY": "1"}):
-            self.assertEqual(run("--full")[2], 13)
-            self.assertEqual(run("--full")[2], 15)
-        self.assertEqual((self.root / passed).read_text(), before)
+        self.assertEqual(self.ran_now(), "lint test")
+        self.write({"a.txt": "b\n"})  # as before
+        self.assertEqual(self.ran_now(), "")
 
-    def test_remembered_pass_only_for_files_that_stayed(self) -> None:
-        # A check that changes a file has not seen the files of its end.
-        self.write({"node_modules/.bin/change": "#!/bin/sh\necho more >> a.txt\n"})
-        self.write({".gitignore": "node_modules/\n", "a.txt": "a\n"})
-        self.git("init", "-q")
+    def test_git_add_and_a_commit_change_nothing(self) -> None:
+        self.counted()
+        self.write({"b.txt": "b\n", "c.txt": "c\n"})
+        self.git("add", "-A")
+        self.git("commit", "-qm", "three files")
+        (self.root / "b.txt").unlink()
+        (self.root / "c.txt").rename(self.root / "d [1].txt")
+        tracked = self.TABLE + '\n"spaces", "git diff --check --cached", FAST'
+        self.assertEqual(self.ran_now(table=tracked), "lint test")
+        self.write({"e.txt": "spaces  \n"})  # Git does not know it: nobody looks
+        self.assertEqual(self.ran_now(table=tracked), "lint test")
+        self.git("add", "-A")
+        # Only the row that looks at what Git knows.
+        self.assertEqual(self.ran_now(table=tracked, code=1), "")
+        self.assertIn("FAILED  spaces", self.said)
+        self.git("commit", "-qm", "changes")
+        self.assertEqual(self.ran_now(table=tracked), "")
+        # What such a row sees can change without a new name, too.
+        self.write({"a.txt": "spaces  \n"})
+        self.assertEqual(self.ran_now(table=tracked), "lint test")
+        self.git("add", "a.txt")
+        self.assertEqual(self.ran_now(table=tracked, code=1), "")
+        self.assertIn("FAILED  spaces", self.said)
+
+    def test_a_tool_whose_python_is_gone_is_named_as_missing(self) -> None:
+        self.write({".venv/bin/lint": "#!/nowhere/python\n"})
+        code, text = self.check('"lint", "lint", FAST')
+        self.assertEqual(code, 1)
+        self.assertIn("lint is not installed. Run `", text)
+
+    def test_a_name_with_any_bytes_and_a_file_nobody_can_read(self) -> None:
+        self.counted()
+        name = os.fsdecode(b"gr\xfcn.txt")
+        self.write({name: "1\n", "folder/a.txt": "1\n"})
+        self.git("add", "-A")
+        shutil.rmtree(self.root / "folder")
+        self.write({"folder": "now a file\n"})
+        (self.root / "secret").touch(0o000)
+        self.assertEqual(self.ran_now(), "lint test")
+        self.assertEqual(self.ran_now(), "")
+        tool = "#!/bin/sh\nfor f in gr*; do echo more >> $f; done\n"
+        self.write({"node_modules/.bin/lint": tool})
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "utf-8", "LC_ALL": "C"}):
+            self.assertEqual(self.ran_now(), "test")
+        self.assertIn("changed meanwhile", self.said)
+
+    def test_after_a_failure_only_what_has_not_passed_runs(self) -> None:
+        self.counted()
+        (self.temp / "test-fails").touch()
+        self.assertEqual(self.ran_now("--full", code=1), "lint test")
+        self.assertIn("waits   build: correct what failed above first\n", self.said)
+        self.assertEqual(self.ran_now(code=1), "test")
+        (self.temp / "test-fails").unlink()
+        self.assertEqual(self.ran_now("--full"), "build test ui")
+        # A repeat that fails ends the pass from before.
+        (self.temp / "lint-fails").touch()
+        self.assertEqual(self.ran_now("--again", code=1), "lint test")
+        self.assertEqual(self.ran_now(code=1), "lint")
+        code, text = self.check('"two", "nowhere", FAST\n"lint", "true", FAST')
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.check('"two", "nowhere", FAST\n"lint", "true", FAST')[0], 1
+        )
+
+    def test_the_last_checks_get_a_build_of_these_files(self) -> None:
+        self.counted()
+        (self.temp / "ui-fails").touch()
+        self.assertEqual(self.ran_now("--full", code=1), "build lint test ui")
+        # dist/ can be of other files by now.
+        self.assertEqual(self.ran_now("--full", code=1), "build ui")
+        (self.temp / "ui-fails").unlink()
+        self.assertEqual(self.ran_now("--full"), "build ui")
+        self.assertEqual(self.ran_now("--full"), "")
+        # One that has no files to look at needs no build either.
+        table = self.TABLE + '\n"pages", "ui {*.none}", LAST'
+        self.assertEqual(self.ran_now("--full", table=table), "build lint test ui")
+        self.assertEqual(self.ran_now("--full", table=table), "")
+
+    def test_a_pass_counts_only_for_files_that_stayed(self) -> None:
+        self.counted()
+        writes = self.temp / "writes"
+        tool = f"#!/bin/sh\nif test -e {writes}; then echo more >> a.txt; fi\n"
+        self.write({"node_modules/.bin/build": tool})
+        self.assertEqual(self.ran_now(), "lint test")
+        writes.touch()
+        # What passed before is about the files before that change.
+        self.assertEqual(self.ran_now("--full"), "lint test ui")
+        self.assertIn("note    not remembered, a.txt changed meanwhile\n", self.said)
+        self.assertIn(
+            "A check changed files, so these run now:\nok      lint", self.said
+        )
+        self.assertEqual(self.ran_now(), "")
+
+    def test_without_git_everything_runs(self) -> None:
+        self.counted()
+        shutil.rmtree(self.root / ".git")
         for _ in range(2):
-            code, text = self.check('"one", "change", FAST', "--full")
-            self.assertEqual((code, text), (0, "ok      one\n"))
-        self.assertEqual(self.check('"one", "good", FAST', "--full")[0], 0)
-        self.assertIn("passed before", self.check('"one", "good", FAST', "--full")[1])
+            self.assertEqual(self.ran_now("--full"), "build lint test ui")
 
-    def test_remembered_pass_only_when_every_check_passed(self) -> None:
-        self.git("init", "-q")
-        for table in (
-            '"one", "bad", FAST',
-            '"one", "good", FAST\n"two", "nowhere", FULL',
+
+class UpdateTest(PipelineTest):
+    """`setup --update` for the scripts/check of an older version."""
+
+    ROWS = (
+        '    ("lint", "ruff check .", FAST),\n'
+        "    # Mine: the [slow] one\n"
+        '    ("tests (web)", "npm test -- --run", FULL, "web"),\n'
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.old = pipeline.CHECK.replace(
+            "so that you can work on", "so you can work on"
+        )
+        digest = pipeline.SCAN["check_parts"](self.filled(self.old))[0]
+        known = mock.patch.dict(
+            pipeline.SCAN["_older_check"].__globals__, OLD_CHECKS={digest}
+        )
+        known.start()
+        self.addCleanup(known.stop)
+        listed = mock.patch.dict(pipeline.SCAN, OLD_CHECKS={digest})
+        listed.start()
+        self.addCleanup(listed.stop)
+
+    def filled(self, text: str) -> str:
+        return text.replace("@CHECKS@", self.ROWS).replace("@INSTALL@", "npm ci")
+
+    def update(self, text: str) -> tuple[int, str, str]:
+        self.write({"scripts/check": text})
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            code = pipeline.main(["setup", "--update"])
+        return code, out.getvalue(), self.read("scripts/check")
+
+    def test_an_older_check_gets_this_version_and_keeps_its_table(self) -> None:
+        for _ in range(2):  # the second time there is nothing to do
+            code, out, new = self.update(self.filled(self.old))
+            self.assertEqual((code, new), (0, self.filled(pipeline.CHECK)), out)
+            self.assertIn("written: scripts/check. Your table stayed.", out)
+        self.assertTrue(os.access(self.root / "scripts/check", os.X_OK))
+        code, out, same = self.update(new)
+        self.assertEqual((code, same), (0, new))
+        self.assertIn("unchanged", out)
+        # Nothing else of the pipeline is written.
+        self.assertEqual([p.name for p in (self.root / "scripts").iterdir()], ["check"])
+
+    def test_changes_of_the_project_stay(self) -> None:
+        for text, said in (
+            (self.filled(self.old).replace("VALID = ", "VALID, MINE = 1, "), "kept: "),
+            ("#!/bin/sh\nnpm test\n", "nothing written: "),
         ):
-            with self.subTest(table=table):
-                for _ in range(2):
-                    code, text = self.check(table, "--full")
-                    self.assertEqual(code, 1, text)
-                    self.assertNotIn("passed before", text)
-        passed = self.root / ".git/prime-agent-check-passed.json"
-        self.assertFalse(passed.exists())
-        self.assertEqual(self.check('"one", "good", FAST', "--full")[0], 0)
-        self.assertTrue(passed.exists())
+            with self.subTest(said=said):
+                code, out, new = self.update(text)
+                self.assertEqual((code, new), (1, text))
+                self.assertTrue(out.startswith(said), out)
+
+    def test_this_version_becomes_an_old_one_with_the_next_change(self) -> None:
+        digest = pipeline.SCAN["check_parts"](self.filled(pipeline.CHECK))[0]
+        self.assertEqual(
+            digest,
+            "cb650a3b9b6122f32ad9c6effca52b939371d3f5e1584e11e6b9fc73ff8fae32",
+            "CHECK has changed. Was the version with the digest above released? Then "
+            "add that digest to OLD_CHECKS in repo_scan.py. Write the new one here",
+        )
 
 
 class SetupTest(PipelineTest):

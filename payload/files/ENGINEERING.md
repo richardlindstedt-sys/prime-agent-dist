@@ -86,9 +86,9 @@ Open work that outlasts a task stands in one `TASKS.md` at the root of the repos
 
 When a change alters the behavior of code and the project has a test runner, write the test before the code:
 
-1. Red: write one test that names the behavior through a public interface and run it; see it fail for the reason you expect, not from a setup error.
+1. Red: write one test that names the behavior through a public interface and run only it; see it fail for the reason you expect, not from a setup error.
 2. Green: make the smallest change that makes it pass.
-3. Refactor: clean up while the tests stay green.
+3. Refactor: clean up, and then run that test once more: with `contract.py run`, when it proves a criterion, so that this run is the evidence.
 4. Repeat with the next behavior: one test and its code at a time (a vertical slice), not all tests first.
 
 A bug fix starts with a test that reproduces it. Tests assert behavior and observable results, not private calls, internal structure or that a mock was called, so a refactor leaves them unchanged; a test that passes before the change proves nothing. Use the project's test runner, fixtures and naming, and keep tests deterministic and offline. This loop is for behavior changes, not for documentation, configuration, formatting or mechanical edits. Where a test cannot come first, such as a spike or generated code, say so and add the test before the task is done; untested old code gets a test for the behavior you change, not a whole suite.

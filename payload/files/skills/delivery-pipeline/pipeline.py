@@ -13,7 +13,8 @@ scripts/check_text.py for trailing whitespace and broken links in any project, a
 runner that is there already stays. It never changes a file that exists, but says what to
 add to it; only a pyproject.toml without settings for these tools gets them at its end. It
 installs nothing: it prints what is left to do. `--language Python` adds a language that
-has no file here yet.
+has no file here yet. `setup --update` only replaces a scripts/check that an older
+version of this setup wrote, and keeps its table.
 
 `prove` runs the check in a copy of the project. Then it plants one typical mistake at a
 time in a new file of that copy, such as a wrong type or a failing test, and expects the
@@ -73,9 +74,10 @@ CHECK_FILE = "scripts/check"
 CHECK = r'''#!/usr/bin/env python3
 """All checks of this project; --full adds the slow ones.
 
-Ends with 0 only when every check ran and passed. This file belongs to the project:
-change the table when its tools change, and leave no check out to get a green result.
-A passed --full run is remembered for a day, for exactly these files; --again repeats it.
+Ends with 0 only when every check passed: now, or before with exactly these files and
+tools. This file belongs to the project: change the table when its tools change, and leave
+no check out to get a green result. Each check that passed is remembered for a day, so
+only the others run, and the slow ones wait until the fast ones pass; --again repeats all.
 """
 
 import hashlib
@@ -86,6 +88,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -108,11 +111,36 @@ INSTALL = "@INSTALL@"  # gets the tools of the table
 SILENT = ("gofmt -l",)  # these only print something when they find a mistake
 COLORS = r"\x1b(?:\[[0-9;]*m|\]8;.*?(?:\x07|\x1b\\))"  # and links
 FILES_RE = re.compile(r"\{([^{}\s]+)\}")
-# In the Git directory: when exactly these files passed --full. The tools outside the
-# project can change, so it counts for a day.
+# In the Git directory: when each check passed, by all that it can depend on. What nobody
+# sees here, such as a database or a tool outside the lock files, can change, so a pass
+# counts for a day.
 PASSED, VALID = "prime-agent-check-passed.json", 24 * 3600
+# What belongs to it, besides the files that Git knows: ignored settings of this computer
+# and generated code, what is installed for the project, the programs, and variables that
+# steer them.
+LOCAL = (".env*", ".dev.vars*", "*.local", "*.local.*", "local_settings*", "*.gen.*")
+LOCAL += ("*.generated.*",)
+GENERATED = ("gen", "*generated*")  # folders
+INSTALLED = (
+    "node_modules/.package-lock.json",
+    "node_modules/.pnpm/lock.yaml",
+    "node_modules/.yarn-state.yml",
+    "node_modules/.yarn-integrity",
+    ".venv/pyvenv.cfg",
+)
+PACKAGES = ("node_modules/*/package.json", "node_modules/@*/*/package.json")
+RUNTIMES = ("node", "python3", "go", "cargo", "dotnet", "java", "pwsh")
+SWITCHES = ("mise", "volta-shim", "rustup")  # programs that start the chosen version
+# Commands that look only at what Git has: `git add` or a commit changes their result.
+KNOWN_ONLY = re.compile(r"check_text\.py whitespace|^git |pre-commit|lint-staged")
+VARIABLES = re.compile(
+    r"(?:GO|CGO_|RUST|CARGO_|DOTNET_|NODE_|PYTEST_|VITEST|JEST_|UV_|LC_|LANG|TZ$)"
+    r"|DJANGO_|PYTHON(?!DONTWRITE|UNBUFFERED|PYCACHE)|.*_(?:URL|DSN|SETTINGS)$"
+    r"|(?!VIRTUAL_).*_ENV$"
+)
+LARGE = 20_000_000  # bytes; of a larger file the size and the times count
 # What a run of the check through a contract writes; it does not change what is checked.
-CONTRACTS = ".prime/agent/contracts"
+CONTRACTS = ".prime/agent/contracts/"
 # What Prime Agent installed from elsewhere, with the hash of each file.
 RECORD = ".prime/agent/project-sources.json"
 SKILLS, LICENSES = ".prime/agent/skills/", ".prime/agent/licenses/"
@@ -144,7 +172,7 @@ def git(folder, *args, **variables):
         )
     except OSError:  # this computer has no Git
         return None
-    return done.stdout.strip() if done.returncode == 0 else None
+    return done.stdout.rstrip("\n") if done.returncode == 0 else None
 
 
 def installed():
@@ -224,33 +252,43 @@ def not_for_ruff():
     return whole | {n for n, f in same.items() if f not in whole and n.endswith(kinds)}
 
 
+def places(folder):
+    """PATH with the tools of the project first."""
+    bins = ("node_modules/.bin", ".venv/bin")
+    own = [str(base / place) for base in (ROOT / folder, ROOT) for place in bins]
+    return os.pathsep.join([*own, os.environ.get("PATH", os.defpath)])
+
+
 def start(words, folder, output):
     """Start a check with the tools of the project; None when its tool is missing."""
-    places = ("node_modules/.bin", ".venv/bin")
-    bins = [str(base / place) for base in (ROOT / folder, ROOT) for place in places]
-    path = os.pathsep.join([*bins, os.environ.get("PATH", os.defpath)])
+    path = places(folder)
     if not shutil.which(words[0], path=path):
         return None
     # With CI, test runners do not wait for changes and refuse a focused test.
     env = {**os.environ, "PATH": path, "CI": "1"}
     none, both = subprocess.DEVNULL, subprocess.STDOUT
-    return subprocess.Popen(
-        words, cwd=ROOT / folder, env=env, stdin=none, stdout=output, stderr=both
-    )
+    with suppress(FileNotFoundError):  # a .venv that was moved, without its Python
+        return subprocess.Popen(
+            words, cwd=ROOT / folder, env=env, stdin=none, stdout=output, stderr=both
+        )
+    return None
 
 
 def run(checks):
-    """Run these checks side by side and return how many failed."""
-    started, failed = [], 0
+    """Run these checks side by side and return those that passed."""
+    started, passed = [], []
     try:
-        for name, command, _, *folder in checks:
+        for check in checks:
+            _, command, _, *folder = check
             output = tempfile.TemporaryFile()
             words = expand(command, "".join(folder))
             process = start(words, "".join(folder), output) if words else None
-            started.append((name, command, words, process, output))
-        for name, command, words, process, output in started:
+            started.append((check, words, process, output))
+        for check, words, process, output in started:
+            name, command = check[:2]
             if words is None:
                 print(f"ok      {name}: no files for it", flush=True)
+                passed.append(check)
                 continue
             code = process.wait() if process else None
             output.seek(0)
@@ -261,82 +299,225 @@ def run(checks):
                 text += "ENVIRONMENT.md names the tools of the computer."
             if code == 0 and not (text and command.startswith(SILENT)):
                 print(f"ok      {name}", flush=True)
+                passed.append(check)
             else:
-                failed += 1
                 print(f"FAILED  {name}: {command}\n{text}\n", flush=True)
     finally:
-        for _, _, _, process, _ in started:
+        for _, _, process, _ in started:
             if process and process.poll() is None:
                 process.terminate()
-    return failed
+    return passed
 
 
-def files_tree():
-    """The tree that a commit of the files as they are would have, without the
-    contracts; None outside Git. The index and the objects are temporary, and flags that
-    hide changes in the real index have no effect."""
-    objects = git(ROOT, "rev-parse", "--git-path", "objects")
-    if objects is None:
+def version(path, seen):
+    """What tells this version of a file from another one: its mode and its bytes. `seen`
+    spares a second look at a file that nobody touched since the first one."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    times = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+    if stat.S_ISLNK(info.st_mode):
+        there = version(os.path.realpath(path), seen) if os.path.isfile(path) else ""
+        return f"{os.readlink(path)} {there}"
+    if not stat.S_ISREG(info.st_mode):
+        return "no file"
+    if seen.get(path, ("",))[0] != times:
+        data = repr(times).encode()
+        with suppress(PermissionError):  # no check can read it either
+            if info.st_size <= LARGE:
+                data = Path(path).read_bytes()
+        seen[path] = times, hashlib.sha256(data).hexdigest()
+    return f"{info.st_mode:o} {seen[path][1]}"
+
+
+def names(folder):
+    """The files of a repository as they are here, also new ones, those of repositories
+    inside it, and its LOCAL settings; None when this is no repository."""
+    known = git(folder, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    ignored = ("--others", "--ignored", "--exclude-standard", "--directory")
+    hidden = git(folder, "ls-files", "-z", *ignored)
+    if known is None or hidden is None:
         return None
-    with tempfile.TemporaryDirectory(prefix="prime-check-") as folder:
-        (Path(folder) / "objects").mkdir()
-        variables = {
-            "GIT_INDEX_FILE": str(Path(folder) / "index"),
-            "GIT_OBJECT_DIRECTORY": str(Path(folder) / "objects"),
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str((ROOT / objects).resolve()),
-        }
-        head = git(ROOT, "rev-parse", "--verify", "--quiet", "HEAD")
-        steps = (
-            ("read-tree", "HEAD") if head else ("read-tree", "--empty"),
-            ("add", "--all"),
-            ("rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", CONTRACTS),
-        )
-        if all(git(ROOT, *step, **variables) is not None for step in steps):
-            return git(ROOT, "write-tree", **variables)
-    return None
+    found = {name.rstrip("/") for name in known.split("\0") if name}
+    for name in filter(None, hidden.split("\0")):
+        base = os.path.basename(name.rstrip("/"))
+        if name[-1] != "/" and any(fnmatch(base, pattern) for pattern in LOCAL):
+            found.add(name)
+        elif name[-1] == "/" and any(fnmatch(base, pattern) for pattern in GENERATED):
+            for place, _, inside in os.walk(os.path.join(folder, name)):
+                found |= {os.path.relpath(os.path.join(place, n), folder) for n in inside}
+    for name in list(found):
+        inner = os.path.join(folder, name)
+        if os.path.lexists(os.path.join(inner, ".git")) and not os.path.islink(inner):
+            found |= {os.path.join(name, more) for more in names(inner) or ()}
+    return found
+
+
+def told(name, place, folder):
+    """What a program says about its version, when the one in PATH only starts the chosen
+    one, as those of mise, pyenv or rustup do. "" for any other one."""
+    real, script = os.path.basename(os.path.realpath(place)), False
+    with suppress(PermissionError), open(place, "rb") as file:
+        script = file.read(2) == b"#!"
+    if name not in RUNTIMES:
+        switch = real in SWITCHES
+    else:
+        switch = script or name == "cargo" or not real.startswith(name)
+    if not switch:
+        return ""
+    ask = {"go": "version", "java": "-version"}.get(name, "--version")
+    env = {**os.environ, "PATH": places(folder)}
+    env |= {"MISE_AUTO_INSTALL": "0", "RUSTUP_AUTO_INSTALL": "0"}  # only ask
+    none, both = subprocess.DEVNULL, subprocess.STDOUT
+    streams = {"stdin": none, "stdout": subprocess.PIPE, "stderr": both}
+    done = subprocess.run([place, ask], cwd=ROOT / folder, env=env, timeout=20, **streams)
+    # Without the chosen version the text can be another one each time.
+    return "missing" if done.returncode else done.stdout.decode(errors="replace")
+
+
+def programs(names, folder, seen):
+    """These programs as they are for the checks in a folder."""
+    found = []
+    for name in names:
+        if place := shutil.which(name, path=places(folder)):
+            info = os.stat(place)
+            found += [name, os.path.realpath(place), info.st_size, info.st_mtime_ns]
+            if (folder, name) not in seen:  # once in a run: it takes time
+                seen[folder, name] = told(name, place, folder)
+            found.append(seen[folder, name])
+    return found
+
+
+def packages(folder, seen):
+    """What is installed for the checks in a folder."""
+    found = []
+    for base in {ROOT / folder: 0, ROOT: 0}:
+        several = sorted(str(p) for pattern in PACKAGES for p in base.glob(pattern))
+        one = [str(base / name) for name in INSTALLED]
+        found.append([[name, version(name, seen)] for name in one + several])
+        found.append(sorted(p.name for p in base.glob(".venv/lib/*/*/*.dist-info")))
+    return found
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+def keys(checks, seen):
+    """For each check a hash of all that it can depend on; none outside Git, or when a
+    file cannot be read. Any check can read any file, so every file counts."""
+    try:
+        listed = names(ROOT)
+        if listed is None:
+            return {}
+        here = sorted(n for n in listed if not n.startswith(CONTRACTS))
+        known = {name: version(str(ROOT / name), seen) for name in here}
+        # Without those that are gone, so that `git add` of a deletion changes nothing.
+        seen[""] = {name: text for name, text in known.items() if text}
+        steers = sorted(v for v in os.environ.items() if VARIABLES.match(v[0]))
+        every = digest([sys.platform, seen[""], steers])
+        found, there = {}, {}
+        for check in checks:
+            folder = "".join(check[3:])
+            if folder not in there:
+                there[folder] = packages(folder, seen) + programs(RUNTIMES, folder, seen)
+            words = expand(check[1], folder)  # None when it has no files
+            own = programs(words[:1], folder, seen) if words else []
+            added = None
+            if KNOWN_ONLY.search(check[1]):
+                added = [git(ROOT, "ls-files", "-z")]
+                if not re.search(r"check_text\.py|--all-files", check[1]):
+                    added += [git(ROOT, "ls-files", "-sz"), git(ROOT, "rev-parse", "HEAD")]
+            found[check] = digest([every, folder, words, own, added, there[folder]])
+        return found
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"note    nothing is remembered: {exc}")
+        return {}
 
 
 def passes():
     """The file of the passes, and those of them that still count."""
     path = ROOT / git(ROOT, "rev-parse", "--git-path", PASSED)
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored = json.loads(path.read_text(encoding="utf-8"))["checks"]
         now = time.time()
         return path, {k: v for k, v in stored.items() if 0 <= now - v < VALID}
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return path, {}  # none yet, or damaged: nothing has passed
 
 
+def remember(ran, passed, before, seen):
+    """Keep what passed, and forget what failed. A pass counts for the files of its start,
+    and only when they are still the same: a check can change them, and so can you."""
+    old = seen.get("", {})
+    after = keys(ran, seen)
+    new = seen.get("", {})
+    if changed := sorted(n for n in {*old, *new} if old.get(n) != new.get(n)):
+        more = ", ..." if len(changed) > 3 else ""
+        print(f"note    not remembered, {', '.join(changed[:3])}{more} changed meanwhile")
+    path, valid = passes()  # again, because another run can have written it
+    for check in ran:
+        if check not in passed:
+            valid.pop(before.get(check), None)
+        elif check in before and after.get(check) == before[check]:
+            valid[before[check]] = time.time()
+    with suppress(OSError):  # then the next run repeats them
+        part = path.with_name(f"{path.name}.{os.getpid()}")
+        part.write_text(json.dumps({"checks": valid}) + "\n", encoding="utf-8")
+        part.replace(path)
+
+
 def main(options):
-    if options not in ([], ["--full"], ["--full", "--again"]):
-        print("usage: scripts/check [--full [--again]]", file=sys.stderr)
+    if set(options) - {"--full", "--again"} or len(options) != len(set(options)):
+        print("usage: scripts/check [--full] [--again]", file=sys.stderr)
         return 2
     os.environ["PATH"] = own_path()
-    levels = (FAST, FULL, LAST) if options else (FAST,)
+    levels = (FAST, FULL, LAST) if "--full" in options else (FAST,)
     chosen = [[check for check in CHECKS if check[2] == level] for level in levels]
     if not chosen[0]:
         print("FAILED  the table in scripts/check has no fast check: add one")
         return 1
     # The copies of `pipeline.py prove` have planted mistakes and remember nothing.
-    memory = options and os.environ.get("PRIME_CHECK_NO_MEMORY") != "1"
-    tree = files_tree() if memory else None
-    path, valid = passes() if tree else (None, {})
-    if tree in valid and "--again" not in options:
-        when = datetime.fromtimestamp(valid[tree]).isoformat(" ", "minutes")
-        print(f"passed before for exactly these files at {when}; --again repeats it")
+    memory = os.environ.get("PRIME_CHECK_NO_MEMORY") != "1"
+    seen, every = {}, sum(chosen, [])
+    before = keys(every, seen) if memory else {}
+    valid = passes()[1] if before and "--again" not in options else {}
+    when = {check: valid[key] for check, key in before.items() if key in valid}
+    if len(when) == len(every):
+        first = datetime.fromtimestamp(min(when.values())).isoformat(" ", "minutes")
+        print(f"passed before for exactly these files at {first}; --again repeats it")
         return 0
-    if sum([run(checks) for checks in chosen]):
-        return 1
-    # Every check ran and passed, and on these files only when no check changed them.
-    if path and files_tree() == tree:
-        new = path.with_name(f"{path.name}.{os.getpid()}")
-        new.write_text(json.dumps({**valid, tree: time.time()}) + "\n", encoding="utf-8")
-        new.replace(path)
-    return 0
+    if any(check not in when for checks in chosen[2:] for check in checks):
+        # They need what the slow ones write, such as a build, and from these files.
+        when = {check: then for check, then in when.items() if check[2] != FULL}
+    failed = False
+    for checks in chosen:
+        ran = [check for check in checks if check not in when]
+        if failed and before and ran:  # a correction would repeat them anyway
+            left = ", ".join(check[0] for check in ran)
+            print(f"waits   {left}: correct what failed above first")
+            continue
+        if old := ", ".join(check[0] for check in checks if check in when):
+            print(f"ok      {old}: passed before with exactly these files", flush=True)
+        passed = run(ran)
+        failed = failed or len(passed) < len(ran)
+        if before and ran:
+            remember(ran, passed, before, seen)
+    now = keys(list(when), seen) if when else {}
+    if again := [check for check in when if now.get(check) != before[check]]:
+        print("A check changed files, so these run now:")
+        passed = run(again)
+        failed = failed or len(passed) < len(again)
+        remember(again, passed, now, seen)
+    return int(failed)
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    with suppress(AttributeError, OSError):
+        sys.stdout.reconfigure(errors="backslashreplace")  # a name can have any bytes
+        os.nice(5)  # so that you can work on beside it
     try:
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:
@@ -2538,6 +2719,35 @@ class Setup:
             self.edits.append(line + "".join(missing))
 
 
+def update(root: Path) -> int:
+    """Put the check of this version around the table of the project, unless the project
+    has changed more of it than that."""
+    path = _to_write(root, CHECK_FILE)
+    text = _read(path)
+    parts = SCAN["check_parts"](text)
+    if not parts:
+        print(f"nothing written: {CHECK_FILE} is not one that this setup wrote")
+        return 1
+    digest, table, install = parts
+    new = CHECK.replace("@CHECKS@", table).replace("@INSTALL@", install)
+    if text == new:
+        print(f"unchanged: {CHECK_FILE} is of this version")
+    elif digest not in SCAN["OLD_CHECKS"]:
+        print(
+            f"kept: {CHECK_FILE} has changes of this project outside its table. To get "
+            "this version, give it another name, run `setup`, put your table and your "
+            "changes into the new one, and remove the old one"
+        )
+        return 1
+    else:
+        path.write_text(new, encoding="utf-8")
+        print(
+            f"written: {CHECK_FILE}. Your table stayed. It remembers each check that "
+            f"passed: run `./{CHECK_FILE} --full` twice to see it"
+        )
+    return 0
+
+
 def setup(root: Path, is_git: bool, asked: list[str]) -> int:
     _to_write(root, CHECK_FILE)  # stops before anything is written
     # Each command below is for the root, and the session can be in an inner folder.
@@ -3457,6 +3667,11 @@ def main(argv: list[str] | None = None) -> int:
     into = sub.add_parser("setup", help="Write what the pipeline of this project lacks")
     more = "A language that has no file here yet, such as TypeScript; repeatable"
     into.add_argument("--language", action="append", default=[], help=more)
+    into.add_argument(
+        "--update",
+        action="store_true",
+        help="Only replace a scripts/check that an older version wrote; its table stays",
+    )
     sub.add_parser(
         "prove", help="Plant mistakes in a copy and expect the check to fail"
     )
@@ -3468,6 +3683,8 @@ def main(argv: list[str] | None = None) -> int:
         root, is_git = SCAN["find_root"](Path.cwd())
         if options.command == "prove":
             return prove(root.resolve(), is_git)
+        if options.update:
+            return update(root.resolve())
         known = {p.lower(): name for name in SCAN["LINTERS"] for p in name.split("/")}
         known[MARKDOWN.lower()] = MARKDOWN
         asked = [name.partition("/")[0].lower() for name in options.language]
