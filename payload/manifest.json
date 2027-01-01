@@ -5,7 +5,7 @@
     {
       "derived": true,
       "path": "harness/subagent/project-planner.json",
-      "sha256": "c304b263ce72b022c8dc54149a7137ddd68090ee4f7c2d6fdf1cb0dc871cf8fa",
+      "sha256": "db35f6f37e6b75a12774c1da0d75e41686b82863ccde8fa21b2d45c377719584",
       "source_content_sha256": "365f968ec296a9b9d2fc1a54bfa837c8f563bab2e8c484e9e768aec68e6a7a3a",
       "source_fields_sha256": "fc138dc49164f98bc64400f04a5b8fdee9121ea67c9da90b05b6ebe075fbd8b3",
       "source_id": "project-planner",
@@ -17,7 +17,7 @@
     {
       "derived": true,
       "path": "harness/subagent/independent-plan-reviewer.json",
-      "sha256": "301b61d79ff03ff8f11f5262662babfc1bb0c5db6ed8839166bd785ba08092b3",
+      "sha256": "1d17cf7f38879cf91c0f880677a2444169f21bb1e58e0ae0c7fce1f5affbd3c6",
       "source_content_sha256": "040b9a7449bc8f86541cada25da5ba8b13ae568509a73c28a39bed7113b1bd70",
       "source_fields_sha256": "6ce46a72bea6f2df536d31b71de5eca193c28ee1bb5bc45f0e711fd0bfd41599",
       "source_id": "independent-plan-reviewer",
@@ -29,7 +29,7 @@
     {
       "derived": true,
       "path": "harness/subagent/scoped-implementation-worker.json",
-      "sha256": "2cc295badf58d8acb6e40c17ba047c4d45304f38b8bb40fa52fd405748e098c4",
+      "sha256": "863386bc60f85b886ff81245fbefe8d3e6c5bf1bf08237c2701b984d68440aa4",
       "source_content_sha256": "f450e25b19b8ff9cbf27e45fbf68d8db3799c237f6346658e2eb568e686026cf",
       "source_fields_sha256": "a9f0a3e62fe652a46d0c04c4ab593f070d8a8700372d20e8f0088a0dcf07dea3",
       "source_id": "scoped-implementation-worker",
@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "449372433ed71b61d0d0d3d942b98c3eb78cb29758401232841bc17ec48d6f6c",
+      "sha256": "71102c0994fdd28ff4f7e437580cb9c7bdf69114d8bb1ef214b7570e6b0cac01",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -105,7 +105,7 @@
       "derived": true,
       "path": "files/ENGINEERING.md",
       "role": "source",
-      "sha256": "2f1382da921761a07ea998bb405b986e13b58373375d99ea110ff6cd571a37ef",
+      "sha256": "eaf6c581a2c997425c3daea9ca065355d88a27466deccae811f21e8576d64912",
       "source": "project-authored consolidation of packaged AGENTS.md, engineering memory and prompt snapshots"
     },
     {
@@ -248,7 +248,7 @@
       "derived": true,
       "path": "files/skills/agentic-code-qa/SKILL.md",
       "role": "source",
-      "sha256": "630c0a608610d4bacded2ff58fdd7a76ad873b8196c06854353935c686993252",
+      "sha256": "a0f13e87b4e26c274f922ba07fe213deb8595812b48fb4a98687222272b3ca51",
       "source": "~/.prime/agent/skills/agentic-code-qa/SKILL.md",
       "source_sha256": "a3a14500fc91c103375f79a019b4b42800ad7cce78191fc067a3c946c581a135"
     },
@@ -267,13 +267,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "3797cffc9b8aaa8497d2e3d8075f39a2e1bfa64f904a92fb5fb30e23618e4697",
+      "sha256": "25f7952ec4f98a657bfbe4bc5364005641ea89c9b9da57fa90820136d384e149",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "0e789ace5fabfa50f0f59ae251ffa331adc450af35d33673470bf128d22d0ef7",
+      "sha256": "d40f77ac4ae6308b8217215447f39b8f5e4619ec42e13cfccb2874a33bf96f25",
       "source": "project-authored"
     },
     {

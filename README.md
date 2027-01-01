@@ -7,6 +7,10 @@ It installs rules, skills, scripts, roles for subagents and settings below
 
 ## What you get
 
+- **Research first:** before the agent advises, asks or chooses, it looks up what is best
+  today, in your project sources and on the web. Its questions come with recommended
+  answers and links. It skips this for what you or your project decided already, for
+  small changes, and when you forbid outside services.
 - The agent asks its questions once at the start and works until the task is done. It
   writes down the parts of your request, proves each one with a check and has the
   result reviewed before it calls it finished.
@@ -214,11 +218,14 @@ for you to look at. Is something urgent or tiny? Say "without a review".
   installs both again. In an offline install the web search environment uses the
   bundled Python stored under `~/.local/share/prime-agent-serena`, so delete that
   directory only if you also stop using web search until the next setup run.
-- **Web search sends data out.** Search words go to DuckDuckGo, or to Bing when
-  DuckDuckGo blocks or finds nothing, and opened pages are fetched from their sites, from your IP
-  address. While it runs, the browser also contacts Google by itself, as Chrome does. Sites' terms may forbid automated
-  access; you are responsible for how the agent uses it. The browser runs without
-  Chromium's sandbox.
+- **Web search sends data out.** The agent searches by itself when a task leaves open how
+  to do it. Its rules allow public names and general words only, not your code, names,
+  data or what is special about your idea; no program enforces that. Say so in your
+  request when a task must not use outside services. Search words go to DuckDuckGo, or to
+  Bing when DuckDuckGo blocks or finds nothing, and opened pages are fetched from their
+  sites, from your IP address. While it runs, the browser also contacts Google by
+  itself, as Chrome does. Sites' terms may forbid automated access; you are responsible
+  for how the agent uses it. The browser runs without Chromium's sandbox.
 - **Internal servers and proxies.** The web servers read internal servers by DNS name,
   trust the CA certificates of the system, and use a proxy only when you add it to
   their entries in `~/.prime/agent/settings.json`: in `scrapling`, add

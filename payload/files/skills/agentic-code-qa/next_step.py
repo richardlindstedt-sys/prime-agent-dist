@@ -51,6 +51,11 @@ GUARD_CMD = f"{SKILLS}/version-control-workflows/commit_guard.py"
 HOSTED_CMD = f"{SKILLS}/version-control-workflows/hosted_ci.py"
 LIBRARY_CMD = f"{SKILLS}/script-library/library.py"
 TAKEOVER_FILE = "~/.prime/agent/prompts/takeover.md"
+SEARCH_CALL = (  # as ENGINEERING.md (Web search and pages) has it
+    'await mcp.call_tool("duckduckgo", "search", '
+    '{"query": "<general words for this kind of product or problem> <year>", '
+    '"max_results": 5})'
+)
 T = TypeVar("T")
 STATE_DIR = CONTRACT["NEXT_DIR"]  # in the Git directory
 LAST_TASK = GUARD["LAST_TASK"]  # there too: the task of the last step
@@ -301,6 +306,12 @@ def arrive(root: Path, asked: bool) -> Step:
             "Say in the same message what only the user can do, and how. After setting "
             f"a variable they start a new session:{listed}"
         )
+    if do:
+        do[0] = (
+            "Does the request need work here? Then its own questions go into the same "
+            f"message, and research comes before them: run `{NEXT_CMD}` first and do its "
+            f"points up to the question. {do[0]}"
+        )
     if any(need.startswith("MCP server ") for need in mine):
         do.append(
             "Say with an MCP server that it starts in all projects of the user, and "
@@ -348,7 +359,7 @@ def _new_project(root: Path, is_git: bool) -> list[str]:
     scaffold and its pipeline. Gone once the pipeline wrote the check command."""
     if _has_check(root) or not _starts_here(root, is_git):
         return []
-    scaffold = "run the scaffold command of the framework that the plan chose, here"
+    scaffold = f"run the scaffold command of {FRAMEWORK}, here"
     if any(name != ".git" for name in os.listdir(root)):
         scaffold = SCAFFOLD_ELSEWHERE[:-1]
     return [
@@ -370,8 +381,9 @@ LOOK_MANIFESTS = (
     "Cargo.toml",
     "composer.json",
 )
+FRAMEWORK = "the framework that the user chose or that came out of what you looked up"
 SCAFFOLD_ELSEWHERE = (
-    "run the scaffold command of the framework that the plan chose, unless its files are "
+    f"run the scaffold command of {FRAMEWORK}, unless its files are "
     "here already (many refuse a folder with files: run it in an empty temporary folder "
     "and move its files here)."
 )
@@ -405,9 +417,33 @@ def _first_look(root: Path) -> tuple[list[str], dict[str, Any]]:
     if found["git"] and _not_asked([*agent, *user], found):
         do.append(
             "There is something about this project and this computer that the user was "
-            f"not asked yet: `{NEXT_CMD} --arrive`. Ask it with your other questions."
+            f"not asked yet: `{NEXT_CMD} --arrive`, unless you just ran it. Ask it with "
+            "your other questions."
         )
     return do, found
+
+
+def _research(new: bool) -> str:
+    """The point before the plan and the question. It names what to look up and does not
+    ask how sure the model is: weaker models judge that badly."""
+    undecided = (
+        "No source code is committed here, so only what the user, the documents here "
+        "and sources with rules say is decided. "
+        if new
+        else ""
+    )
+    return (
+        "Look up what is best today, before you plan, ask, propose or choose anything "
+        "that changes with time, such as the way to build it, a tool, a library, a "
+        "version or a service, also when you feel sure (`ENGINEERING.md`, Research before "
+        f"advice). {undecided}The documentation sources come first, then the web: "
+        f"`{SEARCH_CALL}`. A query never holds private code, names or data, nor what is "
+        "special about the user's idea. Keep what you found with link and date for the "
+        "plan, the question and the `decisions` of the contract. Leave it out for what "
+        "the user, the project or its rules decided already, for a small change whose "
+        "method is fixed, when the user forbids outside services and when the work is "
+        "offline."
+    )
 
 
 def _goal_and_contract(until: str, slug: str, before: list[str]) -> list[str]:
@@ -431,6 +467,7 @@ def _goal_and_contract(until: str, slug: str, before: list[str]) -> list[str]:
 def start(root: Path, until: str, slug: str = "<slug>") -> Step:
     """No contract yet. Nothing here can be seen from outside, so it is one step."""
     first, found = _first_look(root)
+    new = _new_project(root, found["git"] is not None)
     do = [
         *first,
         f"Look at the project: `{SCAN_CMD}`. Read the documentation sources and the "
@@ -442,14 +479,18 @@ def start(root: Path, until: str, slug: str = "<slug>") -> Step:
         "and once more with other words. Does one describe the steps of this very task? "
         "Then it came back: do them with a script that has parameters, and use it here.",
         *_saved_scripts(root),
-        "Ask the user, in one message, only what they alone can decide, with the "
-        "missing tools and basic checks that the scan names, unless they were asked "
-        "about before and this task can do without. No such question: go on.",
+        _research(bool(new)),
         "Only for several components, an open choice of method, data, security or "
-        "effects that are hard to undo: have `project-planner` write a plan and "
-        "`independent-plan-reviewer` review it.",
+        "effects that are hard to undo: have `project-planner` write a plan from what you "
+        "found and `independent-plan-reviewer` review it, before you ask, because a plan "
+        "brings questions too.",
+        "Ask the user, in one message, only what they alone can decide, each with a "
+        "recommended answer that rests on what you found (name it, with its link), and "
+        "the missing tools and basic checks that the scan names, unless they were asked "
+        "about before and this task can do without. Correct the plan when an answer "
+        "changes it. No such question: go on.",
     ]
-    do += _goal_and_contract(until, slug, _new_project(root, found["git"] is not None))
+    do += _goal_and_contract(until, slug, new)
     return Step(
         "start",
         "plan the task",

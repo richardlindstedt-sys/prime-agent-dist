@@ -801,6 +801,59 @@ class StepTests(StepBase):
         self.sh("cd ../new && echo 'A = 1' > a.py && git add -A && git commit -qm x")
         self.assertIn("READY", self.sh(look))
 
+    def test_research_comes_before_the_plan_and_the_question(self) -> None:
+        def order(do: list[str]) -> list[int]:
+            starts = ("Look at the project", "Look up", "Only for several", "Ask the")
+            starts = (*starts, "Set the goal", "Create the contract")
+            return [[t.startswith(start) for t in do].index(True) for start in starts]
+
+        old = self.step()["do"]
+        self.assertEqual(order(old), sorted(order(old)))
+        research = old[order(old)[1]]
+        self.assertIn("also when you feel sure", research)
+        self.assertIn("decided already", research)
+        self.assertIn("link and date", research)
+        self.assertNotIn("No source code is committed here", research)
+        # Where the call is printed, so is what may not go into it.
+        self.assertIn('"query": "<general words for this kind of ', research)
+        self.assertIn("never holds private code, names or data, nor what is", research)
+        self.assertIn("forbids outside services and when the work is off", research)
+        self.assertIn("what you found", old[order(old)[3]])
+        # tests/test_agent_scenarios.py compares both with the guide.
+        self.assertIn('`await mcp.call_tool("duckduckgo", "search", {', research)
+        self.assertIn("`ENGINEERING.md`, Research before advice", research)
+        # A new project: the framework comes from the research, not from memory.
+        self.sh("git rm -q app.py test_app.py && git commit -qm docs")
+        new = self.step()["do"]
+        self.assertEqual(order(new), sorted(order(new)))
+        self.assertIn("No source code is committed here", new[order(new)[1]])
+        scaffold = next(text for text in new if "pipeline.py setup`" in text)
+        self.assertIn("what you looked up", scaffold)
+
+    def test_a_new_clone_gets_one_message_after_the_research(self) -> None:
+        self.write("ENVIRONMENT.md", "Once after cloning: `./setup`\n")
+        self.sh("git add -A && git commit -qm x && git clone -q . ../clone")
+        do = self.step("--arrive", "--repo", str(self.tmp / "clone"))["do"]
+        self.assertIn("once after cloning", do[0])
+        research = "research comes before them: run `python3 ~/.prime/agent/skills/"
+        self.assertIn(f"{research}agentic-code-qa/next_step.py` first", do[0])
+        self.assertLess(do[0].index(research), do[0].index("Then ask the user"))
+        # The first step names this one, and must not send the model back to it.
+        start = self.step("--repo", str(self.tmp / "clone"))["do"]
+        [back] = [text for text in start if "--arrive`" in text]
+        self.assertIn("unless you just ran it", back)
+        # Also when only the user can do something.
+        found = ([], ["tool x: `get it`"], {"asked": None, "once_after_cloning": ""})
+        found[2].update(hook_off="", new_project=False, git={})
+        with mock.patch.object(next_step, "_needs", return_value=found):
+            self.assertIn(research, next_step.arrive(self.repo, False).do[0])
+        # The command for a new clone is done, and it was the only thing to ask.
+        once = "`git config core.hooksPath .githooks`"
+        found[2].update(hook_off=".githooks/pre-push", once_after_cloning=once)
+        found = ([f"{next_step.SCAN['HOOK_OFF']}: x"], [], found[2])
+        with mock.patch.object(next_step, "_needs", return_value=found):
+            self.assertIn("Do meanwhile", next_step.arrive(self.repo, False).do[0])
+
     def test_a_new_clone_asks_once_for_what_it_needs(self) -> None:
         look = lambda *more: self.step("--arrive", *more)  # noqa: E731
         self.write(".pre-commit-config.yaml", "repos: []\n")
@@ -3757,7 +3810,7 @@ class OutsideGitTests(Base):
             # Git first, so that a scaffold command makes no commit of its own.
             self.assertIn("Then run `git init` now", start[0])
             point = next(text for text in start if "pipeline.py setup`" in text)
-            self.assertIn("the framework that the plan chose, here. Then", point)
+            self.assertIn("came out of what you looked up, here. Then", point)
             self.assertTrue(start[start.index(point) - 1].startswith("Set the goal"))
             self.assertTrue(start[start.index(point) + 1].startswith("Create the"))
             self.assertNotIn("Git for", "\n".join(self.step("--arrive")["do"]))
