@@ -29,6 +29,7 @@ ENV = {
     "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "T",
     "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    "RLM_SESSION_ID": "",  # not the one in which these tests may run
 }
 # A stand-in for pipeline.py, with its commands and exit codes.
 PIPELINE = r'''
@@ -1104,6 +1105,50 @@ class StepTests(StepBase):
             f"{SKILLS}/agentic-code-qa/contract.py set fourth c1 passed --evidence x"
         )
         self.assertEqual(self.step("--contract", "fourth")["step"], "record")
+
+    def test_steps_that_this_session_repeated_are_named(self) -> None:
+        folder = self.tmp / "home/.prime/agent/sessions"
+        folder.mkdir(parents=True)
+        os.environ["RLM_SESSION_ID"] = "one"  # setUp puts the old value back
+        build = "await bash('docker compose build web && docker compose up -d web')"
+        check = "await bash('npx tsc --noEmit; npx playwright test')"
+
+        def session(when: str, *codes: str) -> None:
+            calls = [
+                {"type": "toolCall", "arguments": {"code": code}} for code in codes
+            ]
+            rows = [
+                {"timestamp": when, "message": {"role": "assistant", "content": [call]}}
+                for call in calls
+            ]
+            text = "".join(json.dumps(row) + "\n" for row in rows)
+            (folder / "one.jsonl").write_text(text)
+
+        # Before this task: an earlier task has asked about it.
+        session("2026-01-01T00:00:00.000Z", *[build] * 5)
+        self.assertIn("NEXT STEP: record", self.finished("first"))
+        session("2999-01-01T00:00:00.000Z", build, build, check)
+        self.assertIn("NEXT STEP: record", self.finished("second"))
+        session("2999-01-01T00:00:00.000Z", *[build] * 3, *[check] * 4)
+        said = self.finished("third")
+        self.assertIn("NEXT STEP: make a script of steps that came back", said)
+        self.assertIn(
+            "These steps came back in this session: 4 times `npx tsc`, `npx playwright "
+            "test`; 3 times `docker compose build`, `docker compose up`. Save those",
+            said,
+        )
+        for place in (
+            "into the project, with its own",
+            "the user's library",
+            "maintainers",
+        ):
+            self.assertIn(place, said)
+        self.assertEqual(self.step("--contract", "third")["step"], "record")
+        # Without a contract the whole session counts, at the end.
+        self.sh("git checkout -q app.py && rm -r .prime")
+        self.write("README.md", "New text\n")
+        done = "\n".join(self.step("--no-contract")["do"])
+        self.assertIn("4 times `npx tsc`", done)
 
     def test_the_script_question_does_not_come_again_at_the_end(self) -> None:
         self.lessons({})

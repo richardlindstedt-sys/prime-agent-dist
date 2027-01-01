@@ -27,8 +27,9 @@ It installs rules, skills, scripts, roles for subagents and settings below
   what it is good for: rules to follow, documentation to look up, examples, a design or
   components. It compares it with your project first and asks only about what is unclear.
   `/sources` shows them.
-- **Script library:** steps that come back become tested scripts for all your
-  projects. `/scripts` shows them.
+- **Scripts from its own work:** when the same steps come back, the agent is told so and
+  makes a tested script of them: in the project when only that project needs it, else in
+  your library for all your projects. `/scripts` shows the library.
 - **Projects that travel:** a project's `ENVIRONMENT.md` names the tools, MCP servers
   and lessons that belong to it. In a new clone, the agent compares that with the
   computer and asks once what it may set up.

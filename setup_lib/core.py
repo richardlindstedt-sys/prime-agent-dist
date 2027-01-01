@@ -71,6 +71,8 @@ PAYLOAD_FILES = (
     "skills/answer-first/src/answer_first/__init__.py",
     "skills/answer-first/src/answer_first/gate.py",
     "skills/answer-first/src/answer_first/test_gate.py",
+    "skills/answer-first/src/answer_first/repeats.py",
+    "skills/answer-first/src/answer_first/test_repeats.py",
     "skills/code-navigation/SKILL.md",
     "skills/code-navigation/start_serena.py",
     "skills/code-navigation/test_start_serena.py",

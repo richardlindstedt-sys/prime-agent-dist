@@ -5,7 +5,7 @@ description: The user's library of scripts that earlier tasks saved so that ever
 
 # Script library
 
-The library grows out of the user's work, whatever that is. The first time you solve something, you keep a **lesson** (a harness memory). When the same steps come back, you turn them into a **script** with a test. From then on every task in every project uses the script instead of working the steps out again.
+The library grows out of the user's work, whatever that is. The first time you solve something, you keep a **lesson** (a harness memory). When the same steps come back, in another task or for the third time in this session, you turn them into a **script** with a test. From then on every task in every project uses the script instead of working the steps out again.
 
 Each script is a skill, a folder with `SKILL.md`: for all projects in `~/.prime/agent/skills/<name>/`, for one project in its `.prime/agent/skills/<name>/`. When the user says "my scripts", "the saved scripts" or "the library", they mean these, not the skills of this setup, of Prime Agent or from a project source.
 
@@ -46,6 +46,24 @@ Is it about this setup or Prime Agent itself, such as a rule that was wrong or a
 
 When the user asks for it, when a lesson of an earlier task has the same steps (this is the second time then), or you did them several times in this task. Not for a bug or a feature that will not come back in the same form, and not for what an existing tool does with one command.
 
+In a session you are told when steps came back: `[steps that came back]` before the output of a cell, and a step of `next_step.py`. Save the script then, before you repeat them once more, or say in one sentence why none fits. Going on without a word is no answer.
+
+### Where a script goes
+
+Ask who needs it. Do this first, because it decides the rest:
+
+| Who needs it | Where it goes |
+| --- | --- |
+| **Only this project**: it knows the project's services, files, data or release | Into the project, when you may change it: where it keeps its scripts, or `scripts/`; in a language that the project uses already; with a test that the project's checks run, and one line in `ENVIRONMENT.md` that says when to use it. It is reviewed and committed with the task, and everybody who works on the project has it. |
+| **Other projects of this user too** | Into the user's library, as below. It stays on this computer. |
+| **Every user of this setup**: it helps with any project, and names no service, tool or habit that only this user has | Into the library too. It is also an idea for the maintainers of the setup, who alone can give it to everybody: save a lesson with `path="prime-agent-setup"` that names the script, what it does and how often the steps came back, and say in the final answer that the user can pass it on. |
+
+Is a part of it general and a part only for this project? The general part goes into the library and takes the rest as parameters; the project keeps the command with its values.
+
+Does the project itself make something that others install, such as a tool, a template or a setup? Then a script can be for the people who maintain the project or for those who install it. Its `AGENTS.md` says where each of the two belongs; otherwise its folders do.
+
+### Write it for the library
+
 1. Write three files in `~/.prime/agent/skills/<name>/`. The name says what it does: lowercase words with hyphens.
 
    `SKILL.md`:
@@ -82,7 +100,7 @@ After you used a starter, run the new project's own checks. What you had to add 
 
 ## Only for one project
 
-For what only this project needs, use the project's `.prime/agent/skills/<name>/` instead, when project changes are authorized; it is reviewed and committed with the task. Steps without code of their own need only the `SKILL.md`. Commit the whole folder with the `.checked` that `library.py check` writes: without it, nobody who clones the project is offered the script.
+The project's own scripts (see Where a script goes) are enough when the command alone says what to do. Does a later agent also need to know when to use it, what to decide or how to check the result? Then make it a skill of the project: the files above in the project's `.prime/agent/skills/<name>/` instead, when project changes are authorized; it is reviewed and committed with the task. Steps without code of their own need only the `SKILL.md`. Commit the whole folder with the `.checked` that `library.py check` writes: without it, nobody who clones the project is offered the script.
 
 ## Limits
 

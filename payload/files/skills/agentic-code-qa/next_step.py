@@ -38,6 +38,7 @@ GUARD = runpy.run_path(
 LIBRARY = runpy.run_path(str(HERE.parent / "script-library" / "library.py"))
 SCAN = runpy.run_path(str(HERE / "repo_scan.py"))
 DRIFT_SCRIPT = HERE / "project_drift.py"
+REPEATS_SCRIPT = HERE.parent / "answer-first" / "src" / "answer_first" / "repeats.py"
 HOSTED_SCRIPT = HERE.parent / "version-control-workflows" / "hosted_ci.py"
 Problem = (CONTRACT["ContractError"], GUARD["GuardError"], OSError)
 
@@ -79,6 +80,7 @@ SHOWN_PLACES = 8  # of the documentation
 SHOWN_TITLE = 80  # characters
 SHOWN_EARLIER = 3  # tasks like this one
 SHOWN_WEAKER = 15  # places where a change can make the checks weaker
+SHOWN_REPEATED = 3  # steps that came back
 REPEATED = 3
 AT_MOST = f"at most {CONTRACT['TEXT_MAX']} characters"  # what contract.py stores
 ONE_LINE = f"one line, at most {GUARD['TEXT_MAX']} characters"  # and commit_guard.py
@@ -1174,12 +1176,37 @@ def _lessons() -> list[dict[str, Any]]:
     return found
 
 
+SCRIPT_PLACE = (
+    "Where a script goes (`script-library` skill, Save a script): does the project's "
+    "AGENTS.md say it? Then there. Otherwise, only this project needs it: into the project, with its own scripts. Other projects can use it: into "
+    "the user's library. Every user of this setup could: there too, and name it in the "
+    "final answer as an idea that the user can pass on to the maintainers."
+)
+
+
+def _repeated(task: Task) -> list[str]:
+    """Name what this session did again and again since the task began."""
+    began = _created(task.report) if task.name else 0
+    steps = runpy.run_path(str(REPEATS_SCRIPT))["in_session"](began)
+    if not steps:
+        return []
+    done = "; ".join(f"{s.times} times {s.name}" for s in steps[:SHOWN_REPEATED])
+    more = len(steps) - SHOWN_REPEATED
+    return [
+        f"These steps came back in this session: {done}"
+        f"{f'; and {more} more' if more > 0 else ''}. Save those that can come back in "
+        "later work as scripts with parameters and a test, now."
+    ]
+
+
 def _came_back_points(task: Task) -> list[str]:
-    """Ask for a script when there is a sign that the steps can have come back: a task
-    like this one, or a lesson, from before. Not when this task saved one already."""
+    """Ask for a script when there is a sign that the steps can have come back: steps
+    that this session did several times, or a task like this one, or a lesson, from
+    before. Not when this task saved one already."""
     if task.name and task.attempt([], _changed_scripts, task):
         return []
-    points = task.attempt([], _came_back, task.state.get("similar") or [])
+    points = task.attempt([], _repeated, task)
+    points += task.attempt([], _came_back, task.state.get("similar") or [])
 
     lessons = task.attempt([], _lessons)
     if any(
@@ -1189,10 +1216,9 @@ def _came_back_points(task: Task) -> list[str]:
         points.append(
             "Did you follow the steps of a lesson in this task, or work out the same "
             "steps more than once? Then they came back: save them now as a script with "
-            "parameters and a test (`script-library` skill, Save a script), for this "
-            "project when only it needs them, else in the library."
+            "parameters and a test."
         )
-    return points
+    return [*points, SCRIPT_PLACE] if points else []
 
 
 def save_script(task: Task) -> Step | None:
@@ -1209,8 +1235,9 @@ def save_script(task: Task) -> Step | None:
         "make a script of steps that came back",
         points,
         [
-            "Nothing came back, or one command of an existing tool does it? Then change "
-            "nothing and go on. This question comes once in a task."
+            "Nothing came back, a script does it already, or one command of an existing "
+            "tool does it? Then change nothing, say so in one sentence, and go on. This "
+            "question comes once in a task."
         ],
     )
 
@@ -1392,8 +1419,8 @@ def _came_back(similar: list[Any]) -> list[str]:
     return [
         f"This task came back: {', '.join(names[:SHOWN_EARLIER])}{more}. Was that other "
         "work? Skip this point. Otherwise a lesson is not enough: make the steps that "
-        "are the same each time a tested script with parameters, in scripts/ when only "
-        "this project needs it, else in the library (`script-library` skill). Does the "
+        "are the same each time a tested script with parameters (`script-library` "
+        "skill, which also says where it goes). Does the "
         "task need several agents or judgment each time, or should it run on a "
         "schedule? Then propose a factory in the final answer, once: only after a yes "
         "you create it (`rlm.harness.create_factory`, guide `rlm.factory.help()`, rules "

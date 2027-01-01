@@ -8,6 +8,9 @@ which says what to do, and the agent sends it again together with its answer. Af
 BLOCKS replies without a text the cells run again, so that a task never hangs on this.
 With a text, the first cell prints the same rule once as a reminder.
 
+It also counts what the cells do and prints a reminder when steps came back that could
+be a script: see repeats.py.
+
 It reads the record of this session only, keeps nothing, sends nothing and writes no
 file. Whatever goes wrong in here, the cell runs as if this did not exist.
 """
@@ -23,6 +26,8 @@ import re
 import sys
 from types import CodeType
 from typing import Any
+
+from answer_first.repeats import Steps, record_of_session
 
 BLOCKS = 2  # replies without a text that are stopped, for each message of the user
 SHOWN = 70  # characters of a message
@@ -80,6 +85,7 @@ class Session:
         self.rows: dict[str, Row] = {}
         self.reply = ""  # the id of the agent's newest reply
         self.cells: list[str] = []  # the code in it
+        self.before: list[str] = []  # the code in earlier ones, until it is counted
 
     def read(self) -> None:
         with self.path.open("rb") as record:
@@ -119,6 +125,7 @@ class Session:
             row.text = _short(text)
         if row.role == "assistant":
             self.reply = name
+            self.before += self.cells
             self.cells = [
                 str((block.get("arguments") or {}).get("code")).strip()
                 for block in message.get("content") or []
@@ -155,6 +162,7 @@ class Gate:
         self.cell = 0  # the last one that began: its second part always runs
         self.stopped: dict[str, set[str]] = {}  # message: the replies stopped for it
         self.reminded = ""  # the last message with a reminder
+        self.steps: Steps | None = None
 
     def check(self, cell: int, code: str) -> str | None:
         """Return a reminder to print, or None; raise AnswerFirst to stop the cell."""
@@ -166,6 +174,19 @@ class Gate:
             return None
         if code.strip() not in self.session.cells:  # a cell of Prime Agent itself
             return None
+        said = (self._unanswered(), self._came_back(code))
+        return "\n".join(text for text in said if text) or None
+
+    def _came_back(self, code: str) -> str | None:
+        """Count the steps of this cell, and at first those of the session so far."""
+        if self.steps is None:
+            self.steps = Steps()
+            for earlier in self.session.before:
+                self.steps.add(earlier)
+        self.session.before.clear()
+        return self.steps.remind(code)
+
+    def _unanswered(self) -> str | None:
         messages, answered, stepped = self.session.waiting()
         if not messages:
             return None
@@ -210,17 +231,6 @@ def _hook(event: str, arguments: tuple[Any, ...]) -> None:
         raise
     except Exception:  # a fault in here must never stop the agent
         return
-
-
-def record_of_session() -> Path | None:
-    """Where Prime Agent writes the session of this kernel."""
-    name = os.environ.get("RLM_SESSION_ID")
-    if not name:
-        return None
-    if folder := os.environ.get("PRIME_AGENT_SESSION_DIR"):
-        return Path(folder) / f"{name}.jsonl"
-    agent = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR") or "~/.prime/agent"
-    return Path(agent).expanduser() / "sessions" / f"{name}.jsonl"
 
 
 def start() -> bool:

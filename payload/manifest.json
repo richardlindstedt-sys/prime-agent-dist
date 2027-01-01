@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "6ee55f7ea3069c36dd7c3704ab1f2b5390c643db0b6036e7061246408c59b888",
+      "sha256": "280e0b4a3fb60fc6a25f3877a3c6242c53c6626608630b8abb25626cac2e2073",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -267,13 +267,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "a045d279293e424caddd31795f71b17d1b80db439f31f24a6886cdfe53d9b88b",
+      "sha256": "dff56e521355f35611f6d819004ec9ee56bd62353365aff33f122d9d1dea90ad",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "5db14f0106beedad568fb0b399105e590659a0161742666833c7e9d42234cf51",
+      "sha256": "653fe745c0e8eaf43ebbc2b0887f6480598be9b1e0d2b6dd38a843b0b288040e",
       "source": "project-authored"
     },
     {
@@ -395,7 +395,7 @@
     {
       "path": "files/skills/answer-first/SKILL.md",
       "role": "source",
-      "sha256": "7d331f2864bac40f612d37d7462821834c713537822390713d235ebd0276fed8",
+      "sha256": "6aac1a8b5a56662d8b1c47c38f60bd5557a3cc2f6a0c1164f3d758c52a4a6bf6",
       "source": "project-authored"
     },
     {
@@ -413,13 +413,25 @@
     {
       "path": "files/skills/answer-first/src/answer_first/gate.py",
       "role": "source",
-      "sha256": "0f0b53e546bc49268cfc3276a0abc1972fda8e54b10ba2883a7ce7c4d838840b",
+      "sha256": "2e6ac2c25f3f1512c2ff2b34fdfa825ead93c7b97715c5b2c64ca4abec0dece8",
       "source": "project-authored"
     },
     {
       "path": "files/skills/answer-first/src/answer_first/test_gate.py",
       "role": "source",
-      "sha256": "1ed0361f9bb7aaaa87cda3b6e2b447ae1e88d158f974546590cbc659e3719807",
+      "sha256": "d2b71ff4abfb43c11641250e4ca37db3ec281a5959abfde8a682341dce1f2d26",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/src/answer_first/repeats.py",
+      "role": "source",
+      "sha256": "7e141f7b64afaeb60b67943e78f157aaf6f81cdb0304890be6204e4895f60f44",
+      "source": "project-authored"
+    },
+    {
+      "path": "files/skills/answer-first/src/answer_first/test_repeats.py",
+      "role": "source",
+      "sha256": "e33aa36e7565615e0cec0b8d1f03b4adb02fb3357ed1a6e3654e2c1b2f9b238a",
       "source": "project-authored"
     },
     {
@@ -461,7 +473,7 @@
     {
       "path": "files/skills/script-library/SKILL.md",
       "role": "source",
-      "sha256": "153d8ae8218662d012663383c903f2a0625de395856123a10d2fb7bb548dd30d",
+      "sha256": "933e5a19a7d2de5ccd2a07fbebd04f36024480deff7be7ead28bb24d6f706b15",
       "source": "project-authored"
     },
     {

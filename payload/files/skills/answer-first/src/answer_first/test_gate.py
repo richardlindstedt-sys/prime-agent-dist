@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import json
 import os
 from pathlib import Path
@@ -12,11 +12,8 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("answer_first_gate", HERE / "gate.py")
-assert SPEC and SPEC.loader
-gate = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = gate
-SPEC.loader.exec_module(gate)
+sys.path.insert(0, str(HERE.parent))
+gate = importlib.import_module("answer_first.gate")
 
 # Runs cells as the kernel of Prime Agent does: one code object for the statements and
 # one for a last expression, both with the cell's name, and the code in linecache.
@@ -272,6 +269,45 @@ class GateTests(unittest.TestCase):
         copy.replace(self.record)
         with self.assertRaises(gate.AnswerFirst):
             self.step()
+
+    BUILD = (
+        "r = await bash('docker compose build web && docker compose up -d web')\n"
+        "print({})"
+    )
+
+    def test_steps_that_came_back_get_a_reminder(self) -> None:
+        self.user("Build the map.")
+        said = [self.step(code=self.BUILD.format(number)) for number in range(5)]
+        self.assertEqual(
+            [bool(text) for text in said], [False, False, True, False, False]
+        )
+        self.assertIn("`docker compose build`, `docker compose up`", said[2])
+
+    def test_a_continued_session_goes_on_counting(self) -> None:
+        self.user("Build the map.")
+        for number in range(2):
+            self.step(code=self.BUILD.format(number))
+        self.gate = gate.Gate(gate.Session(self.record))
+        self.assertIn("3 times", self.step(code=self.BUILD.format(3)) or "")
+
+    def test_a_stopped_step_does_not_count(self) -> None:
+        self.user("Build the map.")
+        for number in range(2):
+            self.step(code=self.BUILD.format(number))
+        self.user("Why is the sea grey?")
+        with self.assertRaises(gate.AnswerFirst):
+            self.step(code=self.BUILD.format(3))
+        said = self.step("It is the colour of the chart.", self.BUILD.format(3)) or ""
+        self.assertIn("3 times", said)
+
+    def test_both_reminders_fit_into_one_step(self) -> None:
+        self.user("Build the map.")
+        for number in range(2):
+            self.step(code=self.BUILD.format(number))
+        self.user("Why is the sea grey?")
+        said = self.step("It is the colour of the chart.", self.BUILD.format(3)) or ""
+        self.assertIn("Why is the sea grey?", said)
+        self.assertIn("3 times", said)
 
     def kernel(self, *codes: str, restored: bool = False, **variables: str) -> str:
         """Run cells in a Python of their own, where the hook may stay."""
