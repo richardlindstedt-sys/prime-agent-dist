@@ -255,7 +255,8 @@ A saved session is deleted together with its subagent transcripts, artifacts and
 caches when its project folder is gone. There is no backup, and the output names
 each folder. A renamed or moved project, or one whose parent folder was renamed,
 counts as gone too. To keep its histories, make a link at the old path before you
-run setup, for example `ln -s ~/Code/app ~/Projects/app`.
+run setup, for example `ln -s ~/Code/app ~/Projects/app`. While setup cleans, it shows
+what it is at and how far it is, such as `temporary folders 41 of 169`.
 
 The cleaner keeps a session when:
 

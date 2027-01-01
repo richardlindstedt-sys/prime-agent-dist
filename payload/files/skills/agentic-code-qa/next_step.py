@@ -438,7 +438,9 @@ def _research(new: bool) -> str:
         "version or a service, also when you feel sure (`ENGINEERING.md`, Research before "
         f"advice). {undecided}The documentation sources come first, then the web: "
         f"`{SEARCH_CALL}`. A query never holds private code, names or data, nor what is "
-        "special about the user's idea. Keep what you found with link and date for the "
+        "special about the user's idea. Does the search fail? `ENGINEERING.md`, Web search "
+        "and pages, has other ways; without any, go on and say that the web was not "
+        "searched. Keep what you found with link and date for the "
         "plan, the question and the `decisions` of the contract. Leave it out for what "
         "the user, the project or its rules decided already, for a small change whose "
         "method is fixed, when the user forbids outside services and when the work is "
@@ -514,14 +516,14 @@ def needs_contract(task: Task, files: list[str]) -> Step:
             "together\"`, which you prove with the project's checks."
         ]
         return Step("merge", "finish the open merge", do)
+    new = _new_project(task.root, task.repo.is_git)
     do = [
         f"Code is changed: {code}. Did this task change it? Then it needs a contract; "
         "name the one that it has with --contract, or do the next points. If not, "
         "leave it alone, say in the final answer that it was already changed, and "
         "finish without a contract.",
-        *_goal_and_contract(
-            task.until, "<slug>", _new_project(task.root, task.repo.is_git)
-        ),
+        *([_research(True)] if new else []),
+        *_goal_and_contract(task.until, "<slug>", new),
     ]
     return Step("start", "changed code needs a contract", do)
 

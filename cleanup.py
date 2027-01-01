@@ -180,6 +180,7 @@ TEMPORARY = re.compile(
 )
 # A folder gets this name right before the cleaner deletes it.
 DELETING = ".prime-deleting-"
+PROGRESS = None  # the file of --progress
 # What a killed offline kernel step left, with its process number.
 KERNEL_TEMPORARY = re.compile(
     r"kernel-venv\.(?:candidate|old)-setup-([0-9]{1,7})"
@@ -1457,6 +1458,14 @@ def opened(path):
         os.close(fd)
 
 
+def working_on(what, number=0, total=0):
+    """Say in the file of --progress what is cleaned now; no error there stops it."""
+    if PROGRESS is None:
+        return
+    with contextlib.suppress(OSError), open(PROGRESS, "w", encoding="ascii") as file:
+        file.write(f"{what} {number} of {total}\n" if total else f"{what}\n")
+
+
 def note(result, label, size):
     count, total = result["gone"].get(label, (0, 0))
     result["gone"][label] = (count + 1, total + size)
@@ -1468,14 +1477,23 @@ def sweep(top, label, wanted, reason_to_stay, result, delete):
     Each one gets another name first. Without that, the next run could not recognize
     what is left of it when this one is interrupted.
     """
-    for name in sorted(os.listdir(top)):
+    names = [
+        name
+        for name in sorted(os.listdir(top))
+        if name.startswith(DELETING) or wanted(name)
+    ]
+    for number, name in enumerate(names, 1):
         begun = name.startswith(DELETING)
+        # Deleting those before it can take minutes: is this one still wanted?
         if not begun and not wanted(name):
             continue
+        working_on(label, number, len(names))
         try:
             folder = owned_dir(top, name)
         except INPUT_ERRORS:
             continue  # a link, or it belongs to somebody else
+        if folder is None:
+            continue  # gone since the line above
         try:
             reason = None if begun else reason_to_stay(folder)
             size = tree_size(folder)
@@ -1514,7 +1532,10 @@ def clean_docs(root, cache, result, delete):
 
 
 def older(top, name, days):
-    info = os.stat(name, dir_fd=top, follow_symlinks=False)
+    try:
+        info = os.stat(name, dir_fd=top, follow_symlinks=False)
+    except FileNotFoundError:
+        return False  # somebody else removed it meanwhile
     return info.st_mtime < time.time() - days * DAY
 
 
@@ -2284,6 +2305,7 @@ def clean_leftovers(root_path, home, tmp, *, delete=False, stopped=True):
         )
     try:
         for label, step in steps.items():
+            working_on(label)
             try:
                 step()
             except FileNotFoundError:
@@ -2464,10 +2486,10 @@ def cleanup(root_path, *, delete=False, only=None):
             return counts
         try:
             names = sorted(os.listdir(sessions))
-            for name in names:
-                if not name.endswith(".jsonl"):
-                    continue
+            saved = [name for name in names if name.endswith(".jsonl")]
+            for name in saved:
                 counts["scanned"] += 1
+                working_on("sessions", counts["scanned"], len(saved))
                 try:
                     reason, candidate = inspect(root, root_path, sessions, name)
                     if reason is None:
@@ -2527,7 +2549,12 @@ def main(argv=None):
     parser.add_argument(
         "--prime-agent", help="absolute path to the selected Prime Agent executable"
     )
+    parser.add_argument(
+        "--progress", help="file that always says what is cleaned now, for setup.sh"
+    )
     args = parser.parse_args(argv)
+    global PROGRESS
+    PROGRESS = args.progress
     stopped = True
     try:
         if args.prime_agent is not None and normalize_root(args.prime_agent) == "/":

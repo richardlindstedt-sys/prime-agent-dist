@@ -818,6 +818,9 @@ class StepTests(StepBase):
         self.assertIn('"query": "<general words for this kind of ', research)
         self.assertIn("never holds private code, names or data, nor what is", research)
         self.assertIn("forbids outside services and when the work is off", research)
+        self.assertIn(
+            "Does the search fail? `ENGINEERING.md`, Web search and", research
+        )
         self.assertIn("what you found", old[order(old)[3]])
         # tests/test_agent_scenarios.py compares both with the guide.
         self.assertIn('`await mcp.call_tool("duckduckgo", "search", {', research)
@@ -829,6 +832,12 @@ class StepTests(StepBase):
         self.assertIn("No source code is committed here", new[order(new)[1]])
         scaffold = next(text for text in new if "pipeline.py setup`" in text)
         self.assertIn("what you looked up", scaffold)
+        # Code without a contract there: the same research, before the contract.
+        self.write("app.py", "VALUE = 1\n")
+        late = self.step("--no-contract")
+        self.assertEqual(late["title"], "changed code needs a contract")
+        self.assertEqual(late["do"][1], new[order(new)[1]])
+        self.assertIn("what you looked up", late["do"][3])
 
     def test_a_new_clone_gets_one_message_after_the_research(self) -> None:
         self.write("ENVIRONMENT.md", "Once after cloning: `./setup`\n")

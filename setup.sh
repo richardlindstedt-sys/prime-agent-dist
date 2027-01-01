@@ -27,12 +27,16 @@ pause() {
     read -r -t "$1" _ <> <(:) || :
 }
 
+# Shows the label, and behind it what the step last wrote into $work/progress.
 spinner() {
-    local frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) i=0
+    local frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) i=0 line state=
     trap 'exit 0' TERM
     printf '\e[?25l' >&2
     while :; do
-        printf '\r%s %s' "${frames[i++ % ${#frames[@]}]}" "$1" >&2
+        # No whole line there? The step is just writing it, or it writes none.
+        ! IFS= read -r line 2>/dev/null <"$work/progress" || state=": $line"
+        # Cut off a line that is too long: \r cannot go back over a wrapped one.
+        printf '\r\e[?7l%s %s%s\e[K\e[?7h' "${frames[i++ % ${#frames[@]}]}" "$1" "$state" >&2
         pause 0.1
     done
 }
@@ -42,13 +46,14 @@ stop_spinner() {
     kill "$spinner_pid" 2>/dev/null
     wait "$spinner_pid" 2>/dev/null
     spinner_pid=
-    printf '\r\e[K\e[?25h' >&2
+    printf '\r\e[K\e[?7h\e[?25h' >&2
 }
 
 # Runs a non-interactive step behind a spinner and keeps its output in $work.
 spin() {
     local label=$1 code
     shift
+    : >"$work/progress"
     spinner "$label" &
     spinner_pid=$!
     ( "$@" ) </dev/null >"$work/out" 2>"$work/err"
@@ -576,7 +581,7 @@ if has_browser || [[ -n $offline ]]; then
         step_output
     fi
 fi
-spin 'Cleaning old histories' "$python" -I -B "$HOME/.local/bin/prime-agent-clean" --yes --agent-dir "$HOME/.prime/agent" --prime-agent "$prime_agent" && cleaned=1 || cleaned=
+spin 'Cleaning old histories' "$python" -I -B "$HOME/.local/bin/prime-agent-clean" --yes --agent-dir "$HOME/.prime/agent" --prime-agent "$prime_agent" --progress "$work/progress" && cleaned=1 || cleaned=
 cleaner_output=$(<"$work/out")
 removed_pattern='(^|; )deleted: ([0-9]+);( freed: ([0-9.]+ MB);)?'
 if [[ -z $cleaned ]]; then

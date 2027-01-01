@@ -41,7 +41,7 @@
     {
       "derived": true,
       "path": "harness/subagent/qa-correctness-and-tests.json",
-      "sha256": "3c1a40ddb4fb5e491cee3bee0c350aa41c78e158691d1662c3681ad5bbbeb048",
+      "sha256": "912fc0d75459aed8c3aba73b8690ba049d352474785c361c72e7707d4d885b16",
       "source_content_sha256": "99bf2c5e51866460c5847647f46b38b9ce574e363d02e7c9517b7c56cd9337a5",
       "source_fields_sha256": "a2c4f6ba99f4ae4da68f96b66f550b9eff5170fa8c1d61c5f0579f126d8dbf20",
       "source_id": "qa-correctness-and-tests",
@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "71102c0994fdd28ff4f7e437580cb9c7bdf69114d8bb1ef214b7570e6b0cac01",
+      "sha256": "222a7d332d19bce0949bb94bfd8928088240b8c7e6a5d4d1154b004c1ca42207",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -267,13 +267,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "25f7952ec4f98a657bfbe4bc5364005641ea89c9b9da57fa90820136d384e149",
+      "sha256": "b5f289b9e64ca3cf4e85c43f4791709d9d35f8043bccab20a851fc667e60ca1a",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "d40f77ac4ae6308b8217215447f39b8f5e4619ec42e13cfccb2874a33bf96f25",
+      "sha256": "3729e2841a55e8465aff296044bd97b4b070b06060e235a8a17707815de34bee",
       "source": "project-authored"
     },
     {
