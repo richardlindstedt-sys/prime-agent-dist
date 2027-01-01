@@ -183,6 +183,9 @@ WORDS_AROUND_REVIEW = set(
 CHECK_CRITERION = "the project's check command passes with --full"
 PROOF_CRITERION = "pipeline.py prove says that the checks stop every planted mistake"
 PACKAGES_CRITERION = "supply_chain.py --worktree finds nothing in the changed packages"
+# What `new` adds in a takeover, and the only command that proves it.
+TAKEOVER_CRITERION = "repo_scan.py --takeover names nothing that has another form"
+TAKEOVER_SCAN = "python3 ~/.prime/agent/skills/agentic-code-qa/repo_scan.py --takeover"
 # With `Wanted: hosted CI`, the run on GitHub replaces the local full check before a push.
 HOSTED_CRITERION = "the hosted CI run of the pushed commit passes"
 HOSTED_SCRIPT = (
@@ -192,6 +195,34 @@ HOSTED_WAIT = (
     "python3 ~/.prime/agent/skills/version-control-workflows/hosted_ci.py wait {}"
 )
 TAKEOVER_RE = re.compile(r"repo_scan\.py\S*\s+--takeover\b")
+# How a task is called that is a takeover, when its plan does not say so. Only clear
+# words: another task must not lose the checks of its project, and "account takeover",
+# "take over the project settings" or "use Prime Agent to fix it" are other tasks.
+_ENDS = (
+    r"(?= ?$| ?[^\w' ]| (?:and|as|by|completely|for|from|fully|here|in|into|now|ready|so"
+    r"|to|using|with)\b)"
+)
+_PROJECT = (
+    r"(?:(?:current|entire|existing|legacy|my|of|old|our|the|this|whole|your) )*"
+    rf"(?:project|repo|repository|code ?base){_ENDS}"
+)
+TAKEOVER_TASK_RE = re.compile(
+    rf"^(?:the )?takeover$|\btakeover (?:of )?{_PROJECT}"
+    rf"|\b(?:project|repo|repository|code ?base) takeover{_ENDS}"
+    rf"|\b(?:take|taking|took) ?over {_PROJECT}|\btake (?:this|the|our|my) "
+    rf"(?:project|repo|repository|code ?base) over{_ENDS}"
+    r"|\b(?:adapt|align|change|clean up|convert|make|migrate|move|port|prepare|switch"
+    rf"|transform) (?:{_PROJECT}.{{0,80}}|(?:(?:it|everything|this) )?(?:for|to|with) )"
+    rf"\bprime agent{_ENDS}"
+    rf"|\b(?:adopt|introduce|set up|start using|use) prime agent (?:here\b|(?:for|in|on"
+    rf"|with) {_PROJECT})",
+    re.IGNORECASE,
+)
+# Words before it that turn it around: "do not convert ...", "document how to use ...".
+NO_TAKEOVER_RE = re.compile(
+    r"\b(?:against|describe|document|don't|explain|never|no|not|prevent)\b",
+    re.IGNORECASE,
+)
 PACKAGES_RE = re.compile(
     rf"supply_chain\.py\S*\s+--worktree\b|{re.escape(PACKAGES_CRITERION)}"
 )
@@ -224,6 +255,7 @@ AUTOMATIC_TEXTS = (
     GATE_CRITERION.partition("{")[0],
     ENVIRONMENT_CRITERION,
     ENVIRONMENT_AGENTS_CRITERION,
+    TAKEOVER_CRITERION,
     CHECK_CRITERION,
     PROOF_CRITERION,
     PACKAGES_CRITERION,
@@ -983,11 +1015,17 @@ def render_report(
             "uncommitted changes do not count."
         )
     if takeover := takeover_criterion(contract):
+        (text,) = (c["text"] for c in contract["criteria"] if c["id"] == takeover)
         lines.append(
             f"Takeover: {takeover} names `repo_scan.py --takeover`, so the checks of the "
             "project have to be proven as in a takeover, also in a later task. Is this "
-            "no takeover? Then say it in other words: "
-            f'`contract.py edit {PurePosixPath(rel).stem} {takeover} --text "..."`.'
+            "no takeover? Then "
+            + (
+                f"{_without_takeover(rel)}."
+                if text == TAKEOVER_CRITERION
+                else "say it in other words: "
+                f'`contract.py edit {PurePosixPath(rel).stem} {takeover} --text "..."`.'
+            )
         )
     lines += _plan_lines(contract)
     lines += ["", "| ID | Status | Criterion | Evidence |", "| --- | --- | --- | --- |"]
@@ -1146,15 +1184,41 @@ def _names_command(criterion: dict[str, Any], commands: list[str]) -> bool:
     return False
 
 
+def _names_takeover(planned: list[dict[str, Any]]) -> bool:
+    texts = (f"{c['text']} {c.get('check', '')}" for c in planned)
+    return any(map(TAKEOVER_RE.search, texts))
+
+
+def _called_takeover(repo: Repo, words: list[str], warnings: list[str]) -> bool:
+    """Whether the task is called a takeover and the scan still finds what does not have
+    the form of this setup, so that a plan without that criterion forgot it."""
+    called = (re.sub(r"[\s_-]+", " ", text).strip() for text in words)
+    found = filter(None, map(TAKEOVER_TASK_RE.search, called))
+    if all(NO_TAKEOVER_RE.search(match.string[: match.start()]) for match in found):
+        return False
+    try:
+        return bool(_load(SCAN_SCRIPT)["scan"](repo.root, False, True)["not_ours"])
+    except (Exception, SystemExit) as exc:  # a broken helper must not stop the task
+        warnings.append(
+            f"warning: cannot tell whether this task is a takeover: {_broken(exc)}. Is it "
+            "one? Then create the contract with --takeover"
+        )
+        return False
+
+
+def _without_takeover(rel: str) -> str:
+    return (
+        f"delete `{rel}` and create it again with the same `contract.py new` and "
+        "`--no-takeover`"
+    )
+
+
 def gate_criteria(
-    repo: Repo, planned: list[dict[str, Any]]
+    repo: Repo, planned: list[dict[str, Any]], takeover: bool
 ) -> tuple[list[str], list[str]]:
     """Return a criterion for the project's own checks, if needed, and messages."""
-    if any("gate" in _for(criterion) for criterion in planned):
-        return [], []
     # A takeover replaces the old commands, and `report` asks for the new ones.
-    texts = (f"{c['text']} {c.get('check', '')}" for c in planned)
-    if any(map(TAKEOVER_RE.search, texts)):
+    if takeover or any("gate" in _for(criterion) for criterion in planned):
         return [], []
     try:
         commands, shown = project_checks(repo)
@@ -1196,14 +1260,11 @@ def hosted_criteria(repo: Repo, pushes: bool, warnings: list[str]) -> list[str]:
     return []
 
 
-def starts_project(
-    repo: Repo, planned: list[dict[str, Any]], warnings: list[str]
-) -> bool:
+def starts_project(repo: Repo, takeover: bool, warnings: list[str]) -> bool:
     """Whether the task starts the project or takes it over."""
-    texts = (f"{c['text']} {c.get('check', '')}" for c in planned)
     if not repo.is_git or not DRIFT_SCRIPT.is_file():
         return False
-    if any(map(TAKEOVER_RE.search, texts)):
+    if takeover:
         return True
     try:
         return bool(_load(DRIFT_SCRIPT)["is_new"](repo.root))
@@ -1819,26 +1880,40 @@ def cmd_new(
     issue: str | None,
     docs_start: Path | None,
     pushes: bool = False,
+    takeover: bool | None = None,
 ) -> Result:
     """Create a contract. lists are those of a plan, None for the short form. A task that
-    `pushes` can get a criterion after the commit for hosted CI."""
+    `pushes` can get a criterion after the commit for hosted CI. `takeover` says whether
+    the task is one; None when nobody said it."""
     validate_slug(slug)
+    if takeover and _git(repo.root, "rev-parse", "-q", "--verify", "HEAD").returncode:
+        raise ContractError(
+            "--takeover needs Git with a first commit, which keeps the old files"
+        )
     asked = len(items)
     docs, warnings = docs_criteria(docs_start) if docs_start else ([], [])
     if dated := DATED_SLUG_RE.match(slug):  # the file name gets the date
         slug = slug[dated.end() :]
         warnings.append(f"note: the slug takes no date, the file name has it: {slug}")
-    gate, gate_warnings = gate_criteria(repo, items)
+    named, guessed = _names_takeover(items), False
+    if not named and takeover is None:
+        words = [slug, title, *(lists["request"] if lists else [])]
+        guessed = _called_takeover(repo, words, warnings)
+    takes_over = bool(named or takeover or guessed)
+    gate, gate_warnings = gate_criteria(repo, items, takes_over)
     warnings += gate_warnings
-    starts = starts_project(repo, items, warnings)
+    starts = starts_project(repo, takes_over, warnings)
     # The short form is for small tasks, which need not start the file.
     env = environment_criteria(repo, items, starts) if lists is not None else []
+    forms = [TAKEOVER_CRITERION] if takes_over and not named else []
     proofs = pipeline_criteria(repo, items, starts)
     hosted = hosted_criteria(repo, pushes, warnings)
     for name, texts, after in (
         ("docs", docs, {}),
         ("gate", gate, {}),
         ("environment", env, {}),
+        # Before the checks: what the scan names changes files.
+        ("risk", forms, {}),
         ("gate", hosted, {"after": AFTER_COMMIT}),
         ("gate", proofs, {}),
     ):
@@ -1874,6 +1949,12 @@ def cmd_new(
             except ContractError as exc:
                 warnings.append(f"warning: could not remove finished contracts: {exc}")
         write_contract(repo.contracts_dir / name, contract)
+    if guessed:
+        warnings.append(
+            "note: this task is called a takeover, so it gets the criteria of one: "
+            f"`{TAKEOVER_CRITERION}` is {takeover_criterion(contract)}. Is it no "
+            f"takeover? Then {_without_takeover(_rel(name))}"
+        )
     warnings += _review_warnings(contract["criteria"])
     warnings += _uncovered_warnings(contract, slug) + _similar_note(similar)
     if not repo.is_git:
@@ -1901,9 +1982,8 @@ def cmd_new(
         text += [f"  {path}" for path in pruned]
     if proofs:
         last = [c["id"] for c in contract["criteria"][-len(proofs) :]]
-        text.append(
-            f"{' and '.join(last)} come last: they prove the checks on the final files."
-        )
+        comes = "come last: they prove" if len(last) > 1 else "comes last: it proves"
+        text.append(f"{' and '.join(last)} {comes} the checks on the final files.")
     data = {"ok": True, "path": _rel(name), "warnings": warnings, "contract": contract}
     data["pruned"] = pruned
     data["similar"] = similar
@@ -2779,11 +2859,12 @@ def _reads(
                 f"--reads {glob!r}: give a glob of paths from the root of the "
                 "repository, such as 'docs/*' (* also matches /)"
             )
-    proofs = [c["id"] for c in criteria if _is_gate(c) or c["text"] in PROOF_TEXTS]
+    own = (TAKEOVER_CRITERION, *PROOF_TEXTS)
+    proofs = [c["id"] for c in criteria if _is_gate(c) or c["text"] in own]
     if proofs:
         raise ContractError(
-            f"--reads is not for {', '.join(proofs)}: the project's checks and their "
-            "proofs depend on all files"
+            f"--reads is not for {', '.join(proofs)}: the project's checks, their "
+            "proofs and the scan of a takeover depend on all files"
         )
     run = {"argv": argv, "exit": 0, "folder": folder}
     try:
@@ -3028,7 +3109,7 @@ def _is_code(path: str) -> bool:
 
 def _relevant(run: dict[str, Any], changed: set[str]) -> set[str]:
     """Without the files that a run does not depend on: those that its --reads leave
-    out, the scan of this setup, unless the command names it, and for a proof of the
+    out, the scan of this setup, unless the command is about it, and for a proof of the
     pipeline, which takes long and plants its own mistakes in a copy, all but what
     `outdates_proof` names."""
     if reads := run.get("reads"):
@@ -3037,7 +3118,8 @@ def _relevant(run: dict[str, Any], changed: set[str]) -> set[str]:
             for path in changed
             if path == UNKNOWN_FILES or any(fnmatchcase(path, glob) for glob in reads)
         }
-    if not any("supply_chain" in word for word in run["argv"]):
+    about_it = any("supply_chain" in word for word in run["argv"])
+    if not about_it and not TAKEOVER_RE.search(" ".join(run["argv"])):
         changed = changed - {CHAIN_FILE}
     # A command that also runs other checks depends on more.
     alone = "&&" not in " ".join(run["argv"])
@@ -3049,10 +3131,12 @@ def _relevant(run: dict[str, Any], changed: set[str]) -> set[str]:
 
 def _affects(run: dict[str, Any], changed: set[str]) -> bool:
     """Whether changed files can change the result: code, or what the command names. A
-    check that also reads the documentation runs again before a push."""
+    check that also reads the documentation runs again before a push, except the scan
+    of a takeover, which is about these files."""
     command = " ".join(run["argv"])
     return any(
         not _is_documentation(path)
+        or TAKEOVER_RE.search(command)
         or PurePosixPath(path).name in command
         or "reads" in run  # it said which files it reads
         for path in changed
@@ -3396,6 +3480,40 @@ def proof_gaps(
     return _missing_proofs(*given, judged=judged)
 
 
+def form_gaps(
+    repo: Repo,
+    contract: dict[str, Any],
+    staged: bool,
+    name: str,
+    stored: dict[str, dict[str, Any]],
+    judged: dict[str, set[str]],
+) -> list[str]:
+    """The criterion that `new` adds in a takeover needs a run of the scan itself. The
+    full check says nothing about old forms, so its result does not count for it."""
+    found = [c for c in contract["criteria"] if c["text"] == TAKEOVER_CRITERION]
+    if not repo.is_git or not found or found[0]["status"] not in ("passed", "n/a"):
+        return []
+    if not (_begun(repo, name) or stored) and _commit_of(repo, name):
+        return []  # a finished contract of another clone has no runs here
+    options = ("--takeover",)
+    proof = Proof(
+        TAKEOVER_SCAN,
+        "repo_scan.py",
+        options,
+        TAKEOVER_CRITERION,
+        found[0],
+        lambda _: True,
+    )
+    what = "that nothing has another form any more"
+    otherwise = (
+        "Run it in the root of the project. Does it name something that the user keeps? "
+        "Then ENVIRONMENT.md gets the line that it gives. Is this no takeover? Then "
+        f"{_without_takeover(_rel(name))}"
+    )
+    given = (repo, contract, staged, name, stored, [proof], what, otherwise)
+    return _missing_proofs(*given, judged=judged)
+
+
 def _brings_packages(repo: Repo, path: str, staged: bool) -> bool:
     """Whether a changed file can bring other packages. The version of the project
     itself, its scripts and its description are no packages."""
@@ -3658,6 +3776,8 @@ def change_gaps(
         ask(start, lambda: start_gaps(*given))
         new = gaps[start] is not None
         ask("the change leaves something behind", lambda: drift_gaps(*given))
+    forms = "the scan of the takeover ran"
+    ask(forms, lambda: form_gaps(*given, stored, judged))
     packages, proven = "the scan saw the packages", "the project's checks ran"
     if not gaps.get(start):  # with these gaps nobody can prove the checks yet
         ask(packages, lambda: package_gaps(*given, stored, new, judged))
@@ -3668,7 +3788,7 @@ def change_gaps(
         ask("somebody looked at the interface", lambda: ui_gaps(*given))
     current = "the checks ran on the files as they are"
     ask(current, runs)
-    keys = (start, packages, proven, current)
+    keys = (start, forms, packages, proven, current)
     of_task = [g for key in keys for g in gaps.get(key) or []]
     every = [gap for gaps_of in gaps.values() for gap in gaps_of or []]
     return every, of_task, warnings, found
@@ -4228,6 +4348,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not read the documentation source configuration",
     )
+    new.add_argument(
+        "--takeover",
+        action=argparse.BooleanOptionalAction,
+        help="The task converts an existing project to this setup: adds the criteria for "
+        "the scan, the proof of the checks and the packages",
+    )
     add = sub.add_parser("add", parents=[common], help="Add to a contract")
     add.add_argument("contract", help="Slug, unique suffix, or file name")
     what = add.add_mutually_exclusive_group(required=True)
@@ -4353,7 +4479,15 @@ def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
     if args.source is None:
         items = _short_items(repo, args.criterion)
         return cmd_new(
-            repo, args.slug, args.title, items, None, args.issue, docs_start, pushes
+            repo,
+            args.slug,
+            args.title,
+            items,
+            None,
+            args.issue,
+            docs_start,
+            pushes,
+            args.takeover,
         )
     plan = read_plan(args.source, {"title", "issue", "criteria", *PLAN_LISTS})
     issue = args.issue if args.issue is not None else plan.get("issue")
@@ -4377,6 +4511,7 @@ def _new(repo: Repo, args: argparse.Namespace, start: Path) -> Result:
         issue,
         docs_start,
         pushes,
+        args.takeover,
     )
 
 

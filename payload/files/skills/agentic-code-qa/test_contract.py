@@ -3266,12 +3266,199 @@ class PipelineTests(Base):
             len(self.read(self.repo / self.report("old")["path"])["criteria"]), 2
         )
         takeover = "python3 ~/x/repo_scan.py --takeover finds nothing"
+        args = ("--title", "Demo", "--criterion", "x", "--takeover")
+        (self.repo / "package.json").unlink()
+        said = self.here("new", "no-packages", *args)[1]
+        self.assertIn("c3 comes last: it proves the checks on", said)
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
         self.new("takeover", takeover)
         criteria = self.read(self.repo / self.report("takeover")["path"])["criteria"]
         texts = [c["text"] for c in criteria]
         self.assertEqual(
             texts, [takeover, contract.PROOF_CRITERION, contract.PACKAGES_CRITERION]
         )
+
+    def old_project(self) -> None:
+        """A project with a commit, packages and rules for another agent."""
+        self.write("package.json", '{"dependencies": {"a": "1.0.0"}}\n')
+        self.write("app.py", "x = 1\n")
+        self.write("Makefile", "check:\n\ttrue\n")
+        self.write("CLAUDE.md", "Use tabs.\n")
+        commit_all(self.repo)
+
+    def created(self, slug: str, title: str, *extra: str) -> tuple[list[str], str]:
+        """The texts of a new contract of the short form, and what `new` says."""
+        args = ("new", slug, "--title", title, "--criterion", "the facts moved")
+        code, out, err = self.here(*args, *extra)
+        self.assertEqual(code, 0, err)
+        criteria = self.read(self.repo / self.report(slug)["path"])["criteria"]
+        return [c["text"] for c in criteria], out + err
+
+    TAKES_OVER = (
+        contract.TAKEOVER_CRITERION,
+        contract.PROOF_CRITERION,
+        contract.PACKAGES_CRITERION,
+    )
+
+    def test_new_takeover_adds_the_scan_itself(self):
+        self.old_project()
+        texts, said = self.created("forms", "New forms", "--takeover")
+        self.assertEqual(texts, ["the facts moved", *self.TAKES_OVER])
+        self.assertIn("c3 and c4 come last", said)
+        self.assertNotIn("is called a takeover", said)
+        report = self.report("forms")
+        self.assertEqual(report["takeover"], "c2")
+        self.assertIn("and create it again with the same", report["markdown"])
+        # It shows that the scan is clean, not that the request is met, and only a run
+        # of its own command on all files proves it.
+        scan = (sys.executable, str(contract.SCAN_SCRIPT), "--takeover")
+        code, _, err = self.here("run", "forms", "c2", "--reads", "*.md", "--", *scan)
+        self.assertEqual(code, 1)
+        self.assertIn("--reads is not for c2", err)
+        # A plan says for what each criterion is, and this one is no check command.
+        self.assertEqual(self.plan("new", "plan", PLAN, "--takeover")[0], 0)
+        path = self.repo / self.report("plan")["path"]
+        (scan,) = (
+            c for c in self.read(path)["criteria"] if c["text"] == self.TAKES_OVER[0]
+        )
+        self.assertEqual(scan["for"], "risk")
+        self.assertFalse(contract._is_gate(scan))
+        # One that the plan has already is not added twice.
+        own = "python3 ~/x/repo_scan.py --takeover finds nothing"
+        args = ("--title", "T", "--criterion", own, "--takeover")
+        self.assertEqual(self.here("new", "own", *args)[0], 0)
+        criteria = self.read(self.repo / self.report("own")["path"])["criteria"]
+        self.assertEqual([c["text"] for c in criteria], [own, *self.TAKES_OVER[1:]])
+
+    def test_new_takeover_needs_a_commit_that_keeps_the_old_files(self):
+        self.write("app.py", "x = 1\n")
+        args = ("--title", "T", "--criterion", "x", "--takeover")
+        code, _, err = self.here("new", "forms", *args)
+        self.assertEqual(code, 1)
+        self.assertIn("--takeover needs Git with a first commit", err)
+        self.assertFalse((self.repo / ".prime/agent/contracts").exists())
+
+    def test_a_task_that_is_called_a_takeover_gets_the_scan(self):
+        self.old_project()
+        for slug, title in (
+            ("takeover", "Forms"),
+            ("one", "Take over this project"),
+            ("take-over-the-old-repo", "Forms"),
+            ("two", "Convert the repository to Prime Agent, but not its docs"),
+            ("three", "Use Prime-Agent here"),
+        ):
+            with self.subTest(title=title):
+                texts, said = self.created(slug, title)
+                self.assertEqual(texts, ["the facts moved", *self.TAKES_OVER])
+                self.assertIn("note: this task is called a takeover", said)
+                self.assertIn("is c2. Is it no takeover? Then delete", said)
+        # The request of a plan counts too.
+        plan = {**PLAN, "request": ["align the project with Prime Agent", "b"]}
+        code, _, err = self.plan("new", "plan", plan)
+        self.assertEqual(code, 0, err)
+        self.assertIn("note: this task is called a takeover", err)
+
+    def test_no_takeover_by_its_name_alone(self):
+        self.old_project()
+        for slug, title, extra in (
+            ("one", "Prevent account takeover at the login", ()),
+            ("two", "Take over the project settings from the old app", ()),
+            ("three", "Take over this project", ("--no-takeover",)),
+        ):
+            with self.subTest(title=title):
+                texts, said = self.created(slug, title, *extra)
+                self.assertFalse({*texts} & {*self.TAKES_OVER}, texts)
+                self.assertIn("make check", texts[1])
+                self.assertNotIn("is called a takeover", said)
+        # Nothing is left in another form: then it is another task.
+        broken = {"scan": mock.Mock(side_effect=ValueError("no")), "x": 1}
+        clean = {"scan": mock.Mock(return_value={"not_ours": []})}
+        for scan, warns in ((clean, False), (broken, True)):
+            warnings: list[str] = []
+            with mock.patch.object(contract, "_load", return_value=scan):
+                repo = contract.Repo(self.repo, True)
+                found = contract._called_takeover(repo, ["takeover"], warnings)
+            self.assertFalse(found)
+            self.assertEqual(bool(warnings), warns)
+            scan["scan"].assert_called_once_with(self.repo, False, True)
+        self.assertIn("create the contract with --takeover", warnings[0])
+
+    def test_what_counts_as_a_request_for_a_takeover(self):
+        found = {"scan": mock.Mock(return_value={"not_ours": ["CLAUDE.md"]})}
+        repo = contract.Repo(self.repo, True)
+        for wanted, texts in (
+            (
+                True,
+                (
+                    "Take this project over",
+                    "take over your legacy project",
+                    "Takeover of the whole code base",
+                    "Set up Prime Agent in this project",
+                    "Make this project ready for Prime Agent",
+                    "Port this repo to Prime Agent",
+                    "convert-to-prime-agent",
+                    "Clean up this repository for Prime Agent",
+                ),
+            ),
+            (
+                False,
+                (
+                    "Use Prime Agent to fix the login bug",
+                    "Add a button to take over a project",
+                    "Document how we use Prime Agent in this project",
+                    "Do not convert this to Prime Agent",
+                    "Clean up the prime agent contracts",
+                    "Fix the subdomain takeover finding",
+                    "Prevent a repository takeover",
+                    "take over the project name from package.json",
+                    "Move the project to Python 3.14",
+                    "takeover-screen",
+                ),
+            ),
+        ):
+            for text in texts:
+                with (
+                    self.subTest(text=text),
+                    mock.patch.object(contract, "_load", return_value=found),
+                ):
+                    self.assertEqual(
+                        contract._called_takeover(repo, ["x", text], []), wanted
+                    )
+
+    def test_only_the_scan_itself_proves_that_nothing_has_another_form(self):
+        self.old_project()
+        self.created("forms", "New forms", "--takeover")
+        self.set("forms", "c1", "passed")
+        no_run = "no run proves that nothing has another form any more yet"
+
+        def form_gaps() -> list[str]:
+            gaps = self.report("forms")["gaps"]
+            return [gap for gap in gaps if "has another form any more" in gap]
+
+        self.assertEqual(form_gaps(), [])  # open, which the report says anyway
+        check = (sys.executable, "-c", "import sys; sys.exit(0)")
+        self.ok("--repo", str(self.repo), "run", "forms", "c2", "--", *check)
+        for status in ("", "passed", "n/a"):
+            if status:
+                self.set("forms", "c2", status)
+            with self.subTest(status=status):
+                (gap,) = form_gaps()
+                self.assertTrue(gap.startswith(no_run), gap)
+                self.assertIn(f"run forms c2 -- {contract.TAKEOVER_SCAN}`", gap)
+                self.assertIn("Run it in the root of the project", gap)
+                self.assertIn("and create it again with the same", gap)
+        # The scan itself counts, until a file changes, also one of the documents.
+        scan = self.tmp / "repo_scan.py"
+        scan.write_text("import sys\nsys.exit('--takeover' not in sys.argv)\n")
+        command = (sys.executable, str(scan), "--takeover")
+        self.ok("--repo", str(self.repo), "run", "forms", "c2", "--", *command)
+        self.assertEqual(form_gaps(), [])
+        self.write("CLAUDE.md", "Use spaces.\n")
+        (gap,) = form_gaps()
+        self.assertIn("before these files changed: CLAUDE.md; repeat it", gap)
+        self.assertEqual(self.report("forms")["outdated"][0]["criteria"], ["c2"])
+        self.ok("--repo", str(self.repo), "run", "forms", "--again")
+        self.assertEqual(form_gaps(), [])
 
     def test_only_a_new_project_or_a_takeover_is_asked_for_an_agents_line(self):
         def environment(slug: str) -> str:

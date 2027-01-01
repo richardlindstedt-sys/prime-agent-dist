@@ -419,7 +419,7 @@ def _first_look(root: Path) -> tuple[list[str], dict[str, Any]]:
         do.append(
             "Is the request to use Prime Agent here, or to align, convert or clean up "
             f"this project for it? Then follow {TAKEOVER_FILE} instead of making a plan "
-            "of your own."
+            "of your own, and create the contract with `--takeover`."
         )
     if found["git"] and _not_asked([*agent, *user], found):
         do.append(
@@ -666,6 +666,16 @@ def _gap_points(gaps: list[str]) -> list[str]:
     return [f"{gap}.".replace("`contract.py ", f"`{CONTRACT_CMD} ") for gap in gaps]
 
 
+def _is_takeover_scan(criterion: dict[str, Any]) -> bool:
+    return bool(criterion["text"] == CONTRACT["TAKEOVER_CRITERION"])
+
+
+def _without_scan(task: Task, ids: list[str]) -> list[str]:
+    """Without the scan of a takeover, which no wider check contains."""
+    scans = {c["id"] for c in task.report["criteria"] if _is_takeover_scan(c)}
+    return [i for i in ids if i not in scans]
+
+
 def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
     """The first criterion that is open and does not wait for the user."""
     first = min(criteria, key=_order)
@@ -677,12 +687,14 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
         do[0] += f" (planned check: {first['check']})"
     if first["status"] == "failed":
         mine = f", such as uncommitted changes from before this task in {task.before}"
-        do += [
-            f"It failed: {first['evidence']}. Find the cause and fix that.",
-            "Did the same fail before your change already, for a reason outside it"
-            f"{mine if task.before else ''}? Then do not fix it: run the check without "
-            "those tests and name them in the final answer.",
-        ]
+        do.append(f"It failed: {first['evidence']}. Find the cause and fix that.")
+        # What a takeover finds was there before, and changing that is the task.
+        if not _is_takeover_scan(first):
+            do.append(
+                "Did the same fail before your change already, for a reason outside it"
+                f"{mine if task.before else ''}? Then do not fix it: run the check "
+                "without those tests and name them in the final answer."
+            )
     elif not automatic:
         do.append("Make the change for it, with its test, unless it is there already.")
         if any((task.root / name).is_file() for name in LOOK_MANIFESTS):
@@ -704,10 +716,17 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
                 "that apply first (project-docs skill, section 3).",
             )
         do += _look_first(_sources(task.root))
-    others = [c for c in criteria if c is not first and not _source(c)]
+    others = [
+        c
+        for c in criteria
+        # No other command proves the scan of a takeover, and it proves nothing else.
+        if c is not first
+        and not (_source(c) or _is_takeover_scan(c) or _is_takeover_scan(first))
+    ]
     if any(_order(c)[0] == 2 for c in (first, *others[:1])):
         do += _hook_line(task)
     command = {
+        CONTRACT["TAKEOVER_CRITERION"]: CONTRACT["TAKEOVER_SCAN"],
         CONTRACT["PROOF_CRITERION"]: SCAN["PIPELINE_PROOF"],
         CONTRACT["PACKAGES_CRITERION"]: f"python3 {SCAN['CHAIN']} --worktree",
     }.get(first["text"], "")
@@ -720,7 +739,7 @@ def prove(task: Task, criteria: list[dict[str, Any]]) -> Step:
     command = command or "<command>"
     alone = f"`{CONTRACT_CMD} run {task.slug} {first['id']} -- {command}`"
     proof = f"Prove it: {alone}."
-    if is_gate and (old := _outdated(task)):
+    if is_gate and (old := _without_scan(task, _outdated(task))):
         names = ",".join([first["id"], *old])
         proof = (
             f"Files changed after the check of {', '.join(old)}. Does the command that "
@@ -866,7 +885,11 @@ def contract_step(task: Task) -> Step | None:
         # What changes files comes before the checks that read all of them.
         following = min(todo, key=_order)
         proofs = CONTRACT["PROOF_TEXTS"]
-        if following["text"] in proofs or CONTRACT["_is_gate"](following):
+        if (
+            following["text"] in proofs
+            or CONTRACT["_is_gate"](following)
+            or _is_takeover_scan(following)
+        ):
             if changes := [gap for gap in gaps if not _asks_a_run(gap)]:
                 return _cover(task, changes)
         # So does a script that the project gets. Without Git no state is kept, so that
@@ -902,9 +925,10 @@ def _repeat(task: Task, outdated: list[str]) -> Step:
     if not wide and task.attempt(False, _own_check, task.root):
         # It passed on these files, so it answers at once for the others.
         wide = next((c["id"] for c in gates if c["status"] == "passed"), "")
-    if len({*outdated, wide} - {""}) > 1:
+    together = _without_scan(task, outdated)
+    if len({*together, wide} - {""}) > 1:
         command = (wide and task.attempt("", _gate_command, task)) or "<command>"
-        ids = ",".join(dict.fromkeys([wide or outdated[0], *outdated]))
+        ids = ",".join(dict.fromkeys([wide or together[0], *together]))
         which = f"the check of {wide}" if wide else "one of their checks"
         do.append(
             f"Does {which} contain the others, as a full check does? Then only that one, "
@@ -1841,7 +1865,9 @@ def final(title: str, data: dict[str, Any], task: Task) -> Step:
             "what only concerns this project goes into the final answer."
         ]
     else:
-        do = [*_came_back_points(task), keep_line()]
+        # The step before the review asked it already, in a project with Git.
+        asked = task.state.get("script")
+        do = [*([] if asked else _came_back_points(task)), keep_line()]
     do[:0] = _still_open(task, data.get("commit", ""))
     do.append(
         "Is a cell of yours still running in the background? Let it end first, because "

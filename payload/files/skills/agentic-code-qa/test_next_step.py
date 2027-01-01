@@ -863,6 +863,37 @@ class StepTests(StepBase):
         with mock.patch.object(next_step, "_needs", return_value=found):
             self.assertIn("Do meanwhile", next_step.arrive(self.repo, False).do[0])
 
+    def test_a_takeover_ends_with_the_scan_that_finds_nothing(self) -> None:
+        self.write("ENVIRONMENT.md", "# Environment\n")
+        self.sh("git add ENVIRONMENT.md")
+        check = {"for": "gate", "text": "scripts/check --full", "check": "it"}
+        facts = {"for": "r1", "text": "the facts moved", "check": "compare"}
+        plan = {"title": "T", "request": ["new forms"], "criteria": [facts, check]}
+        (self.tmp / "plan.json").write_text(json.dumps(plan))
+        args = ["--from", str(self.tmp / "plan.json"), "--takeover"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = next_step.CONTRACT["main"](
+                ["--repo", str(self.repo), "new", "task", *args]
+            )
+        self.assertEqual(code, 0)
+        first = self.step()
+        self.assertIn("the facts moved", first["do"][0])
+        # No wider check contains the scan, so no step names them together.
+        self.assertNotIn("repo_scan.py --takeover", "\n".join(first["do"]))
+        self.set("c1", "passed")
+        # It comes before the full check, because what it names changes files.
+        step = self.step()
+        self.assertIn(next_step.CONTRACT["TAKEOVER_CRITERION"], step["do"][0])
+        scan = f"run task c3 -- {next_step.SCAN_CMD} --takeover`"
+        self.assertIn(scan, step["do"][1])
+        self.assertNotIn("Also open", "\n".join(step["do"]))
+        # What it finds was there before the task, and is the task.
+        self.set("c3", "failed", "CLAUDE.md: for another agent")
+        said = "\n".join(self.step()["do"])
+        self.assertIn("It failed: CLAUDE.md: for another agent. Find", said)
+        self.assertIn(scan, said)
+        self.assertNotIn("fail before your change", said)
+
     def test_a_new_clone_asks_once_for_what_it_needs(self) -> None:
         look = lambda *more: self.step("--arrive", *more)  # noqa: E731
         self.write(".pre-commit-config.yaml", "repos: []\n")
@@ -876,6 +907,7 @@ class StepTests(StepBase):
         # Also without the offer, because the user can ask for it in other words.
         self.assertIn("Is the request to use Prime Agent here, or to align", start)
         self.assertIn("Then follow ~/.prime/agent/prompts/takeover.md instead", start)
+        self.assertIn("create the contract with `--takeover`", start)
         self.assertFalse((self.repo / ".git/prime-agent-next").exists())
         self.assertEqual(look("asked")["step"], "ready")
         self.assertIn("(1) the project's Git hook is off", look()["do"][0])
@@ -1072,6 +1104,17 @@ class StepTests(StepBase):
             f"{SKILLS}/agentic-code-qa/contract.py set fourth c1 passed --evidence x"
         )
         self.assertEqual(self.step("--contract", "fourth")["step"], "record")
+
+    def test_the_script_question_does_not_come_again_at_the_end(self) -> None:
+        self.lessons({})
+        self.assertIn("NEXT STEP: make a script of steps", self.finished("once"))
+        # Without the step that asks for the lessons, the end asks for them.
+        self.judge(self.record("--worktree"), "approved")
+        done = self.step("--contract", "once")
+        self.assertEqual(done["step"], "done")
+        said = "\n".join(done["do"])
+        self.assertIn("Keep what others will need", said)
+        self.assertNotIn("Did you follow the steps of a lesson", said)
 
     def test_the_script_step_comes_before_a_commit_and_without_a_contract(self) -> None:
         self.lessons({})

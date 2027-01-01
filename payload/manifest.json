@@ -248,32 +248,32 @@
       "derived": true,
       "path": "files/skills/agentic-code-qa/SKILL.md",
       "role": "source",
-      "sha256": "a0f13e87b4e26c274f922ba07fe213deb8595812b48fb4a98687222272b3ca51",
+      "sha256": "0fc3684db8843b523b732995629c4d0f940ad5a898cc9e7676deb7466fc955b1",
       "source": "~/.prime/agent/skills/agentic-code-qa/SKILL.md",
       "source_sha256": "a3a14500fc91c103375f79a019b4b42800ad7cce78191fc067a3c946c581a135"
     },
     {
       "path": "files/skills/agentic-code-qa/contract.py",
       "role": "source",
-      "sha256": "d51050b9612b8d47539ba833ddc40197365d566ba3d712fb80201e9671ede9f8",
+      "sha256": "7a12f49df8357cff8ff93e1cd7a654bdd0958bd9d55697faecbe9696507dd0d8",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_contract.py",
       "role": "source",
-      "sha256": "6f456247a25eeeaacd2863a0caadfa0ab4a841dc445fdc9a9fa87492dfb6b63c",
+      "sha256": "03505a47a55faba5e0004db270001be9ccceb91d68752e90252dc8ea6e0d2af9",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "afe4f66070bc9d2148fec53ae89de88b65cf90a528f5ea7fcc08dec015e996d5",
+      "sha256": "0ded753d3c64a638f463956f4622b5f127d21df5c579f933d3c02a5fff184077",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "e52909f19deaed9ce81f3a8d6591358c3c0a6ade04c15b64730c98977237640d",
+      "sha256": "94688669552ae55f8b28ec0378977ef82d35688d8e825c413833153182b5b15f",
       "source": "project-authored"
     },
     {
@@ -425,7 +425,7 @@
     {
       "path": "files/prompts/takeover.md",
       "role": "source",
-      "sha256": "38056b7aa40dcfe93e92c3a380cbc058223f4d7ea6d5f985b3a5195ed0df5885",
+      "sha256": "8481d7d5b4e2739d17658b1fe19b34eaf335b5074c709910d34721427f96d5ec",
       "source": "project-authored"
     },
     {
