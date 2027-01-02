@@ -36,13 +36,20 @@ SHOWN_MESSAGES = 3
 PRIVATE = re.compile(
     r"(?<!\S)(?:\S{25,}|\S*(?:://|@)\S*|(?=\S*\d)(?=\S*[A-Za-z])\S{8,})"
 )
-AUTOMATIC = ("[autonomous-", "[heartbeat: ")  # Prime Agent wrote it, not the user
+AUTOMATIC = (  # Prime Agent wrote it, not the user
+    "[autonomous-",
+    "[heartbeat: ",
+    "<goal_",
+    "<provider_quota_",
+    "Prime Agent restarted after an update.",
+)
 CELL = re.compile(r"<cell-(\d+)>")  # how Prime Agent names and counts the cells
 HOOK = "_prime_agent_setup_answer_first"  # in `sys`: a hook of Python stays for good
 RULE = """\
 A question, also why something is so: answer it and go on with your work; it is no order to change that.
 Do they ask what you think or what is best? Give your view and a recommendation, change nothing on that point until they decide, and go on with the rest.
-An order, or a fault that they report: say in a sentence or two what you will do, then do it."""
+An order, or a fault that they report: say in a sentence or two what you will do, then do it.
+Do they want the whole task to rest, such as "stop for now"? Say so, start nothing new, stop what you still have running, run `await goal.complete()` although work is open, because an active goal wakes you again, and say what is open."""
 
 
 class AnswerFirst(Exception):

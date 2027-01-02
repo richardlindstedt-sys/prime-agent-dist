@@ -194,12 +194,19 @@ class GateTests(unittest.TestCase):
 
     def test_only_an_opinion_waits_for_a_decision(self) -> None:
         """A question for a reason must not hold up what the user ordered."""
-        question, opinion, order = gate.RULE.split("\n")
+        question, opinion, order, stop = gate.RULE.split("\n")
         self.assertIn("why", question)
         self.assertIn("go on with your work", question)
-        self.assertNotIn("decide", question + order)
+        self.assertNotIn("decide", question + order + stop)
         self.assertIn("what you think", opinion)
         self.assertIn("change nothing on that point until they decide", opinion)
+
+    def test_a_stop_names_the_goal_that_would_wake_the_agent(self) -> None:
+        self.start_work()
+        self.user("stop for now, i will continue tomorrow")
+        said = self.step("I stop here.") or ""
+        self.assertIn("whole task to rest", said)
+        self.assertIn("`await goal.complete()`", said)
 
     def test_a_picture_without_text_wants_an_answer_too(self) -> None:
         self.start_work()
@@ -217,6 +224,19 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(self.step())
         self.user("[heartbeat: tests]\n\ncheck test progress")
         self.assertIsNone(self.step())
+        # So does an agent with a goal, or after a usage limit.
+        for name in (
+            "goal_backoff_wake",
+            "goal_background_skip_wake",
+            "provider_quota_resumed",
+        ):
+            self.user(f"<{name}>\nContinue the goal work.\n</{name}>")
+            self.assertIsNone(self.step())
+        self.user("Prime Agent restarted after an update. Continue the task.")
+        self.assertIsNone(self.step())
+        self.user("<b>Why</b> is the sea grey?")
+        with self.assertRaises(gate.AnswerFirst):
+            self.step()
 
     def test_cells_of_prime_agent_itself_run(self) -> None:
         self.start_work()

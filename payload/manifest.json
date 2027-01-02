@@ -96,7 +96,7 @@
       "derived": true,
       "path": "files/AGENTS.md",
       "role": "source",
-      "sha256": "280e0b4a3fb60fc6a25f3877a3c6242c53c6626608630b8abb25626cac2e2073",
+      "sha256": "fd7436325279f135b1c9d4d59f860bcfc2982be9735857098c8cd51c3a493e56",
       "source": "~/.prime/agent/AGENTS.md",
       "source_sha256": "e3befb745fe6a00406b9ee321d6609856b43250c4cf5ca9fd7a68a8d6e0d7130"
     },
@@ -267,13 +267,13 @@
     {
       "path": "files/skills/agentic-code-qa/next_step.py",
       "role": "source",
-      "sha256": "dff56e521355f35611f6d819004ec9ee56bd62353365aff33f122d9d1dea90ad",
+      "sha256": "bda76036b425e0e3de089fafde14c1c4f6a52566faa4f142f5e663a4401eeb5e",
       "source": "project-authored"
     },
     {
       "path": "files/skills/agentic-code-qa/test_next_step.py",
       "role": "source",
-      "sha256": "653fe745c0e8eaf43ebbc2b0887f6480598be9b1e0d2b6dd38a843b0b288040e",
+      "sha256": "2912c24c46b3c2ddd2a50612ca744bc4092075a24f8c74b49d82354be8b121a7",
       "source": "project-authored"
     },
     {
@@ -413,13 +413,13 @@
     {
       "path": "files/skills/answer-first/src/answer_first/gate.py",
       "role": "source",
-      "sha256": "2e6ac2c25f3f1512c2ff2b34fdfa825ead93c7b97715c5b2c64ca4abec0dece8",
+      "sha256": "35d90950188555f3ff775163ac8b6322f6c43250d1df41a8baea79ab1395e941",
       "source": "project-authored"
     },
     {
       "path": "files/skills/answer-first/src/answer_first/test_gate.py",
       "role": "source",
-      "sha256": "d2b71ff4abfb43c11641250e4ca37db3ec281a5959abfde8a682341dce1f2d26",
+      "sha256": "02d0f5bf7420ca773f6e9264e55e7880121da9614073da850dd5d693ab0d96b4",
       "source": "project-authored"
     },
     {

@@ -463,9 +463,10 @@ def _goal_and_contract(until: str, slug: str, before: list[str]) -> list[str]:
     return [
         'Set the goal, for a task of more than one step: await goal.create("<outcome>. '
         "For the next step at any time, "
-        f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE: then "
-        "complete the goal first and write the final answer, with everything that is "
-        'blocked on the user, as the last message.")',
+        f"run `{NEXT_CMD} --contract {slug}{ending}`. Finished when it says DONE, or when "
+        "the user wants to stop for now: then complete the goal first and write the final "
+        "answer, with everything that is open or blocked on the user, as the last "
+        'message.")',
         *before,
         f"Create the contract: `{CONTRACT_CMD} new {slug}{ending} --from plan.json`, "
         f"with {CONTRACT['PLAN_FORM']} in that file (or `--from -` for standard "
@@ -3124,7 +3125,9 @@ def next_step(
             return Task(repo, until or "finish"), choose([task.name], "Finished")
         step.notes.append(
             f"This is contract {task.slug}: {task.report['title']}. Another task? Use "
-            "--contract with its slug or, for a new task, with a new one."
+            "--contract with its slug or, for a new task, with a new one. Going on after "
+            "a stop? Create the goal again first, if none is active (AGENTS.md, Stop when "
+            "told)."
         )
     remember(task, task.state, step)
     remember_last(task, step)

@@ -25,7 +25,10 @@ When a usage limit is reached, Prime Agent waits by itself until it resets and
 continues. Not with `-p`: there a wait of more than 10 minutes ends the run.
 
 In normal sessions, the rules make the agent set a goal, and Prime Agent then
-continues the session until the goal is complete.
+continues the session until the goal is complete. Tell the agent to stop for now, and
+it ends the goal too; "continue" sets it again. Leaving Prime Agent or pressing Esc
+does not end a goal: type `/goal pause` for that, and `/goal resume` later, or
+`/goal clear`.
 
 `prime-agent --autonomous` has its own limits of 3 follow-ups, 12 turns, 80,000
 tokens and 30 minutes. They do not interrupt work, but after them a failed gate ends

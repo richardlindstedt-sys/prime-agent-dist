@@ -235,7 +235,9 @@ class FollowTests(Base):
         self.assertIn("not committed: task. Is your task", start["notes"][0])
         self.assertIn("--contract <slug> --until commit`", start["notes"][0])
         self.new("second")
-        self.assertIn("This is contract second: T.", self.step()["notes"][-1])
+        note = self.step()["notes"][-1]
+        self.assertIn("This is contract second: T.", note)
+        self.assertIn("Going on after a stop? Create the goal again", note)
         # A finished contract that was never followed to its end is not taken for it.
         (self.repo / ".git/prime-agent-next").rename(self.tmp / "old")
         (self.repo / self.steps[-1]["contract"]).unlink()
@@ -3941,6 +3943,14 @@ class PipelineTests(StepBase):
         step = self.step("--contract", "task", "--until", "commit")
         self.assertEqual(step["step"], "review")
         return step
+
+    def test_the_goal_ends_with_the_work_or_with_a_stop_of_the_user(self) -> None:
+        """Prime Agent repeats this text until the goal is complete."""
+        [goal] = [do for do in self.step()["do"] if do.startswith("Set the goal")]
+        ending = goal[goal.index("Finished when") : goal.index('.")') + 1]
+        self.assertIn("or when the user wants to stop for now", ending)
+        rules = (HERE.parents[1] / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(ending, rules)
 
     def test_only_a_project_without_code_is_told_that_it_is_new(self) -> None:
         new = "this is a new project"

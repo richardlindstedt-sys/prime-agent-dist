@@ -18,6 +18,9 @@ It installs rules, skills, scripts, roles for subagents and settings below
   step: a step without an answer is stopped, at most twice for each message, so that
   the work never hangs. Ask what it thinks, and it is told to give its view and to
   leave that point alone until you decide.
+- **Stops when you say so:** write "stop for now". The agent stops what it has running,
+  says what is open and ends its goal, so that Prime Agent does not wake it again.
+  "continue" goes on with the work, also in a new session.
 - **UI testing:** it runs web pages in a real browser and terminal programs in a real
   terminal, uses them and looks at pictures of them, without a window or your help.
 - **Web search:** the agent searches the web and reads pages, also pages that need
