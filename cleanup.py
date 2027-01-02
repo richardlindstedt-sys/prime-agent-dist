@@ -1698,6 +1698,8 @@ def clean_docker(result, delete):
         if output is None:
             return
         for project, ident in docker_pairs(output):
+            if kind == "volumes" and not ident.startswith(project):
+                continue  # a fixed name: the project itself can use it since then
             group = groups.setdefault(
                 project,
                 {

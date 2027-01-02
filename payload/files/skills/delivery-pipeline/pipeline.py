@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -3298,6 +3299,133 @@ def _copy_git(root: Path, copy: Path) -> None:
     _git(copy, "config", "core.fsmonitor", "false")
 
 
+TRIAL = "prime-pipeline-"  # the folder of a trial, with the copy in it
+# Beside the copy: locked while the trial runs, however it ends, and there until the
+# copy is gone.
+RUNNING = ".prime-pipeline-running"
+MOUNTS = Path("/proc/self/mountinfo")  # only Linux has it
+DOCKER_LIMIT = 30  # seconds for one command, as no stop ends the cleanup
+
+
+def _mark_running(folder: Path) -> Any:
+    """Lock the folder of a trial. The system ends that with the program."""
+    new = folder / f"{RUNNING}.new"
+    mark = new.open("w")
+    with contextlib.suppress(OSError):  # a file system without locks: nobody removes it
+        fcntl.flock(mark, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        new.rename(folder / RUNNING)
+    return mark
+
+
+def _remove_killed_trials() -> None:
+    """Remove the copies of trials that had no time to do it: a copy has all files of a
+    project, also .env, and /tmp is often in memory."""
+    for folder in Path(tempfile.gettempdir()).glob(f"{TRIAL}*"):
+        try:
+            if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+                continue
+            with (folder / RUNNING).open() as mark:
+                fcntl.flock(mark, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for copy in folder.iterdir():
+                    if copy.is_dir() and not copy.is_symlink():
+                        env = dict(os.environ)
+                        _remove_containers(copy, folder.name, env, killed=True)
+                if _remove_copy(folder):
+                    print(f"removed {folder}, the copy of a trial that was killed")
+        except OSError:  # it runs, or an older version made it
+            continue
+
+
+def _remove_copy(folder: Path) -> bool:
+    """Remove the folder of a trial. Its mark goes last, so that the next trial finds
+    what is left when this one is killed before the end."""
+    place = re.sub(r"[\\\s]", lambda m: f"\\{ord(m[0]):03o}", str(folder.resolve()))
+    if MOUNTS.exists() and f" {place}/" in MOUNTS.read_text(errors="replace"):
+        print(
+            f"note: the copy in {folder} stays, because a check mounted something in "
+            "it. Unmount that; the next trial removes the copy then"
+        )
+        return False
+    for copy in folder.iterdir():
+        if copy.name == RUNNING:
+            continue
+        if copy.is_symlink() or not copy.is_dir():
+            with contextlib.suppress(OSError):
+                copy.unlink()
+            continue
+        for inside, folders, _ in os.walk(copy):
+            for path in (Path(inside), *(Path(inside, name) for name in folders)):
+                # Nothing in a folder without this can go, such as Go's modules.
+                with contextlib.suppress(OSError):
+                    if not path.is_symlink() and path.stat().st_mode & 0o700 != 0o700:
+                        path.chmod(0o700)
+        shutil.rmtree(copy, ignore_errors=True)
+    if any(path.name != RUNNING for path in folder.iterdir()):
+        print(  # such as files that a container wrote
+            f"note: the copy in {folder} is still there. It has the files of the "
+            "project, also .env. Remove it yourself; files that a container wrote can "
+            "need sudo"
+        )
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    return True
+
+
+def _remove_containers(
+    copy: Path, project: str, env: dict[str, str], *, killed: bool = False
+) -> None:
+    """Remove what docker compose made for the copy: only what has the label of the
+    copy's own project. A volume with a fixed name keeps the label of its project,
+    and an image built for it has the label too."""
+    if not shutil.which("docker") or not _has_compose(copy):
+        return
+
+    def docker(*args: str) -> str | None:
+        """What a docker command prints, or None when it fails."""
+        done = subprocess.run(  # noqa: S603 - a fixed command with ids that docker gave
+            ["docker", *args],  # noqa: S607 - the docker of the project
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            start_new_session=True,  # Ctrl+C in the terminal does not end it
+            timeout=DOCKER_LIMIT,
+        )
+        return done.stdout if done.returncode == 0 else None
+
+    label = f"label=com.docker.compose.project={project}"
+    left = []
+    try:
+        for kind, listed, removed in (
+            ("container", ("ls", "--all"), ("rm", "--force", "--volumes")),
+            ("network", ("ls",), ("rm",)),
+            ("volume", ("ls",), ("rm", "--force")),
+            ("image", ("ls",), ("rm", "--force")),
+        ):
+            found = docker(kind, *listed, "--quiet", "--filter", label)
+            if found is None and killed:
+                raise subprocess.SubprocessError
+            ids = (found or "").split()
+            if killed and kind == "volume":
+                # The project itself can use one with a fixed name since then.
+                fixed = [name for name in ids if not name.startswith(project)]
+                ids = [name for name in ids if name not in fixed]
+                if fixed:
+                    print(
+                        f"note: a killed trial made the Docker volume {' '.join(fixed)}."
+                        " It stays, because your project can use it by now"
+                    )
+            if ids and docker(kind, *removed, *ids) is None:
+                left.append(f"{kind} {' '.join(ids)}")
+    except subprocess.SubprocessError:
+        print(
+            "note: Docker did not answer, so containers of a trial can be left. "
+            f"`docker ps --all --filter {label}` shows them"
+        )
+    if left:
+        print(f"note: remove what the check started yourself: {'; '.join(left)}")
+
+
 class Proof:
     """Runs the check in a copy of the project."""
 
@@ -3319,39 +3447,6 @@ class Proof:
         self.env["POETRY_VIRTUALENVS_IN_PROJECT"] = "true"
         # A check that scripts/check remembers would not run on the planted mistakes.
         self.env["PRIME_CHECK_NO_MEMORY"] = "1"
-
-    def remove_containers(self) -> None:
-        """Remove what docker compose made for the copy: only what has the label of the
-        copy's own project. A volume with a fixed name keeps the label of its project,
-        and an image built for it has the label too."""
-        if not shutil.which("docker") or not _has_compose(self.copy):
-            return
-        label = f"label=com.docker.compose.project={self.env['COMPOSE_PROJECT_NAME']}"
-        left = []
-        for kind, listed, removed in (
-            ("container", ("ls", "--all"), ("rm", "--force", "--volumes")),
-            ("network", ("ls",), ("rm",)),
-            ("volume", ("ls",), ("rm", "--force")),
-            ("image", ("ls",), ("rm", "--force")),
-        ):
-            ids = (
-                self.docker(kind, *listed, "--quiet", "--filter", label) or ""
-            ).split()
-            if ids and self.docker(kind, *removed, *ids) is None:
-                left.append(f"{kind} {' '.join(ids)}")
-        if left:
-            print(f"note: remove what the check started yourself: {'; '.join(left)}")
-
-    def docker(self, *args: str) -> str | None:
-        """What a docker command prints, or None when it fails."""
-        done = subprocess.run(  # noqa: S603 - a fixed command with ids that docker gave
-            ["docker", *args],  # noqa: S607 - the docker of the project
-            env=self.env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return done.stdout if done.returncode == 0 else None
 
     def run(self, level: str) -> tuple[bool | None, str]:
         """Whether the check passed, None when it hangs, and what it printed."""
@@ -3577,11 +3672,11 @@ def prove(root: Path, is_git: bool) -> int:
     print(
         f"Running `{command}` in a copy of the project, then with one mistake at a time."
     )
-    temp = tempfile.TemporaryDirectory(
-        prefix="prime-pipeline-", ignore_cleanup_errors=True
-    )
+    _remove_killed_trials()
+    folder = Path(tempfile.mkdtemp(prefix=TRIAL)).resolve()
+    mark = _mark_running(folder)
     try:
-        copy = Path(temp.name).resolve() / root.name
+        copy = folder / root.name
         _copy(root, copy)
         proof = Proof(root, copy, command.split())
         try:
@@ -3614,15 +3709,13 @@ def prove(root: Path, is_git: bool) -> int:
                 through += [(f"{key} (declared)", hint)] * bool(key)
                 print(said, flush=True)
         finally:
-            proof.remove_containers()
+            _ignore_stops()
+            _remove_containers(copy, folder.name, proof.env)
     finally:
-        temp.cleanup()
-        if Path(temp.name).exists():  # such as files that a container wrote
-            print(
-                f"note: the copy in {temp.name} is still there. It has the files of the "
-                "project, also .env. Remove it yourself; files that a container wrote "
-                "can need sudo"
-            )
+        _ignore_stops()
+        with mark:  # locked until the copy is gone
+            if folder.exists():
+                _remove_copy(folder)
     planted = len(jobs) + len(declared)
     if languages and not declared and not set(languages) & LANGUAGE_SAMPLES:
         print(
@@ -3658,6 +3751,18 @@ def prove(root: Path, is_git: bool) -> int:
     return 1
 
 
+def _ignore_stops() -> None:
+    """From now on only the cleanup is left, which no stop must interrupt."""
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda *_: None)
+
+
+def _end_once(number: int, _frame: Any) -> None:
+    """End with the cleanup."""
+    _ignore_stops()
+    sys.exit(128 + number)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").split("\n")[0],
@@ -3678,7 +3783,9 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
     if isinstance(sys.stdout, io.TextIOWrapper):  # a file name can have any bytes
         sys.stdout.reconfigure(errors="backslashreplace")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, _end_once)
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, _end_once)
     try:
         root, is_git = SCAN["find_root"](Path.cwd())
         if options.command == "prove":

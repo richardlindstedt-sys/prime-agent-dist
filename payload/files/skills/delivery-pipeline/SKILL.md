@@ -71,7 +71,9 @@ work, so do not write these files by hand:
    stop your own server or containers first. A database outside the project, such as one
    that `.env` names, is used by each run of prove too, and so is a Docker volume with a
    fixed `name:`, which the copy shares by that name. At the end prove removes only the
-   containers, networks, volumes and images of its own copy.
+   containers, networks, volumes and images of its own copy. A trial that was killed
+   leaves its copy, with your `.env`, in the folder of temporary files. The next one
+   removes it and its containers.
 
 `contract.py report` of a new project or a takeover stays open until both are done.
 

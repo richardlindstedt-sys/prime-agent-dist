@@ -355,7 +355,7 @@
       "derived": true,
       "path": "files/skills/delivery-pipeline/SKILL.md",
       "role": "source",
-      "sha256": "8c4125f2303b95dbfa465b4e9d5fa63c70307e477dc4b10746ddc61f9631037e",
+      "sha256": "46c236909e705121610a3d0effe6086a7fd0a891404939bec75d5eef4a016fa4",
       "source": "project-authored delivery workflow",
       "source_sha256": "9b4cce5a6798cf076970880b04cf12a80fec8bf7880a79d716fda2086d0249f4"
     },
@@ -374,13 +374,13 @@
     {
       "path": "files/skills/delivery-pipeline/pipeline.py",
       "role": "source",
-      "sha256": "79dd33019bdb39996eb00bb3abb3390b47ad2bf17c497c5da080627596eee98b",
+      "sha256": "76955b4936d9090834ad6a35265cd673039451dc623e14eefdc77711ac25899a",
       "source": "project-authored"
     },
     {
       "path": "files/skills/delivery-pipeline/test_pipeline.py",
       "role": "source",
-      "sha256": "7b7724f2e46ae64f68afbb929729037ec557b9eaa5587eef70d32604a889de4a",
+      "sha256": "ea4f05ffae1c24cba5988f00c9bfeba3502e0138bac433ab85704319db1f6739",
       "source": "project-authored"
     },
     {

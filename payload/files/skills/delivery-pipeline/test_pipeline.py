@@ -210,14 +210,17 @@ class PipelineTest(unittest.TestCase):
 
     def call(self, *args: str, root: Path | None = None) -> tuple[int, str]:
         old, output = os.getcwd(), io.StringIO()
-        handler = signal.getsignal(signal.SIGTERM)
+        handlers = {
+            name: signal.getsignal(name) for name in (signal.SIGTERM, signal.SIGINT)
+        }
         os.chdir(root or self.root)
         try:
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                 code = pipeline.main(list(args))
         finally:
             os.chdir(old)
-            signal.signal(signal.SIGTERM, handler)
+            for name, handler in handlers.items():
+                signal.signal(name, handler)
         return code, output.getvalue()
 
     def setup_text(self, *args: str) -> str:
@@ -239,7 +242,14 @@ class PipelineTest(unittest.TestCase):
 
 class ProveTest(PipelineTest):
     def prove(self, *, root: Path | None = None) -> tuple[int, str]:
-        return self.call("prove", root=root)
+        # Not where the trials of the user's own projects are.
+        self.trials.mkdir(exist_ok=True)
+        with mock.patch.object(pipeline.tempfile, "tempdir", str(self.trials)):
+            return self.call("prove", root=root)
+
+    @property
+    def trials(self) -> Path:
+        return self.temp / "trials"
 
     def test_an_honest_check_passes_for_each_language(self) -> None:
         for language, files in PROJECTS.items():
@@ -582,12 +592,179 @@ class ProveTest(PipelineTest):
 
     def test_a_copy_that_stays_is_named(self) -> None:
         self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
-        with mock.patch.object(pipeline.tempfile.TemporaryDirectory, "cleanup"):
+        with mock.patch.object(pipeline.shutil, "rmtree"):
             code, text = self.prove()
         self.assertEqual(code, 0, text)
         copy = re.search(r"note: the copy in (\S+) is still there", text)
         self.assertIsNotNone(copy, text)
         shutil.rmtree(copy[1], ignore_errors=True)  # type: ignore[index]
+
+    def trial(self) -> subprocess.Popen[bytes]:
+        """A trial in a process of its own, whose check runs until it is stopped."""
+        started = self.temp / "started"
+        started.unlink(missing_ok=True)
+        check = f"#!/bin/sh\necho > {started}\n"  # it also ends with this test
+        check += f"while [ -d {self.temp} ]; do sleep 0.1; done\n"
+        many = {f"data/{n % 30}/{n}.txt": "x\n" for n in range(3000)}
+        self.write(PROJECTS[JS] | many | {"scripts/check": check})
+        self.trials.mkdir(exist_ok=True)
+        process = subprocess.Popen(
+            [sys.executable, "-B", pipeline.__file__, "prove"],
+            cwd=self.root,
+            env={**os.environ, "TMPDIR": str(self.trials)},
+            stdout=subprocess.DEVNULL,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler),
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        until = time.monotonic() + 60
+        while not started.exists():
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.01)
+        return process
+
+    def test_another_stop_does_not_interrupt_the_cleanup(self) -> None:
+        for name, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            with self.subTest(signal=name):
+                process = self.trial()
+                self.assertEqual(len(list(self.trials.iterdir())), 1)
+                while process.poll() is None and any(self.trials.iterdir()):
+                    process.send_signal(name)
+                    time.sleep(0.01)
+                self.assertEqual(process.wait(15), code)
+                self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_a_stop_does_not_interrupt_the_last_cleanup(self) -> None:
+        self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
+        remove = shutil.rmtree
+        for name in (signal.SIGTERM, signal.SIGINT):
+
+            def stopped(*args: object, **options: object) -> None:
+                signal.raise_signal(name)
+                remove(*args, **options)  # type: ignore[arg-type]
+
+            with (
+                self.subTest(signal=name),
+                mock.patch.object(pipeline.shutil, "rmtree", stopped),
+            ):
+                code, text = self.prove()
+                self.assertEqual(code, 0, text)
+                self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_a_kill_during_the_cleanup_leaves_the_copy_to_the_next_trial(self) -> None:
+        self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
+        remove = shutil.rmtree
+
+        def killed(path: Path, **_: object) -> None:
+            for name in os.listdir(path):  # what lies at the top goes first
+                if os.path.isfile(os.path.join(path, name)):
+                    os.unlink(os.path.join(path, name))
+            raise SystemExit
+
+        with mock.patch.object(pipeline.shutil, "rmtree", killed):
+            with self.assertRaises(SystemExit):
+                self.prove()
+        (left,) = self.trials.iterdir()
+        self.assertTrue((left / "shop/src").is_dir())
+        self.assertIs(shutil.rmtree, remove)
+        text = self.prove()[1]
+        self.assertIn(f"removed {left}, the copy of a trial that was killed", text)
+        self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_what_a_killed_trial_left_goes_but_no_volume_of_the_project(self) -> None:
+        left = self.trials / "prime-pipeline-killed"
+        modules = left / "shop/.go/pkg/mod/x@v1"
+        self.write({"compose.yaml": "services: {}\n"}, left / "shop")
+        self.write({"x.go": "package x\n"}, modules)
+        modules.chmod(0o555)
+        (left / pipeline.RUNNING).touch()
+        log, bin_folder = self.temp / "docker.log", self.temp / "bin"
+        fake = f'#!/bin/sh\necho "$*" >> {log}\n'
+        fake += 'case "$*" in "volume ls "*-killed) echo "shop-data ${5##*=}_data";;\n'
+        fake += '*" ls "*-killed) echo "$1-1";; esac\n'
+        self.write({"docker": fake}, bin_folder)
+        self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
+        path = f"{bin_folder}{os.pathsep}{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertEqual(
+            [line for line in log.read_text().splitlines() if " rm " in line],
+            [
+                "container rm --force --volumes container-1",
+                "network rm network-1",
+                "volume rm --force prime-pipeline-killed_data",
+                "image rm --force image-1",
+            ],
+        )
+        self.assertIn("made the Docker volume shop-data. It stays", text)
+        self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_a_docker_without_an_answer_does_not_hold_the_end(self) -> None:
+        bin_folder = self.temp / "bin"
+        files = PROJECTS[JS] | {"compose.yaml": "services: {}\n"}
+        self.write(files | {"scripts/check": sign_check(SIGNS[JS])})
+        path = f"{bin_folder}{os.pathsep}{os.environ['PATH']}"
+        said = "note: Docker did not answer, so containers of a trial can be left"
+        for docker, killed, times in (
+            ("exec sleep 60", False, 1),
+            ("exit 1", False, 0),  # it does not run, and the check did not need it
+            ("exit 1", True, 1),
+        ):
+            with (
+                self.subTest(docker=docker, killed=killed),
+                mock.patch.dict(os.environ, {"PATH": path}),
+                mock.patch.object(pipeline, "DOCKER_LIMIT", 0.3),
+            ):
+                self.write({"docker": f"#!/bin/sh\n{docker}\n"}, bin_folder)
+                if killed:
+                    left = self.trials / "prime-pipeline-killed"
+                    self.write({"shop/compose.yaml": "", pipeline.RUNNING: ""}, left)
+                code, text = self.prove()
+                self.assertEqual(code, 0, text)
+                self.assertEqual(text.count(said), times, text)
+                self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_a_copy_with_a_mounted_folder_stays_until_it_is_unmounted(self) -> None:
+        self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
+        left = self.trials / "prime-pipeline-killed"
+        self.write({"shop/mnt/data.txt": "mine\n", pipeline.RUNNING: ""}, left)
+        mounts = self.temp / "mountinfo"
+        mounts.write_text(f"36 25 0:31 / {left}/shop/mnt rw - tmpfs none rw\n")
+        with mock.patch.object(pipeline, "MOUNTS", mounts):
+            code, text = self.prove()
+            self.assertEqual(code, 0, text)
+            self.assertIn("because a check mounted something in it", text)
+            self.assertTrue((left / "shop/mnt/data.txt").exists())
+            mounts.write_text("")
+            self.assertIn(f"removed {left}", self.prove()[1])
+        self.assertEqual(list(self.trials.iterdir()), [])
+
+    def test_a_copy_that_is_gone_before_the_end_changes_no_result(self) -> None:
+        self.write(PROJECTS[JS] | {"scripts/check": sign_check(SIGNS[JS])})
+
+        def gone(copy: Path, *_: object, **__: object) -> None:
+            shutil.rmtree(copy.parent)
+
+        with mock.patch.object(pipeline, "_remove_containers", gone):
+            code, text = self.prove()
+        self.assertEqual(code, 0, text)
+
+    def test_the_next_trial_removes_the_copy_of_a_killed_one(self) -> None:
+        killed = self.trial()
+        (left,) = self.trials.iterdir()
+        running = self.trial()
+        (other,) = set(self.trials.iterdir()) - {left}
+        killed.kill()
+        killed.wait()
+        unknown = self.trials / "prime-pipeline-of-an-older-version"
+        unknown.mkdir()
+        self.write({"scripts/check": sign_check(SIGNS[JS])})
+        code, text = self.prove()
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"removed {left}, the copy of a trial that was killed", text)
+        self.assertEqual(set(self.trials.iterdir()), {other, unknown})
+        self.assertIsNone(running.poll())
 
     def test_nothing_in_the_copy_leads_back(self) -> None:
         root, outside = self.root, self.temp / "outside.txt"

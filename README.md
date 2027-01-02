@@ -311,7 +311,8 @@ The cleaner also deletes these leftovers, by the same rules for deleted projects
   `.prime-setup-*.tmp`) older than a day;
 - containers, networks, volumes and images of stopped `prime-pipeline-*` compose
   projects that a killed `pipeline.py prove` left; a project with a running
-  container keeps its objects.
+  container keeps its objects, and a volume with a fixed name stays, because your
+  project can use it by now.
 
 When the cleaner is interrupted, its next run deletes the rest. It leaves caches of
 other programs alone, such as the one of uv. Usage records (token counts and costs) of
